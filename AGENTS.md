@@ -2,11 +2,11 @@
 
 ## Product scope
 
-AAR makes metered Claude and ChatGPT subscription accounts easier to use
-across machines. Its core features are quota and reset visibility, account
-pools, session pinning and access grants. Keep upstream enrollment and routing
-focused on subscription logins. Provider API-key accounts, pay-as-you-go API
-routing and further Antigravity integration are outside the current scope.
+AAR pools Claude Code, Codex and Antigravity subscription accounts across
+machines. Its core features are quota and reset visibility, account pools,
+session pinning and access grants. Keep upstream enrollment and routing
+focused on subscription logins. Provider API-key accounts and pay-as-you-go
+API routing are outside the current scope.
 AAR-issued gateway tokens authorize clients to use the router.
 
 ## Development

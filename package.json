@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "license": "MIT",
-  "description": "Local gateway that pools Claude Code and Codex subscription accounts with quota-aware routing; the official CLIs handle sign-in and refresh",
+  "description": "Local gateway that pools Claude Code, Codex and Antigravity subscription accounts with quota-aware routing",
   "type": "module",
   "engines": {
     "node": ">=24"
