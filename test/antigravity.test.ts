@@ -159,7 +159,7 @@ test("Antigravity control: off until the owner turns it on, then catalog, quotas
         void held.then(() => res.end('data: {"part":2}\n\n'));
         return;
       }
-      res.end(`data: {"account":"${isSecond ? "b" : "a"}"}\n\n`);
+      res.end(`data: {"account":"${isSecond ? "b" : "a"}","response":{"modelVersion":"gemini-4-neon","usageMetadata":{"promptTokenCount":20,"cachedContentTokenCount":10,"candidatesTokenCount":3,"thoughtsTokenCount":2}}}\n\n`);
       return;
     }
     res.writeHead(404);
@@ -291,6 +291,18 @@ test("Antigravity control: off until the owner turns it on, then catalog, quotas
   const streamRes = await infer();
   assert.equal(streamRes.status, 200);
   assert.match(await streamRes.text(), /"account":"b"/);
+  const setup = await fetch(`${router.origin}/antigravity/v1internal:loadCodeAssist`, {
+    method: "POST", headers: { authorization: `Bearer ${bindingToken}` }, body: "{}",
+  });
+  await setup.text();
+  const recent = await ownerRequest(store, "sessions/recent", { scope: `pool:${poolId}` });
+  assert.equal(recent.sessions.length, 1);
+  const [session] = recent.sessions;
+  assert.deepEqual([session.sessionId, session.provider, session.model, session.requests, session.accountIds],
+    [`agy:${bindingId}`, "antigravity", "gemini-4-neon", 1, ["agy-b"]]);
+  assert.deepEqual(session.usage, { input: 10, cacheRead: 10, cacheWrite: 0, output: 5, reasoning: 2, cacheWrite1h: 0, webSearches: 0 });
+  assert.equal(session.cost.unpriced, 0);
+  assert.ok(Math.abs(session.cost.cost - 0.0001065) < 1e-12);
 
   // Untouched 3p weekly bucket has resetsAt=null (unstarted).
   const quotas = await controlRequest(sock, "/v1/quotas", "POST", ctlToken, { accountId: "agy-a" });

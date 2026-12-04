@@ -6,6 +6,7 @@
 
 import { chmodSync, existsSync, lstatSync } from "node:fs";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { ANTIGRAVITY_INFERENCE_ROUTE } from "./providers.ts";
 import type { QuotaWindow } from "./quotas.ts";
 import type { Provider } from "./types.ts";
 import type { UsageFigures } from "./usage.ts";
@@ -13,6 +14,10 @@ import type { UsageFigures } from "./usage.ts";
 export const DEFAULT_RETENTION_DAYS = 30;
 export const MAX_RETENTION_DAYS = 3650;
 const SCHEMA_VERSION = 4;
+
+export const ANTIGRAVITY_BINDING_SESSION_PREFIX = "agy:";
+const LEGACY_ANTIGRAVITY_SESSION = `provider = 'antigravity' AND route = '${ANTIGRAVITY_INFERENCE_ROUTE}' AND binding_id IS NOT NULL AND session_id IS NULL`;
+const LEGACY_ANTIGRAVITY_SESSION_ID = `'${ANTIGRAVITY_BINDING_SESSION_PREFIX}' || binding_id`;
 
 /** `cost_flags` bits. */
 export const COST_ESTIMATED_CACHE = 1, COST_ESTIMATED_OUTPUT = 2, COST_UNPRICED = 4, COST_ESTIMATED_MODE = 8;
@@ -114,6 +119,7 @@ CREATE TABLE IF NOT EXISTS requests (
   estimated INTEGER NOT NULL, ${REQUEST_COLUMNS.join(", ")});
 CREATE INDEX IF NOT EXISTS requests_ended ON requests (ended_at);
 CREATE INDEX IF NOT EXISTS requests_session ON requests (session_id, ended_at) WHERE session_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS requests_antigravity_legacy ON requests (binding_id) WHERE ${LEGACY_ANTIGRAVITY_SESSION};
 `;
 
 type Row = Record<string, unknown>;
@@ -140,6 +146,9 @@ export class HistoryStore {
       if (version !== null) this.transaction(() => {
         for (let next = Number(version) + 1; next <= SCHEMA_VERSION; next++) for (const statement of MIGRATIONS[next] ?? []) this.db.exec(statement);
       });
+      // Older routers already recorded the authenticated binding. Fill the
+      // existing session column so both versions can read the same database.
+      this.db.exec(`UPDATE requests SET session_id = ${LEGACY_ANTIGRAVITY_SESSION_ID} WHERE ${LEGACY_ANTIGRAVITY_SESSION}`);
       if (version !== String(SCHEMA_VERSION)) this.setMeta("schema", String(SCHEMA_VERSION));
       // The WAL and shared-memory files exist once the first write above ran.
       if (process.platform !== "win32") for (const file of [path, `${path}-wal`, `${path}-shm`]) if (existsSync(file)) chmodSync(file, 0o600);
@@ -246,17 +255,17 @@ export class HistoryStore {
     const where = filter.accountId ? "AND account_id = ?" : filter.poolId ? "AND pool_id = ?" : "";
     const params = [since, ...(filter.accountId ? [filter.accountId] : filter.poolId ? [filter.poolId] : []), limit];
     return this.statement(`
-      WITH chosen AS (SELECT session_id FROM requests WHERE session_id IS NOT NULL AND ended_at >= ? ${where}
-                      GROUP BY session_id ORDER BY max(ended_at) DESC LIMIT ?)
-      SELECT r.session_id, max(r.client) AS client, max(r.provider) AS provider, min(r.started_at) AS first_at, max(r.ended_at) AS last_at,
+      WITH chosen AS (SELECT provider, session_id FROM requests WHERE session_id IS NOT NULL AND ended_at >= ? ${where}
+                      GROUP BY provider, session_id ORDER BY max(ended_at) DESC LIMIT ?)
+      SELECT r.session_id, max(r.client) AS client, r.provider, min(r.started_at) AS first_at, max(r.ended_at) AS last_at,
         count(*) AS requests, sum(r.outcome = 'error') AS errors, sum(r.input) AS input, sum(r.cache_read) AS cache_read,
         sum(r.cache_write) AS cache_write, sum(r.output) AS output, sum(r.reasoning) AS reasoning, max(r.estimated) AS estimated,
         sum(r.cache_write_1h) AS cache_write_1h, sum(r.web_searches) AS web_searches, ${COST_COLUMNS},
         (SELECT json_group_array(account_id) FROM (SELECT account_id, max(ended_at) AS last FROM requests
-           WHERE session_id = r.session_id GROUP BY account_id ORDER BY last DESC)) AS accounts,
-        (SELECT model FROM requests WHERE session_id = r.session_id AND model IS NOT NULL ORDER BY ended_at DESC LIMIT 1) AS model
-      FROM requests r JOIN chosen USING (session_id)
-      GROUP BY r.session_id ORDER BY last_at DESC`).all(...params).map((r: Row) => ({
+           WHERE provider = r.provider AND session_id = r.session_id GROUP BY account_id ORDER BY last DESC)) AS accounts,
+        (SELECT model FROM requests WHERE provider = r.provider AND session_id = r.session_id AND model IS NOT NULL ORDER BY ended_at DESC LIMIT 1) AS model
+      FROM requests r JOIN chosen USING (provider, session_id)
+      GROUP BY r.provider, r.session_id ORDER BY last_at DESC`).all(...params).map((r: Row) => ({
       sessionId: String(r.session_id), client: String(r.client), provider: String(r.provider),
       accountIds: JSON.parse(String(r.accounts)) as string[], model: str(r.model),
       firstAt: num(r.first_at), lastAt: num(r.last_at), requests: num(r.requests), errors: num(r.errors),

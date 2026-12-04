@@ -29,7 +29,7 @@ export function formatCost(value: number): string {
 export function costTitle(estimated: boolean, unpriced: number): string {
   return ["At the providers' published API prices; subscription accounts are not billed this.",
     ...(estimated ? ["Partly estimated: cache writes recorded before the router noted their duration (priced as 1-hour), or output never reported."] : []),
-    ...(unpriced ? [`${unpriced} requests have no price for their model.`] : [])].join(" ");
+    ...(unpriced ? [`${unpriced} requests lack a model price or recorded token counts.`] : [])].join(" ");
 }
 
 /** "12 s ago", "3 min ago", "2 h ago", "4 d ago". */

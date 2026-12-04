@@ -5,11 +5,12 @@ import { pipeline } from "node:stream";
 import { authorize } from "./gateway-auth.ts";
 import { CredentialUnavailable, ProviderTurnedOff, type CredentialCoordinator } from "./coordinator.ts";
 import { clientSessionId } from "./events.ts";
+import { ANTIGRAVITY_BINDING_SESSION_PREFIX } from "./history.ts";
 import { errorText, log } from "./log.ts";
 import type { RequestHandle, RequestStart } from "./metrics.ts";
 import { compressForUpstream, contentEncoding, decodeForInspection, type RequestCompression } from "./compression.ts";
 import { tapsUsage, UsageTap } from "./usage.ts";
-import { ADAPTERS, parseUpstreamOrigin, relayableResponseHeaders, type ProviderAdapter, type Route } from "./providers.ts";
+import { ADAPTERS, ANTIGRAVITY_INFERENCE_ROUTE, parseUpstreamOrigin, relayableResponseHeaders, type ProviderAdapter, type Route } from "./providers.ts";
 import { DEFAULT_LIMITS, isProvider, providerDisabledMessage, type GatewayClientRecord, type Limits, type Provider, type RouterConfig, type UpstreamCredential } from "./types.ts";
 
 export interface RouterDeps {
@@ -190,8 +191,14 @@ export function createRouter(deps: RouterDeps): RouterServer {
     if (deps.observer) {
       const described = deps.describeClient?.(decision.client) ?? { name: decision.client.name };
       try {
+        const antigravityInference = provider === "antigravity" && route.path === ANTIGRAVITY_INFERENCE_ROUTE;
+        const sessionId = antigravityInference && described.bindingId
+          ? ANTIGRAVITY_BINDING_SESSION_PREFIX + described.bindingId
+          : clientSessionId(provider, req.headers, inspected!);
         tracking.handle = deps.observer.begin({ provider, route: route.path, accountId, client: described.name, poolId: described.poolId ?? decision.poolId, bindingId: described.bindingId,
-          requestId: String(meta.requestId), sessionId: clientSessionId(provider, req.headers, inspected!), tapped: tapsUsage(provider, route.path) });
+          requestId: String(meta.requestId), sessionId, tapped: tapsUsage(provider, route.path) });
+        const model = antigravityInference ? requestModel(inspected!) : undefined;
+        if (model) tracking.handle.model(model);
         tracking.handle.bytesUp(body.length);
       } catch (error) { log("metrics.error", { error: errorText(error) }); }
     }
@@ -378,7 +385,7 @@ function observe(upstreamRes: IncomingMessage, observed: RequestHandle, provider
 function requestModel(body: Buffer): string | undefined {
   try {
     const model = (JSON.parse(body.toString("utf8")) as { model?: unknown }).model;
-    return typeof model === "string" && model.length > 0 && model.length <= 200 ? model : undefined;
+    return typeof model === "string" && model.length > 0 && model.length <= 200 && !/[\x00-\x1f\x7f]/.test(model) ? model : undefined;
   } catch { return undefined; }
 }
 

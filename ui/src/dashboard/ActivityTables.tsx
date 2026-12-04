@@ -34,7 +34,7 @@ export function RequestsTable({ requests, label }: { requests: RequestEntry[]; l
                 <td title={r.model ?? r.route}>{r.model ?? r.route}</td>
                 <td>{inputText(r.usage)}</td>
                 <td>{r.usage.output || r.outcome !== "active" ? `${r.estimated ? "~" : ""}${formatNumber(r.usage.output)}` : "–"}</td>
-                <td title={r.outcome === "active" ? "Priced when the response ends" : !priced ? "No price for this model" : costTitle(!!(r.costFlags & COST_ESTIMATED), 0)}>
+                <td title={r.outcome === "active" ? "Priced when the response ends" : !priced ? "Model price or token counts unavailable" : costTitle(!!(r.costFlags & COST_ESTIMATED), 0)}>
                   {priced ? `${r.costFlags & COST_ESTIMATED ? "~" : ""}${formatCost(r.cost!)}` : "–"}
                 </td>
                 <td>{`${duration.toFixed(duration < 10 ? 1 : 0)} s`}</td>

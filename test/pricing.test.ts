@@ -64,6 +64,16 @@ test("Codex: cached input, the 272k tier and service tiers", () => {
   close(codex({ input: 1_000, output: 1_000 }, "default").cost, (1_000 * 5 + 1_000 * 30) / M);
 });
 
+test("Antigravity: the published Gemini standard rates include cached input and thoughts", () => {
+  const estimate = (model: string) => priceRequest(request(model, { input: M, cacheRead: M, output: M, reasoning: M / 2 }, { provider: "antigravity" }));
+  close(estimate("gemini-4-carbon").cost, 24.2);
+  close(estimate("gemini-4-neon").cost, 18.15);
+  close(estimate("gemini-4-hydrogen").cost, 9.075);
+  close(estimate("gemini-3.5-flash-lite").cost, 2.83);
+  assert.equal(estimate("gemini-pro-orchestrator-neon").flags, COST_UNPRICED);
+  assert.equal(estimate("claude-sonnet-5-5").cost, null);
+});
+
 test("unknown models are unpriced, never free; dated price lists apply from their start", () => {
   assert.deepEqual(priceRequest(request("claude-unreleased-9", { input: 5 })), { cost: null, flags: COST_UNPRICED, low: null });
   assert.deepEqual(priceRequest({ ...request("x", { input: 5 }), model: null }), { cost: null, flags: COST_UNPRICED, low: null });

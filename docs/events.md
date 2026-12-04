@@ -74,8 +74,7 @@ worker and router restarts without creating a permanent eligibility blacklist.
 
 ### Session identifiers
 
-`request.sessionId` is the client's own session id, so a request can be
-joined to the CLI's rollout file and to Yep Anywhere metadata:
+`request.sessionId` identifies the conversation for traffic accounting:
 
 - Codex: the `session_id` request header, which the router already forwards.
 - Claude Code: the session UUID inside `metadata.user_id`
@@ -83,6 +82,10 @@ joined to the CLI's rollout file and to Yep Anywhere metadata:
   of the CLI versions in [the prototype notes](prototype.md), not a documented
   contract. The router searches the body for that one field and keeps only
   the session UUID.
+- Antigravity: `agy:<binding UUID>` for a paired session's inference
+  requests. The UUID comes from the authenticated binding and stays the
+  same when the session resumes on its pin. Standalone grants still
+  record requests and tokens.
 
 `request.bindingId` is the control binding whose credential served the
 request. Together with the `binding` events this attributes requests to a

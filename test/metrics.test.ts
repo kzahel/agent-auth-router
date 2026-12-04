@@ -193,6 +193,43 @@ describe("metrics", () => {
     store.close();
   });
 
+  test("historical Antigravity inference joins its binding's new traffic after reopening history", () => {
+    const path = join(tempDir(), "history.db");
+    const now = 4_000_000_000_000;
+    const store = new HistoryStore(path);
+    const before = new Metrics({ history: store, now: () => now });
+    const request = (metrics: Metrics, route: string, bindingId?: string, sessionId?: string) => {
+      const handle = metrics.begin({ provider: "antigravity", route, accountId: "google", client: "YA", bindingId, sessionId, tapped: true });
+      if (sessionId) {
+        handle.model("gemini-4-neon");
+        handle.usage(usage({ input: 20, output: 4 }), false, true);
+      }
+      handle.end(200);
+    };
+    const inference = "/v1internal:streamGenerateContent";
+    request(before, inference, "pin-one");
+    request(before, "/v1internal:loadCodeAssist", "pin-one");
+    request(before, inference, "pin-two");
+    request(before, inference);
+    before.close();
+    store.close();
+
+    const reopened = new HistoryStore(path);
+    const after = new Metrics({ history: reopened, now: () => now + 1 });
+    request(after, inference, "pin-one", "agy:pin-one");
+    const sessions = after.sessions(now, { accountId: "google" });
+    assert.deepEqual(sessions.map((s) => [s.sessionId, s.requests, s.model, s.usage.output]), [
+      ["agy:pin-one", 2, "gemini-4-neon", 4], ["agy:pin-two", 1, null, 0],
+    ]);
+    assert.equal(sessions[0]!.cost.unpriced, 1, "historical inference with no recorded tokens is unpriced");
+    assert.equal(sessions[1]!.cost.unpriced, 1);
+    after.close();
+    reopened.close();
+    const again = new HistoryStore(path);
+    assert.deepEqual(again.sessions(now), sessions, "reopening again cannot duplicate old requests");
+    again.close();
+  });
+
   test("a version 1 database gains the pricing columns, and stored history is priced at startup", () => {
     const path = join(tempDir(), "history.db");
     // The version 1 requests table, as the first history.db release created it.

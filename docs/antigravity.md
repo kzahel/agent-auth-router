@@ -124,6 +124,11 @@ for the disabled-provider responses.
 
 ## Compatibility evidence
 
+- **2026-12-04, `agy` 1.5.24 traffic stats.** A fresh personal login served a
+  new Gemini 4 Hydrogen turn and resumed it after a router restart. Both
+  turns appeared under one binding in Recent sessions. AAR's model and
+  token counts matched the response stream, including cached input and
+  thinking tokens on resume.
 - **2026-12-04, `agy` 1.5.24.** A personal Google login completed phone
   verification. AAR then read four quota windows via the official CLI and a
   pooled Gemini 4 Neon session launched in Yep Anywhere returned a reply.

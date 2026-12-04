@@ -1,9 +1,9 @@
-// A request's estimated cost at published API prices, from the vendored
-// genai-prices table (src/prices-data.ts). Subscription accounts are not billed
-// these amounts. Rules and sources: docs/pricing.md.
+// A request's estimated cost at published API prices. Subscription accounts
+// are not billed these amounts. Rules and sources: docs/pricing.md.
 
 import { COST_ESTIMATED_CACHE, COST_ESTIMATED_MODE, COST_ESTIMATED_OUTPUT, COST_UNPRICED, type RequestCost } from "./history.ts";
 import { PRICE_PROVIDERS, PRICES_SOURCE } from "./prices-data.ts";
+import { ANTIGRAVITY_INFERENCE_ROUTE } from "./providers.ts";
 import type { Provider } from "./types.ts";
 import type { UsageFigures } from "./usage.ts";
 
@@ -29,7 +29,21 @@ export interface PriceModel {
 export interface PriceProvider { id: string; models: PriceModel[] }
 
 /** Changes when stored costs must be recomputed: a new price table or new rules. */
-export const PRICES_VERSION = `${PRICES_SOURCE.commit}:rules-4`;
+export const PRICES_VERSION = `${PRICES_SOURCE.commit}:rules-6`;
+
+const PRICE_PROVIDER: Record<Provider, string> = { claude: "anthropic", codex: "openai", antigravity: "google" };
+
+// Google Gemini Developer API Standard rates, checked 2026-12-04.
+// https://ai.google.dev/gemini-api/docs/pricing#gemini-4-carbon
+// These are exact public model IDs used by agy. Aliases and third-party
+// models have no verified equivalent in these price data.
+const GOOGLE_MODELS: PriceModel[] = [
+  { id: "gemini-4-carbon", match: { equals: "gemini-4-carbon" }, prices: { input_mtok: 4, cache_read_mtok: 0.2, output_mtok: 20 } },
+  { id: "gemini-4-neon", match: { equals: "gemini-4-neon" }, prices: { input_mtok: 3, cache_read_mtok: 0.15, output_mtok: 15 } },
+  { id: "gemini-4-hydrogen", match: { equals: "gemini-4-hydrogen" }, prices: { input_mtok: 1.5, cache_read_mtok: 0.075, output_mtok: 7.5 } },
+  { id: "gemini-3.5-flash-lite", match: { equals: "gemini-3.5-flash-lite" }, prices: { input_mtok: 0.3, cache_read_mtok: 0.03, output_mtok: 2.5 } },
+];
+const MODEL_PRICES: PriceProvider[] = [...PRICE_PROVIDERS, { id: "google", models: GOOGLE_MODELS }];
 
 /**
  * Anthropic's fast-mode list prices (USD per million tokens), which genai-prices
@@ -46,6 +60,8 @@ const ANTHROPIC_US_MULTIPLIER = 1.1;
 
 export interface PricedRequest {
   provider: Provider;
+  route?: string;
+  status?: number | null;
   model: string | null;
   startedAt: number;
   usage: UsageFigures;
@@ -68,9 +84,8 @@ function matches(logic: Match, id: string): boolean {
   return new RegExp(logic.regex).test(id);
 }
 
-export function findModel(provider: Provider, modelId: string, providers: PriceProvider[] = PRICE_PROVIDERS): PriceModel | undefined {
-  if (provider === "antigravity") return undefined;
-  const section = providers.find(p => p.id === (provider === "claude" ? "anthropic" : "openai"));
+export function findModel(provider: Provider, modelId: string, providers: PriceProvider[] = MODEL_PRICES): PriceModel | undefined {
+  const section = providers.find(p => p.id === PRICE_PROVIDER[provider]);
   return section?.models.find(m => matches(m.match, modelId));
 }
 
@@ -95,10 +110,17 @@ export function activePrices(model: PriceModel, at: number, context: Record<stri
 const rate = (price: PriceValue, totalInput: number): number =>
   typeof price === "number" ? price : price.tiers.reduce((current, tier) => totalInput > tier.start ? tier.price : current, price.base);
 
-export function priceRequest(r: PricedRequest, providers: PriceProvider[] = PRICE_PROVIDERS): RequestCost {
+export function priceRequest(r: PricedRequest, providers: PriceProvider[] = MODEL_PRICES): RequestCost {
   // Nothing billable: model listings, and requests that failed before any tokens.
   const u0 = r.usage;
-  if (!(u0.input + u0.cacheRead + u0.cacheWrite + u0.output + u0.webSearches)) return { cost: 0, flags: 0, low: 0 };
+  if (!(u0.input + u0.cacheRead + u0.cacheWrite + u0.output + u0.webSearches)) {
+    // Older Antigravity streams report zero here because they had no tap.
+    const status = r.status ?? 0;
+    if (r.provider === "antigravity" && r.route === ANTIGRAVITY_INFERENCE_ROUTE && status >= 200 && status < 300) {
+      return { cost: null, flags: COST_UNPRICED, low: null };
+    }
+    return { cost: 0, flags: 0, low: 0 };
+  }
   const model = r.model ? findModel(r.provider, r.model, providers) : undefined;
   if (!model) return { cost: null, flags: COST_UNPRICED, low: null };
   const prices = activePrices(model, r.startedAt, r.serviceTier ? { service_tier: r.serviceTier } : {});
