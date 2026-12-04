@@ -20,7 +20,7 @@ import { CredentialCoordinator } from "./coordinator.ts";
 import { credentialReaderFor } from "./credentials.ts";
 import { accountHelper } from "./helpers.ts";
 import type { PoolEvidence } from "./pools.ts";
-import { CLAUDE_FABLE_WEEKLY_BUCKET } from "./quotas.ts";
+import { CLAUDE_FABLE_WEEKLY_BUCKET, type QuotaSnapshot } from "./quotas.ts";
 import { accountEnv, helperEnv, startBounded, type BoundedProcess } from "./process.ts";
 import { ensurePrivateDir, isUsageCeiling, type StateStore, validateAccounts } from "./state.ts";
 import { EXPERIMENTAL_PROVIDERS, isExperimentalProvider, isProvider, type AccountConfig, type GatewayClientRecord } from "./types.ts";
@@ -134,7 +134,7 @@ export const DISPLAY_QUOTA_STALE_MS = 15 * 60_000;
 
 export class OwnerService {
   /** Optional services attached after construction by the runtime. */
-  extensions: { metrics?: Metrics; dashboard?: DashboardControl; publicOrigin?: string } = {};
+  extensions: { metrics?: Metrics; dashboard?: DashboardControl; publicOrigin?: string; readQuotas?: (account: AccountConfig) => Promise<QuotaSnapshot> } = {};
   private readonly token: string;
   private readonly store: StateStore;
   private readonly registry: ControlRegistry;
@@ -378,7 +378,10 @@ export class OwnerService {
           const next = body.enabled ? { ...others, [provider]: true as const } : others;
           this.store.saveSettings(Object.keys(next).length ? { ...rest, experimentalProviders: next } : rest);
           // Forget what was read or refused under the other setting.
-          for (const account of this.store.loadAccounts()) if (account.provider === provider) this.invalidate(account.id);
+          for (const account of this.store.loadAccounts()) if (account.provider === provider) {
+            if (!body.enabled) this.coordinators.get(account.id)?.cancelProfileProbe();
+            this.invalidate(account.id);
+          }
         }
       }
       return { providers: Object.fromEntries(EXPERIMENTAL_PROVIDERS.map(p => [p, this.store.providerEnabled(p)])) };
@@ -565,9 +568,18 @@ export class OwnerService {
       const coordinator = this.coordinators.get(next.id);
       if (coordinator) coordinator.account.enabled = next.enabled;
       // Preserve the existing coordinator and accepted streams; admission reads enabled state.
-      if (!next.enabled) { this.logins.get(next.id)?.process.terminate(); this.terminals.get(next.id)?.cancel(); }
+      if (!next.enabled) {
+        coordinator?.cancelProfileProbe();
+        this.logins.get(next.id)?.process.terminate();
+        this.terminals.get(next.id)?.cancel();
+      }
       this.invalidate(next.id);
       return { updated: true };
+    }
+    if (operation === "accounts/quotas") {
+      const account = this.account(body);
+      if (!this.extensions.readQuotas) throw new ControlError(409, "quota reads unavailable");
+      return this.extensions.readQuotas(account);
     }
     if (operation === "accounts/refresh") {
       const account = this.account(body);

@@ -155,10 +155,14 @@ account on the router and supports both:
 
 - **Paired integrations & pools (`antigravity-control-v1`):** Antigravity
   accounts can be added to AAR pools, granted to paired integrations like Yep
-  Anywhere, queried for catalogs (`v1internal:fetchAvailableModels`) and quota
-  windows (`v1internal:retrieveUserQuotaSummary`, scoped to `gemini`,
-  `gemini-argon`, `gemini-carbon`, and `3p`), and bound per session without
-  server-wide environment variables. Yep Anywhere runs a per-session loopback
+  Anywhere, and bound per session without server-wide environment variables.
+  AAR obtains model and effort choices from an official `agy acp` session setup
+  without submitting a prompt. It runs `agy usage --json` with the enrolled
+  profile as its home for the Gemini and Claude/GPT quota windows. Quota reads
+  need `agy` 1.5.22 or newer and report unavailable when the CLI rejects the
+  login or returns no usable windows. The router serializes these commands with
+  its renewal and sign-in work for the same profile.
+  Yep Anywhere runs a per-session loopback
   proxy tied to each routed `agy acp` child process. It forwards below the
   route the binding describes and leaves it to this router to decide which
   calls that route serves.
