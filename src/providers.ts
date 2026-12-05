@@ -73,6 +73,18 @@ const codex: ProviderAdapter = {
 const ANTIGRAVITY_INFERENCE_RPC = "streamGenerateContent";
 export const ANTIGRAVITY_INFERENCE_ROUTE = `/v1internal:${ANTIGRAVITY_INFERENCE_RPC}`;
 
+/**
+ * Calls a client makes on its own schedule rather than for a turn: `agy`
+ * polls `listExperiments` every minute and re-reads its entitlements every
+ * few minutes for as long as it runs. They are proxied, counted and stored
+ * like any request, but kept out of the dashboard's recent-requests list,
+ * which they would otherwise fill. Keep `BACKGROUND_ROUTE_SQL` in step.
+ */
+export function backgroundRoute(provider: Provider, route: string): boolean {
+  return provider === "antigravity" && route !== ANTIGRAVITY_INFERENCE_ROUTE;
+}
+export const BACKGROUND_ROUTE_SQL = `(provider = 'antigravity' AND route != '${ANTIGRAVITY_INFERENCE_ROUTE}')`;
+
 const antigravity: ProviderAdapter = {
   provider: "antigravity",
   defaultOrigin: "https://daily-cloudcode-pa.googleapis.com",

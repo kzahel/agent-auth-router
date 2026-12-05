@@ -211,11 +211,14 @@ describe("metrics", () => {
     request(before, "/v1internal:loadCodeAssist", "pin-one");
     request(before, inference, "pin-two");
     request(before, inference);
+    // agy's background polling is counted but kept out of the recent list, live and after a restart.
+    assert.deepEqual(before.recentRequests().map((e) => e.route), [inference, inference, inference]);
     before.close();
     store.close();
 
     const reopened = new HistoryStore(path);
     const after = new Metrics({ history: reopened, now: () => now + 1 });
+    assert.deepEqual(after.recentRequests().map((e) => e.route), [inference, inference, inference]);
     request(after, inference, "pin-one", "agy:pin-one");
     const sessions = after.sessions(now, { accountId: "google" });
     assert.deepEqual(sessions.map((s) => [s.sessionId, s.requests, s.model, s.usage.output]), [

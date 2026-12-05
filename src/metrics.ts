@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import type { CostSummary, HistoryStore, SessionSummary } from "./history.ts";
 import { log, errorText } from "./log.ts";
 import { PRICES_VERSION, priceRequest } from "./pricing.ts";
+import { backgroundRoute } from "./providers.ts";
 import type { QuotaWindow } from "./quotas.ts";
 import type { Provider } from "./types.ts";
 import { USAGE_FIELDS, zeroUsage, type UsageAttributes, type UsageFigures } from "./usage.ts";
@@ -268,8 +269,10 @@ export class Metrics {
       route: start.route, model: null, status: null, outcome: "active", bytesUp: 0, bytesDown: 0,
       usage: zeroUsage(), estimated: false, cacheSplit: false, speed: null, inferenceGeo: null, serviceTier: null, cost: null, costFlags: 0,
     };
-    this.recent.push(entry);
-    if (this.recent.length > RECENT_LIMIT) this.recent.shift();
+    if (!backgroundRoute(start.provider, start.route)) {
+      this.recent.push(entry);
+      if (this.recent.length > RECENT_LIMIT) this.recent.shift();
+    }
     this.emit(entry);
     let ended = false, final = false;
     return {

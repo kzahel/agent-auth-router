@@ -10,6 +10,7 @@ import { ControlError } from "./control.ts";
 import { errorText, log } from "./log.ts";
 import { COUNTERS, isMetric, isRange, isScope, RANGES, type Counter, type Metrics, type PartialBucket, type RangeName } from "./metrics.ts";
 import type { OwnerService } from "./owner.ts";
+import { backgroundRoute } from "./providers.ts";
 
 export const APP_PROTOCOL = 1;
 export type AppKind = "desktop" | "web";
@@ -71,8 +72,9 @@ export class AppHub {
     this.owner = owner;
     this.metrics = metrics;
     this.routerId = routerId;
-    this.unsubscribeMetrics = metrics.onEvent(event => {
-      for (const session of this.sessions) session.request(event.entry);
+    this.unsubscribeMetrics = metrics.onEvent(({ entry }) => {
+      if (backgroundRoute(entry.provider, entry.route)) return;
+      for (const session of this.sessions) session.request(entry);
     });
   }
   /** In-flight calls; long-lived idle connections do not count as busy. */

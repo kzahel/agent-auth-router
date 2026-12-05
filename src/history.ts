@@ -6,7 +6,7 @@
 
 import { chmodSync, existsSync, lstatSync } from "node:fs";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import { ANTIGRAVITY_INFERENCE_ROUTE } from "./providers.ts";
+import { ANTIGRAVITY_INFERENCE_ROUTE, BACKGROUND_ROUTE_SQL } from "./providers.ts";
 import type { QuotaWindow } from "./quotas.ts";
 import type { Provider } from "./types.ts";
 import type { UsageFigures } from "./usage.ts";
@@ -240,9 +240,9 @@ export class HistoryStore {
       .get(since, ...(filter.accountId ? [filter.accountId] : filter.poolId ? [filter.poolId] : []));
     return costOf(row ?? {});
   }
-  /** Most recent finished requests by start time, newest first, as the live list orders them. */
+  /** Most recent finished requests by start time, newest first, as the live list orders and filters them. */
   recentRequests(limit: number): (StoredRequest & { cost: number | null; costFlags: number })[] {
-    return this.statement("SELECT * FROM requests ORDER BY started_at DESC LIMIT ?").all(limit)
+    return this.statement(`SELECT * FROM requests WHERE NOT ${BACKGROUND_ROUTE_SQL} ORDER BY started_at DESC LIMIT ?`).all(limit)
       .map((r: Row) => ({ ...requestOf(r), cost: r.cost_usd === null ? null : num(r.cost_usd), costFlags: num(r.cost_flags) }));
   }
 
