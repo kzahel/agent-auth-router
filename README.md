@@ -183,7 +183,7 @@ service with its state on a volume. See [Running the router in Docker](docs/dock
 - [Event log for later analysis](docs/events.md)
 - [Architecture and security boundaries](docs/architecture.md)
 - [Credential lifecycle](docs/auth-lifecycle.md)
-- [Antigravity experiment](docs/antigravity.md), outside current product scope
+- [Experimental Antigravity subscription routing](docs/antigravity.md)
 - [Prototype history and observations](docs/prototype.md)
 - [Source repositories and evidence](docs/sources.md)
 - [Running the router in Docker](docs/docker.md)
