@@ -67,7 +67,7 @@ describe("SettingsTab", () => {
     await waitFor(() => expect(box).toHaveProperty("checked", true));
   });
 
-  it("shows the Antigravity warning and terms link before the owner opts in, and puts a refused change back", async () => {
+  it("shows the Antigravity description and terms link before the owner opts in, and puts a refused change back", async () => {
     let enabled = false, refuse = false;
     const operation = "settings/experimental-providers";
     const app = await fakeApp({
@@ -78,11 +78,12 @@ describe("SettingsTab", () => {
       },
     });
     app.render(<SettingsTab visible {...settings} />);
-    const box = screen.getByRole<HTMLInputElement>("checkbox", { name: "Enable experimental Antigravity routing" });
+    const box = screen.getByRole<HTMLInputElement>("checkbox", { name: "Enable Antigravity routing" });
     expect(box).toHaveProperty("disabled", true);
     await waitFor(() => expect(box).toHaveProperty("disabled", false));
     expect(box).toHaveProperty("checked", false);
-    expect(screen.getByText(/can break when Antigravity changes\. Google may restrict account access for unsupported third-party use/)).toBeTruthy();
+    const description = document.getElementById(box.getAttribute("aria-describedby") ?? "");
+    expect(description?.textContent).toMatch(/Use a personal Google account with the official Antigravity CLI.*Google.s Antigravity terms apply/);
     expect(screen.getByRole("link", { name: "Google's Antigravity terms" })).toHaveProperty("href", "https://antigravity.google/terms");
     await userEvent.click(box);
     await waitFor(() => expect(box).toHaveProperty("checked", true));

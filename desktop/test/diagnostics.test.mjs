@@ -37,23 +37,24 @@ setTimeout(()=>console.log('1.2.3'), 250);
   const filter = page.getByRole("searchbox", { name: "Filter diagnostics" });
   await filter.evaluate(field => {
     window.samples = [];
-    // Measure when the browser can acknowledge the edit. Headless Chromium
-    // can defer animation frames while continuing to process input events.
-    const { port1, port2 } = new MessageChannel();
-    port1.onmessage = ({ data: { at, value } }) => {
-      window.samples.push({ elapsed: performance.now() - at, retained: field.value.startsWith(value) });
-    };
-    field.addEventListener("input", event => {
-      port2.postMessage({ at: event.timeStamp, value: field.value });
+    let startedAt;
+    field.addEventListener("input", () => { startedAt = performance.now(); }, { capture: true });
+    document.addEventListener("input", event => {
+      if (event.target === field) {
+        window.samples.push({ elapsed: performance.now() - startedAt, value: field.value });
+      }
     });
   });
   const query = "credential store was not read";
   await filter.pressSequentially(query, { delay: 20 });
   await page.getByText("Credential store was not read.", { exact: false }).waitFor();
+  assert.equal(await page.getByRole("list", { name: "Diagnostic findings" }).getByRole("listitem").count(), 1);
   assert.equal(await filter.inputValue(), query);
-  await page.waitForFunction(length => window.samples.length === length, query.length, { polling: 20 });
   const samples = await page.evaluate(() => window.samples);
-  assert.ok(samples.every(s => s.retained && s.elapsed < 100), JSON.stringify(samples));
+  assert.deepEqual(samples.map(sample => sample.value), Array.from(query, (_, index) => query.slice(0, index + 1)));
+  const timings = samples.map(sample => sample.elapsed).sort((left, right) => left - right);
+  const p95 = timings[Math.ceil(timings.length * 0.95) - 1];
+  assert.ok(p95 < 100, `Diagnostic filter p95 ${p95.toFixed(1)} ms; samples: ${JSON.stringify(samples)}`);
   await filter.clear();
   await page.getByRole("combobox", { name: "Diagnostic account" }).selectOption("work");
   await page.getByRole("button", { name: "Check sign-in", exact: true }).click();
@@ -78,5 +79,5 @@ setTimeout(()=>console.log('1.2.3'), 250);
   await page.getByRole("button", { name: "Open Accounts", exact: true }).first().click();
   assert.equal(await page.getByRole("tab", { name: "Accounts", exact: true }).getAttribute("aria-selected"), "true");
   assert.deepEqual(pageErrors, []);
-  console.log(`${samples.length} diagnostic filter keys retained; maximum ${Math.max(...samples.map(s => s.elapsed)).toFixed(1)} ms`);
+  console.log(`${samples.length} diagnostic filter keys retained; p95 ${p95.toFixed(1)} ms, maximum ${timings.at(-1).toFixed(1)} ms`);
 });

@@ -5,14 +5,13 @@ import https from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CliModel } from "./contract.ts";
-import { callCloudCodeWithCoordinator, normalizeAntigravityQuotas, postCloudCode } from "./antigravity-cloudcode.ts";
+import { AntigravityProbeError, readAntigravityCliUsage, type AntigravityProbeOptions } from "./antigravity-cli.ts";
 import { CredentialUnavailable, type CredentialCoordinator } from "./coordinator.ts";
 import { credentialReaderFor } from "./credentials.ts";
-import { directProviderProblem, probeClaudeCli } from "./helpers.ts";
+import { directProviderProblem, probeClaudeCli, type HelperContext } from "./helpers.ts";
 import { log, sanitize } from "./log.ts";
 import { providerExecutable } from "./platform.ts";
 import { helperEnv, startBounded } from "./process.ts";
-import { ADAPTERS } from "./providers.ts";
 import type { AccountConfig, Provider } from "./types.ts";
 
 export const CLAUDE_FABLE_WEEKLY_BUCKET = "seven_day_fable";
@@ -120,13 +119,11 @@ export function normalizeResponseHeaderQuotas(provider: Provider, headers: Respo
 }
 
 /** Dependency overrides for synthetic tests; not exposed in account config. */
-export interface QuotaReadOptions {
-  timeoutMs?: number;
+export interface QuotaReadOptions extends AntigravityProbeOptions {
   codexCommand?: string;
   codexArgs?: string[];
   claudeCommand?: string;
   claudeArgs?: string[];
-  env?: NodeJS.ProcessEnv;
   /** Also read granted limit resets: the owner's setting, decided per read. */
   limitResets?: boolean;
   /** Origin for the Claude limit-reset read; tests point it at a local server. */
@@ -134,9 +131,7 @@ export interface QuotaReadOptions {
   /** The CLI whose `--version` names the limit-reset read's User-Agent; default `claude` on PATH. */
   claudeVersionCommand?: string;
   claudeVersionArgs?: string[];
-  /** Origin for Antigravity quota reads; tests point it at a local mock upstream. */
-  antigravityOrigin?: string;
-  /** Coordinator for Antigravity accounts so expired tokens renew via the official CLI. */
+  /** Serializes Antigravity metadata reads with credential renewal and sign-in. */
   coordinator?: CredentialCoordinator;
   /**
    * Returns the refusal text while the account's experimental provider is
@@ -528,27 +523,21 @@ export async function readAccountQuotas(account: AccountConfig, workDir: string,
   if (off) return unavailable(off);
   if (account.provider === "antigravity") {
     try {
-      const origin = options.antigravityOrigin ?? ADAPTERS.antigravity.defaultOrigin;
-      let response;
-      if (options.coordinator) {
-        response = await callCloudCodeWithCoordinator(options.coordinator, "retrieveUserQuotaSummary", origin, {
-          timeoutMs: options.timeoutMs ?? 15_000,
-        });
-      } else {
-        const credential = await credentialReaderFor("antigravity", account.home, account.credentialStore)();
-        if (credential.status !== "ok") return unavailable("credential unavailable; check official CLI login");
-        const offNow = turnedOff();
-        if (offNow) return unavailable(offNow);
-        response = await postCloudCode(origin, "retrieveUserQuotaSummary", credential.credential.accessToken, {
-          timeoutMs: options.timeoutMs ?? 15_000,
-        });
-      }
-      if (!response.ok) return unavailable(turnedOff() ?? response.error);
-      const windows = normalizeAntigravityQuotas(response.value);
+      const read = (context: HelperContext, signal?: AbortSignal) =>
+        readAntigravityCliUsage({ ...context, beforeSpawn: () => {
+          context.beforeSpawn?.();
+          const disabled = turnedOff();
+          if (disabled) throw new AntigravityProbeError(disabled);
+        } }, options, signal);
+      const windows = options.coordinator
+        ? await options.coordinator.withProfileProbe(read)
+        : await read({ account, workDir });
+      const offNow = turnedOff();
+      if (offNow) return unavailable(offNow);
       if (!windows.length) return unavailable("provider returned no recognized quota windows");
       return { ...base, observedAt: new Date().toISOString(), status: "ok", windows };
     } catch (error) {
-      if (error instanceof CredentialUnavailable) return unavailable(error.message);
+      if (error instanceof CredentialUnavailable || error instanceof AntigravityProbeError) return unavailable(turnedOff() ?? error.message);
       return unavailable("quota read failed");
     }
   }

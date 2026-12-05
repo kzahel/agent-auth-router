@@ -90,9 +90,10 @@ export class CredentialCoordinator {
   private retryAt = 0;
   private helperRuns = 0;
   private externalLogin = false;
-  beginLogin(): boolean { if (this.inflight || this.externalLogin) return false; this.externalLogin = true; return true; }
+  private profileProbe: { pending: Promise<unknown>; abort: AbortController } | undefined;
+  beginLogin(): boolean { if (this.authenticationBusy()) return false; this.externalLogin = true; return true; }
   endLogin(): void { this.externalLogin = false; this.retryAt = 0; this.failures = 0; }
-  authenticationBusy(): boolean { return !!this.inflight || this.externalLogin; }
+  authenticationBusy(): boolean { return !!this.inflight || !!this.profileProbe || this.externalLogin; }
   private inflight: Promise<UpstreamCredential> | undefined;
 
   constructor(options: CoordinatorOptions) {
@@ -154,6 +155,28 @@ export class CredentialCoordinator {
       return undefined;
     }
   }
+
+  /** Official CLI metadata commands may renew in place. Share the account's auth exclusion. */
+  async withProfileProbe<T>(run: (context: HelperContext, signal: AbortSignal) => Promise<T>): Promise<T> {
+    let busy: Promise<unknown> | undefined;
+    while ((busy = this.inflight ?? this.profileProbe?.pending)) await busy.catch(() => {});
+    this.assertEnabled();
+    if (this.externalLogin) throw new CredentialUnavailable("login_required", LOGIN_IN_PROGRESS);
+    if (this.account.enabled === false) throw new CredentialUnavailable("unavailable", "account disabled");
+    const abort = new AbortController();
+    const context = { ...this.helperContext, account: this.account, beforeSpawn: () => this.assertEnabled() };
+    const pending = Promise.resolve().then(() => run(context, abort.signal));
+    this.profileProbe = { pending, abort };
+    try {
+      const result = await pending;
+      this.assertEnabled();
+      return result;
+    } finally {
+      this.profileProbe = undefined;
+    }
+  }
+
+  cancelProfileProbe(): void { this.profileProbe?.abort.abort(); }
 
   /** Throws while the account's provider is off. Callers check again just before each upstream send. */
   assertEnabled(): void {
@@ -238,8 +261,9 @@ export class CredentialCoordinator {
     throw new CredentialUnavailable("unavailable", `account credential store is unusable: ${result.reason}`);
   }
 
-  private renew(current: UpstreamCredential, force: boolean): Promise<UpstreamCredential> {
-    if (this.externalLogin) return Promise.reject(new CredentialUnavailable("login_required", LOGIN_IN_PROGRESS, undefined));
+  private async renew(current: UpstreamCredential, force: boolean): Promise<UpstreamCredential> {
+    while (this.profileProbe) await this.profileProbe.pending.catch(() => {});
+    if (this.externalLogin) throw new CredentialUnavailable("login_required", LOGIN_IN_PROGRESS);
     this.inflight ??= this.renewOnce(current, force).finally(() => {
       this.inflight = undefined;
     });

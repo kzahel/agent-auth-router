@@ -70,6 +70,9 @@ const codex: ProviderAdapter = {
   },
 };
 
+const ANTIGRAVITY_INFERENCE_RPC = "streamGenerateContent";
+export const ANTIGRAVITY_INFERENCE_ROUTE = `/v1internal:${ANTIGRAVITY_INFERENCE_RPC}`;
+
 const antigravity: ProviderAdapter = {
   provider: "antigravity",
   defaultOrigin: "https://daily-cloudcode-pa.googleapis.com",
@@ -80,7 +83,7 @@ const antigravity: ProviderAdapter = {
     "fetchUserInfo",
     "listExperiments",
     "retrieveUserQuotaSummary",
-    "streamGenerateContent",
+    ANTIGRAVITY_INFERENCE_RPC,
   ].map((rpc) => {
     const path = `/v1internal:${rpc}`;
     return { method: "POST", path, upstreamPath: path };

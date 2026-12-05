@@ -1,17 +1,38 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { startAntigravityBridge } from "../src/antigravity-client.ts";
-import { normalizeAntigravityQuotas, parseAntigravityCatalog } from "../src/antigravity-cloudcode.ts";
+import { normalizeAntigravityQuotas, parseAntigravityCatalog } from "../src/antigravity-cli.ts";
 import { generateGatewayToken, hashGatewayToken } from "../src/gateway-auth.ts";
+import { fetchAccountQuotas } from "../src/quotas.ts";
 import { ownerRequest } from "../src/owner.ts";
 import { startRouter } from "../src/runtime.ts";
 import { StateStore, writePrivateJson } from "../src/state.ts";
 import { captureLogs, mockUpstream, tempDir } from "./support.ts";
+
+const antigravityCommand = fileURLToPath(new URL("./fixtures/fake-antigravity.mjs", import.meta.url));
+const configureProbe = (home: string, fixture: object) =>
+  writeFile(join(home, "agy-fixture.json"), JSON.stringify(fixture), { mode: 0o600 });
+
+const nativeCatalog = {
+  configOptions: [
+    { id: "model", currentValue: "gemini-4-neon", options: [
+      { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+      { value: "claude-sonnet-5-5", name: "Claude Sonnet 5.5" },
+      { value: "gpt-oss-120b-medium", name: "GPT-OSS 120B (Medium)" },
+    ] },
+    { id: "thought_level", currentValue: "high", options: [{ value: "high", name: "High" }, { value: "low", name: "Low" }] },
+  ],
+  models: { availableModels: [
+    { modelId: "gemini-4-neon-high" }, { modelId: "gemini-4-neon-low" },
+    { modelId: "claude-sonnet-5-5-medium" }, { modelId: "gpt-oss-120b-medium" },
+  ] },
+};
 
 test("the Antigravity bridge streams through AAR with only the enrolled access token sent upstream", { skip: process.platform === "win32" }, async (t) => {
   const logs = captureLogs();
@@ -126,66 +147,11 @@ test("Antigravity control: off until the owner turns it on, then catalog, quotas
   const logs = captureLogs();
   const futureReset = new Date(Date.now() + 2 * 3_600_000).toISOString();
   const weeklyReset = new Date(Date.now() + 3 * 86_400_000).toISOString();
-  const untouchedWeekly = new Date(Date.now() + 7 * 86_400_000).toISOString();
-
   let release = () => {};
   const held = new Promise<void>((resolve) => { release = resolve; });
   const upstream = await mockUpstream((req, res, recorded) => {
     const auth = req.headers.authorization;
     const isSecond = auth === "Bearer access-b";
-    if (req.url === "/v1internal:fetchAvailableModels") {
-      assert.match(String(req.headers["user-agent"] ?? ""), /^antigravity\//);
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({
-        defaultAgentModelId: "gemini-4-neon-high",
-        agentModelSorts: [{
-          groups: [{
-            modelIds: ["gemini-4-neon-high", "gemini-4-neon-low", "claude-sonnet-5-5-medium", "gpt-oss-120b-medium", "gemini-4-carbon-disabled"],
-          }],
-        }],
-        groupedModels: {
-          "gemini-4-neon": {
-            displayName: "Gemini 4 Neon",
-            supportedThinkingLevels: [
-              { thinkingSuffix: "low", thinkingDisplayName: "Low" },
-              { thinkingSuffix: "high", thinkingDisplayName: "High" },
-            ],
-          },
-          "claude-sonnet-5-5": {
-            displayName: "Claude Sonnet 5.5",
-            supportedThinkingLevels: [{ thinkingSuffix: "medium", thinkingDisplayName: "Medium" }],
-          },
-        },
-        models: {
-          "gemini-4-neon-high": { displayName: "Gemini 4 Neon (High)", maxTokens: 1_048_576 },
-          "gemini-4-neon-low": { displayName: "Gemini 4 Neon (Low)", maxTokens: 1_048_576 },
-          "claude-sonnet-5-5-medium": { displayName: "Claude Sonnet 5.5 (Medium)", maxTokens: 1_000_000 },
-          "gpt-oss-120b-medium": { displayName: "GPT-OSS 120B (Medium)", maxTokens: 131_072 },
-          "gemini-4-carbon-disabled": { displayName: "Gemini 4 Carbon", disabled: true, maxTokens: 1_048_576 },
-        },
-      }));
-      return;
-    }
-    if (req.url === "/v1internal:retrieveUserQuotaSummary") {
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({
-        groups: [
-          {
-            buckets: [
-              { bucketId: "gemini-5h", window: "5h", remainingFraction: isSecond ? 0.9 : 0.2, resetTime: futureReset, description: "used" },
-              { bucketId: "gemini-weekly", window: "weekly", remainingFraction: isSecond ? 0.85 : 0.4, resetTime: weeklyReset, description: "used" },
-            ],
-          },
-          {
-            buckets: [
-              { bucketId: "3p-5h", window: "5h", remainingFraction: 1, resetTime: new Date(Date.now() + 5 * 3_600_000).toISOString() },
-              { bucketId: "3p-weekly", window: "weekly", remainingFraction: 1, resetTime: untouchedWeekly },
-            ],
-          },
-        ],
-      }));
-      return;
-    }
     if (req.url?.startsWith("/v1internal:streamGenerateContent")) {
       res.writeHead(200, { "content-type": "text/event-stream" });
       if (recorded.body.includes("hold")) {
@@ -193,7 +159,7 @@ test("Antigravity control: off until the owner turns it on, then catalog, quotas
         void held.then(() => res.end('data: {"part":2}\n\n'));
         return;
       }
-      res.end(`data: {"account":"${isSecond ? "b" : "a"}"}\n\n`);
+      res.end(`data: {"account":"${isSecond ? "b" : "a"}","response":{"modelVersion":"gemini-4-neon","usageMetadata":{"promptTokenCount":20,"cachedContentTokenCount":10,"candidatesTokenCount":3,"thoughtsTokenCount":2}}}\n\n`);
       return;
     }
     res.writeHead(404);
@@ -211,11 +177,19 @@ test("Antigravity control: off until the owner turns it on, then catalog, quotas
       auth_method: "consumer",
       token: { access_token: accessToken, refresh_token: `refresh-${id}`, expiry: new Date(Date.now() + 3_600_000).toISOString() },
     }), { mode: 0o600 });
+    const isSecond = id === "agy-b";
+    await configureProbe(home, { catalog: nativeCatalog, buckets: [
+      { id: "gemini-5h", window: "5h", remaining_fraction: isSecond ? 0.9 : 0.2, reset_time: futureReset },
+      { id: "gemini-weekly", window: "weekly", remaining_fraction: isSecond ? 0.85 : 0.4, reset_time: weeklyReset },
+      { id: "3p-weekly", window: "weekly", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+      { id: "disabled-weekly", window: "weekly", remaining_fraction: 0, disabled: true },
+    ] });
     return { id, provider: "antigravity" as const, home };
   };
-  store.saveAccounts([await writeAccount("agy-a", "access-a"), await writeAccount("agy-b", "access-b")]);
+  const accounts = [await writeAccount("agy-a", "access-a"), await writeAccount("agy-b", "access-b")];
+  store.saveAccounts(accounts);
   const publicHost = "aar.example.test";
-  const router = await startRouter(store, {}, { eventLog: false, public: { origin: `https://${publicHost}`, port: 0 } });
+  const router = await startRouter(store, { antigravityCommand }, { eventLog: false, public: { origin: `https://${publicHost}`, port: 0 } });
   t.after(() => router.close(true));
   const sock = router.controlSocket!;
   // An integration paired over the socket reaches the same control handler through the public listener.
@@ -283,6 +257,7 @@ test("Antigravity control: off until the owner turns it on, then catalog, quotas
   const refreshed = await ownerRequest(store, "accounts/refresh", { id: "agy-a" });
   assert.equal(refreshed.accounts.find((a: any) => a.id === "agy-a").error, off.error);
   assert.equal(upstream.requests.length, 0);
+  await assert.rejects(readFile(join(accounts[0]!.home, "agy-runs")), { code: "ENOENT" });
   await assert.rejects(toggle("yes" as unknown as boolean), /true or false/);
   await assert.rejects(ownerRequest(store, "settings/experimental-providers", { provider: "claude", enabled: true }), /invalid experimental provider/);
 
@@ -296,6 +271,10 @@ test("Antigravity control: off until the owner turns it on, then catalog, quotas
   assert.equal(accA.models[0].defaultReasoningEffort, "high");
   assert.equal(accA.models[0].supportsEffort, true);
   assert.equal(accA.models[2].supportsEffort, false);
+  assert.equal(upstream.requests.length, 0, "catalog and quota never use the router HTTP upstream");
+  for (const account of accounts) {
+    assert.deepEqual(await readdir(join(account.home, ".gemini", "antigravity-cli", "conversations")), []);
+  }
 
   const prepared = await controlRequest(sock, "/v1/pools/prepare", "POST", ctlToken, poolBinding);
   assert.equal(prepared.status, 200);
@@ -312,6 +291,18 @@ test("Antigravity control: off until the owner turns it on, then catalog, quotas
   const streamRes = await infer();
   assert.equal(streamRes.status, 200);
   assert.match(await streamRes.text(), /"account":"b"/);
+  const setup = await fetch(`${router.origin}/antigravity/v1internal:loadCodeAssist`, {
+    method: "POST", headers: { authorization: `Bearer ${bindingToken}` }, body: "{}",
+  });
+  await setup.text();
+  const recent = await ownerRequest(store, "sessions/recent", { scope: `pool:${poolId}` });
+  assert.equal(recent.sessions.length, 1);
+  const [session] = recent.sessions;
+  assert.deepEqual([session.sessionId, session.provider, session.model, session.requests, session.accountIds],
+    [`agy:${bindingId}`, "antigravity", "gemini-4-neon", 1, ["agy-b"]]);
+  assert.deepEqual(session.usage, { input: 10, cacheRead: 10, cacheWrite: 0, output: 5, reasoning: 2, cacheWrite1h: 0, webSearches: 0 });
+  assert.equal(session.cost.unpriced, 0);
+  assert.ok(Math.abs(session.cost.cost - 0.0001065) < 1e-12);
 
   // Untouched 3p weekly bucket has resetsAt=null (unstarted).
   const quotas = await controlRequest(sock, "/v1/quotas", "POST", ctlToken, { accountId: "agy-a" });
@@ -319,6 +310,8 @@ test("Antigravity control: off until the owner turns it on, then catalog, quotas
   const threePWeekly = quotas.body.windows.find((w: any) => w.bucket === "3p-weekly");
   assert.equal(threePWeekly.remainingPercent, 100);
   assert.equal(threePWeekly.resetsAt, null);
+  assert.deepEqual(quotas.body.windows.map((w: any) => w.bucket), ["gemini-5h", "gemini-weekly", "3p-weekly"]);
+  assert.deepEqual((await ownerRequest(store, "accounts/quotas", { id: "agy-a" })).windows, quotas.body.windows);
 
   // Turning it off refuses new inference on the pin and every use of the provider. A stream already accepted drains.
   const draining = await infer(router.origin, '{"hold":true}');
@@ -370,7 +363,7 @@ test("Antigravity control: off until the owner turns it on, then catalog, quotas
   }
 
   // Unit checks for parsers.
-  assert.equal(parseAntigravityCatalog({}), null);
+  assert.deepEqual(parseAntigravityCatalog({}), []);
   assert.deepEqual(normalizeAntigravityQuotas({}), []);
 });
 
@@ -393,7 +386,8 @@ test("turning Antigravity off stops work already under way before it reaches Goo
   store.saveSettings({ requestCompression: {}, experimentalProviders: { antigravity: true } });
   const token = generateGatewayToken();
   store.saveClients([{ id: "client", name: "test host", createdAt: new Date().toISOString(), tokenSha256: hashGatewayToken(token), accounts: { antigravity: "agy" } }]);
-  const router = await startRouter(store, {}, { eventLog: false });
+  await configureProbe(home, { hold: true });
+  const router = await startRouter(store, { antigravityCommand }, { eventLog: false });
   t.after(() => router.close(true));
   const toggle = (enabled: boolean) => ownerRequest(store, "settings/experimental-providers", { provider: "antigravity", enabled });
   const sent = async (count: number) => { for (let i = 0; upstream.requests.length < count; i++) { assert.ok(i < 200, `waiting for upstream request ${count}`); await new Promise((r) => setTimeout(r, 10)); } };
@@ -417,13 +411,19 @@ test("turning Antigravity off stops work already under way before it reaches Goo
   const unmarked = async () => assert.deepEqual([router.coordinators.get("agy")!.status().state, (await account()).blocked], ["ready", undefined]);
   await unmarked();
 
-  // The owner's own refresh: neither metadata read is sent again, and renewal is refused outright.
+  // Cancel the running CLI probe and prevent the other queued profile command from starting.
   await toggle(true);
   const refresh = ownerRequest(store, "accounts/refresh", { id: "agy" }).catch(() => undefined);
-  await turnOffDuring(3);
+  const runs = () => readFile(join(home, "agy-runs"), "utf8").catch(() => "");
+  for (let i = 0; !(await runs()); i++) {
+    assert.ok(i < 200, "waiting for the official CLI probe");
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(router.coordinators.get("agy")!.beginLogin(), false);
+  await toggle(false);
   await refresh;
-  assert.deepEqual(upstream.requests.slice(1).map((r) => [r.url, r.headers.authorization]).sort(),
-    [["/v1internal:fetchAvailableModels", "Bearer access-2"], ["/v1internal:retrieveUserQuotaSummary", "Bearer access-2"]]);
+  assert.equal((await runs()).trim().split("\n").length, 1);
+  assert.equal(upstream.requests.length, 1);
   await unmarked();
   await assert.rejects(ownerRequest(store, "accounts/renew", { id: "agy" }), /Antigravity routing is turned off/);
 
@@ -436,5 +436,19 @@ test("turning Antigravity off stops work already under way before it reaches Goo
   await toggle(false);
   late.end("{}");
   assert.equal(await answered, 403);
-  assert.equal(upstream.requests.length, 3);
+  assert.equal(upstream.requests.length, 1);
+});
+
+test("a CLI verification challenge is reported without exposing its account URL", { skip: process.platform === "win32" }, async () => {
+  const home = tempDir();
+  const directory = join(home, ".gemini", "antigravity-cli");
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, "antigravity-oauth-token"), JSON.stringify({
+    auth_method: "consumer", token: { access_token: "test-token", expiry: new Date(Date.now() + 3_600_000).toISOString() },
+  }), { mode: 0o600 });
+  await configureProbe(home, { verify: true });
+  const result = await fetchAccountQuotas({ id: "verified-later", provider: "antigravity", home }, tempDir(), { antigravityCommand });
+  assert.equal(result.status, "unavailable");
+  assert.match(result.error ?? "", /Google account verification required/);
+  assert.doesNotMatch(result.error ?? "", /accounts\.google\.com/);
 });

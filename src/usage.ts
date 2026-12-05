@@ -4,6 +4,7 @@
 // module: prompt and response content is discarded as it is parsed.
 
 import { StringDecoder } from "node:string_decoder";
+import { ANTIGRAVITY_INFERENCE_ROUTE } from "./providers.ts";
 import type { Provider } from "./types.ts";
 
 export interface UsageFigures {
@@ -151,15 +152,32 @@ export function codexUsage(raw: unknown): Partial<UsageFigures> | undefined {
   return values;
 }
 
+/** Google reports cached input within prompt tokens and thoughts separately from candidates. */
+function antigravityUsage(raw: unknown): Partial<UsageFigures> | undefined {
+  const usage = obj(raw);
+  if (!usage) return undefined;
+  const values: Partial<UsageFigures> = {};
+  const prompt = num(usage.promptTokenCount), cacheRead = num(usage.cachedContentTokenCount) ?? 0;
+  const candidates = num(usage.candidatesTokenCount), thoughts = num(usage.thoughtsTokenCount);
+  if (prompt !== undefined) {
+    values.input = Math.max(0, prompt - cacheRead);
+    values.cacheRead = Math.min(cacheRead, prompt);
+  }
+  if (candidates !== undefined || thoughts !== undefined) values.output = (candidates ?? 0) + (thoughts ?? 0);
+  if (thoughts !== undefined) values.reasoning = thoughts;
+  return Object.keys(values).length ? values : undefined;
+}
+
 /**
  * Finds the last `"usage": { … }` object in a bounded tail of an oversized
  * event. Codex's final event carries the whole response object, and its usage
  * sits at the end, so the tail is enough without buffering the output.
  */
-export function usageFromTail(text: string): unknown {
-  for (let at = text.lastIndexOf('"usage"'); at >= 0; at = text.lastIndexOf('"usage"', at - 1)) {
-    const open = text.indexOf("{", at);
-    if (open < 0 || !/^"usage"\s*:\s*$/.test(text.slice(at, open))) continue;
+export function usageFromTail(text: string, key: "usage" | "usageMetadata" = "usage"): unknown {
+  const marker = JSON.stringify(key);
+  for (let at = text.lastIndexOf(marker); at >= 0; at = at > 0 ? text.lastIndexOf(marker, at - 1) : -1) {
+    const open = text.indexOf("{", at + marker.length);
+    if (open < 0 || !/^\s*:\s*$/.test(text.slice(at + marker.length, open))) continue;
     let depth = 0, inString = false;
     for (let i = open; i < text.length; i++) {
       const c = text[i];
@@ -176,6 +194,7 @@ export function usageFromTail(text: string): unknown {
 
 /** Routes whose responses carry inference usage. */
 export function tapsUsage(provider: Provider, route: string): boolean {
+  if (provider === "antigravity") return route === ANTIGRAVITY_INFERENCE_ROUTE;
   return provider === "claude" ? route === "/v1/messages" : route === "/responses" || route === "/responses/compact";
 }
 
@@ -277,13 +296,21 @@ export class UsageTap {
     if (values && Object.keys(values).length) this.sink.attributes?.(values);
   }
   private report(values: Partial<UsageFigures> | undefined, final: boolean): void {
-    if (values) this.emit(this.accumulator.report(values, final));
+    if (!values) return;
+    const newlyFinal = final && !this.accumulator.final;
+    const change = this.accumulator.report(values, final);
+    if (newlyFinal || !isZero(change)) this.sink.delta(change);
   }
   private model(value: unknown): void {
     const model = str(value);
     if (model && model.length <= 200 && !/[\x00-\x1f\x7f]/.test(model)) this.sink.model(model);
   }
   private oversized(head: string, tail: string): void {
+    if (this.provider === "antigravity") {
+      const usage = antigravityUsage(usageFromTail(tail, "usageMetadata"));
+      this.report(usage, usage?.output !== undefined);
+      return;
+    }
     const type = head.match(/"type"\s*:\s*"([a-z_.]+)"/)?.[1];
     const usage = usageFromTail(tail);
     if (this.provider === "claude") {
@@ -294,6 +321,13 @@ export class UsageTap {
   private event(value: unknown): void {
     const event = obj(value);
     if (!event) return;
+    if (this.provider === "antigravity") {
+      const response = obj(event.response) ?? event;
+      this.model(response.modelVersion);
+      const usage = antigravityUsage(response.usageMetadata);
+      this.report(usage, usage?.output !== undefined);
+      return;
+    }
     const type = str(event.type);
     if (this.provider === "claude") {
       if (type === "message_start") {

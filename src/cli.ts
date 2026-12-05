@@ -302,9 +302,14 @@ async function main(argv: string[]): Promise<void> {
         const selected = arg ? [accounts.find((account) => account.id === arg) ?? fail(`unknown account ${arg}`)] : accounts;
         store.init();
         const snapshots = [];
-        for (const account of selected) snapshots.push(await fetchAccountQuotas(account, store.workDir, { limitResets: store.loadSettings().limitResets === true,
-          // Reread from disk at each check: the router's owner may change it while accounts are read.
-          providerDisabled: () => store.providerEnabled(account.provider, true) ? undefined : providerDisabledMessage(account.provider) }));
+        for (const account of selected) {
+          if (account.provider === "antigravity" && existsSync(join(store.dir, "control.sock"))) {
+            snapshots.push(await ownerRequest(store, "accounts/quotas", { id: account.id }));
+          } else {
+            snapshots.push(await fetchAccountQuotas(account, store.workDir, { limitResets: store.loadSettings().limitResets === true,
+              providerDisabled: () => store.providerEnabled(account.provider, true) ? undefined : providerDisabledMessage(account.provider) }));
+          }
+        }
         process.stdout.write(JSON.stringify(snapshots, null, 2) + "\n");
         if (snapshots.some((snapshot) => snapshot.status !== "ok")) process.exitCode = 2;
         return;

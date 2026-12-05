@@ -10,10 +10,12 @@ export function quotaVisible(bucket: string, showFableQuota: boolean | undefined
   return showFableQuota !== false || bucket !== FABLE_QUOTA_BUCKET;
 }
 
-/** five_hour → 5h, seven_day_opus → 7d opus, codex:primary over 300 minutes → 5h, gemini-weekly → gemini 7d. */
+/** Compact labels for quota meters and the account's quota chart. */
 export function quotaLabel(w: Pick<QuotaWindow, "bucket"> & { windowMinutes?: number | null }): string {
   if (w.bucket === FABLE_QUOTA_BUCKET) return "7d Fable";
   if (w.bucket === "seven_day") return "7d all";
+  if (w.bucket === "gemini-5h") return "5h";
+  if (w.bucket === "gemini-weekly") return "7d";
   const name = w.bucket
     .replace(/^codex:/, "")
     .replace(/^five_hour/, "5h")

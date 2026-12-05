@@ -16,12 +16,12 @@ import { hashGatewayToken } from "./gateway-auth.ts";
 import { clientAddress } from "./public.ts";
 import { accountHelper } from "./helpers.ts";
 import { ADAPTERS, bindingTransport, parseUpstreamOrigin } from "./providers.ts";
-import { readAntigravityCatalog } from "./antigravity-cloudcode.ts";
+import { readAntigravityCatalog, type AntigravityProbeOptions } from "./antigravity-cli.ts";
 import { fetchAccountQuotas, readAccountQuotas, remainingCapacityUnits, type QuotaReadOptions, type QuotaSnapshot } from "./quotas.ts";
 import { PoolEvidence, burnWithCeiling, eligibility, withCeiling, windowScope, QUOTA_FRESH_MS, POOL_POLICIES, POLICY_LIST, isPoolPolicy, policyVersion, rankCandidates, selectionEvidence, selectionReason, type SelectionEvidence, type Pool, type PoolPolicy } from "./pools.ts";
 import { CredentialUnavailable, LOGIN_IN_PROGRESS, ProviderTurnedOff, type CredentialCoordinator } from "./coordinator.ts";
 import type { StateStore } from "./state.ts";
-import { EXPERIMENTAL_PROVIDERS, isProvider, providerDisabledMessage, type GatewayClientRecord, type Provider } from "./types.ts";
+import { EXPERIMENTAL_PROVIDERS, isProvider, providerDisabledMessage, type AccountConfig, type GatewayClientRecord, type Provider } from "./types.ts";
 
 interface Integration { id: string; name: string; tokenHash: string; accountIds: string[]; poolIds: string[]; revision: number; revoked: boolean }
 interface Binding {
@@ -642,10 +642,10 @@ export class ControlRegistry {
   }
 }
 
-export async function readCatalog(coordinator: CredentialCoordinator, origin?: string): Promise<CatalogModel[]> {
+export async function readCatalog(coordinator: CredentialCoordinator, origin?: string, options: AntigravityProbeOptions = {}): Promise<CatalogModel[]> {
   const provider = coordinator.account.provider, adapter = ADAPTERS[provider];
   if (provider === "antigravity") {
-    try { return await readAntigravityCatalog(coordinator, origin); }
+    try { return await coordinator.withProfileProbe((context, signal) => readAntigravityCatalog(context, options, signal)); }
     catch (error) {
       if (error instanceof CredentialUnavailable) throw error;
       reject(502, "account catalog unavailable");
@@ -709,7 +709,7 @@ export async function startControl(store: StateStore, origin: string, coordinato
     if (!job) {
       const generation = generations.get(id);
       const coordinator = coordinators.get(id) ?? reject(409, "account unavailable; enroll through owner administration");
-      job = (async () => { const release = await catalogSlot(); try { return await readCatalog(coordinator, store.loadConfig().upstreams?.[coordinator.account.provider]); }
+      job = (async () => { const release = await catalogSlot(); try { return await readCatalog(coordinator, store.loadConfig().upstreams?.[coordinator.account.provider], quotaOptions); }
         catch (error) { throw error instanceof CredentialUnavailable ? credentialRefusal(coordinator, error) : error; }
         finally { release(); } })().then((models) => { if (!store.providerEnabled(coordinator.account.provider)) throw providerDisabled(coordinator.account.provider); if (generation !== generations.get(id)) reject(409, "account changed during catalog read"); catalogs.set(id, { models, until: Date.now() + 60_000 }); return models; }).finally(() => catalogJobs.delete(id));
       catalogJobs.set(id, job);
@@ -718,17 +718,23 @@ export async function startControl(store: StateStore, origin: string, coordinato
   };
   // The owner's limit-reset setting is read per quota read, so a change applies to the next one.
   const readOptions = (id?: string): QuotaReadOptions => {
-    const antigravityOrigin = store.loadConfig().upstreams?.antigravity;
     const coordinator = id ? coordinators.get(id) : undefined;
-    // Decided from the account itself: a read without a coordinator uses the stored login directly.
+    // Read the provider setting again at the subprocess boundary.
     const provider = coordinator?.account.provider ?? (id ? store.loadAccounts().find(a => a.id === id)?.provider : undefined);
     return {
       ...quotaOptions,
       limitResets: store.loadSettings().limitResets === true,
-      ...(antigravityOrigin ? { antigravityOrigin } : {}),
       ...(coordinator ? { coordinator } : {}),
       ...(provider ? { providerDisabled: () => store.providerEnabled(provider) ? undefined : providerDisabledMessage(provider) } : {}),
     };
+  };
+  const readQuotas = (account: AccountConfig) => {
+    let job = quotaJobs.get(account.id);
+    if (!job) {
+      job = fetchAccountQuotas(account, store.workDir, readOptions(account.id)).finally(() => quotaJobs.delete(account.id));
+      quotaJobs.set(account.id, job);
+    }
+    return job;
   };
   const evidence = new PoolEvidence(id => catalog(id, true), id => readAccountQuotas(store.loadAccounts().find(a => a.id === id)!, store.workDir, readOptions(id)));
   evidence.onQuota = (id, observation, observed) => {
@@ -824,9 +830,7 @@ export async function startControl(store: StateStore, origin: string, coordinato
           const { cliModels, cliModelsAt } = evidence.get(account.id);
           return reply(200, { models, ...(cliModels ? { cliModels, cliModelsAt } : {}) } satisfies AccountCatalog);
         }
-        let job = quotaJobs.get(account.id);
-        if (!job) { job = fetchAccountQuotas(account, store.workDir, readOptions(account.id)).finally(() => quotaJobs.delete(account.id)); quotaJobs.set(account.id, job); }
-        const snapshot = await job; registry.account(registry.authenticate(req.headers.authorization), account.id); return reply(200, snapshot);
+        const snapshot = await readQuotas(account); registry.account(registry.authenticate(req.headers.authorization), account.id); return reply(200, snapshot);
       }
       if (path === "/v1/bindings/prepare") {
         const account = registry.account(integration, field(body, "accountId"));
@@ -860,6 +864,7 @@ export async function startControl(store: StateStore, origin: string, coordinato
       { active: lifecycle.active, busy: (excludingCaller = true) => catalogJobs.size + quotaJobs.size + evidence.active() + publicActive + Math.max(0, active + (hub?.inflight() ?? 0) - (excludingCaller ? 1 : 0)),
         stop: lifecycle.stop, ...(lifecycle.restart ? { restart: lifecycle.restart } : {}) });
     owner.extensions.metrics = metrics;
+    owner.extensions.readQuotas = readQuotas;
     const liveHub = hub = new AppHub(owner, metrics, () => registry.routerId);
     registry.onChange = () => liveHub.notifyChange();
     store.onWrite = () => liveHub.notifyChange();

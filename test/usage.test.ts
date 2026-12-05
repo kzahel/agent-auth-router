@@ -68,6 +68,19 @@ describe("usage tap", () => {
     assert.deepEqual(result.models, ["gpt-x", "gpt-x"]);
   });
 
+  test("Antigravity streams: counts are cumulative and the wrapped model version is recorded", () => {
+    const text = sse([
+      { response: { modelVersion: "gemini-example", usageMetadata: { promptTokenCount: 120, cachedContentTokenCount: 100 } } },
+      { response: { usageMetadata: { promptTokenCount: 120, cachedContentTokenCount: 100, candidatesTokenCount: 5, thoughtsTokenCount: 2 } } },
+      { response: { usageMetadata: { promptTokenCount: 120, cachedContentTokenCount: 100, candidatesTokenCount: 7, thoughtsTokenCount: 3 } } },
+    ], "\r\n");
+    const chunks = text.match(/[\s\S]{1,7}/g)!;
+    const result = run("antigravity", "text/event-stream", chunks);
+    assert.deepEqual(result.models, ["gemini-example"]);
+    assert.deepEqual(result.totals, { ...zeroUsage(), input: 20, cacheRead: 100, output: 10, reasoning: 3 });
+    assert.equal(result.tap.accumulator.final, true);
+  });
+
   test("Claude pricing context: the cache-write split, speed, inference geography and web searches", () => {
     // message_start carries the split; message_delta repeats cumulative totals without it.
     const events = [

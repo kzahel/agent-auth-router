@@ -1,10 +1,10 @@
 # Agent Auth Router
 
-Agent Auth Router makes metered Claude and ChatGPT subscriptions easier to use
-across machines. Claude Code, Codex and
-[Yep Anywhere](https://github.com/kzahel/yepanywhere) can share account pools.
-AAR shows usage and reset windows, picks an account according to the pool's
-routing policy, and keeps each session pinned to its selected account.
+Agent Auth Router pools Claude Code, Codex and Antigravity subscription accounts
+across machines. It shows each account’s quota and reset windows, selects accounts
+according to pool policy, and keeps sessions pinned to the account they started
+with. [Yep Anywhere](https://github.com/kzahel/yepanywhere) can use pools for all
+three providers.
 
 Clients access AAR with revocable gateway tokens. The selected subscription
 login supplies the upstream credential, and the official CLI owns sign-in,
@@ -21,20 +21,30 @@ planned. The headless router and `aar` CLI also run on Linux.
 Download the latest DMG from
 [Releases](https://github.com/kzahel/agent-auth-router/releases/latest). The
 app is signed and notarized, and updates itself after you confirm.
+Antigravity routing is available in source builds from `main`. The published
+`desktop-v0.1.15` DMG predates all Antigravity routing support. See the
+[desktop development guide](desktop/README.md#develop-and-check) or the
+[headless setup](#headless--cli) to run from source.
 
 ## Quick start
 
 1. Open the app. It starts a local router, or attaches to one that is already
    running.
-2. **Accounts → Add account.** Create a dedicated profile folder, or reuse an
-   existing `CLAUDE_CONFIG_DIR` / `CODEX_HOME` profile.
-3. **Sign in** runs the official `claude` or `codex` login in Terminal.app or
-   the built-in terminal. No inference is used to sign in.
-4. **Pools → create a pool** for one provider and choose a policy: Manual,
-   Round robin, Most remaining or Weekly pace. **Refresh usage** shows quota
-   left on each account.
-5. **Connect Yep Anywhere**, then use **Manage access** to grant it a pool.
-   Account and pool changes take effect live, with no restart or re-pairing.
+2. **Accounts → Add account.** Choose Claude Code, Codex or Antigravity and
+   create a dedicated profile. You can also enroll an existing Claude Code or
+   Codex profile.
+3. Sign in with the official CLI. For Claude Code and Codex, use **Sign in**
+   from the desktop app. For Antigravity, run the command printed by
+   `aar account login-command <id>` on the router host, then turn on **Settings
+   → Enable Antigravity routing**. Google may ask for phone verification.
+   Antigravity quota requires `agy` 1.5.22 or newer.
+   See the [Antigravity setup guide](docs/antigravity.md).
+4. **Pools → Create pool.** Choose a provider, add its accounts and select
+   Manual, Round robin, Most remaining or Weekly pace. **Refresh usage** shows
+   quota left on each account.
+5. Pair Yep Anywhere, then grant the pool to the specific Yep Anywhere
+   connection under **Connections → Manage access**. Account and pool edits
+   take effect live.
 
 Closing the window keeps the router running in the tray; **Quit** stops it.
 The **Dashboard** tab shows live traffic per account and pool: active streams,
@@ -54,7 +64,7 @@ with the installed CLI's User-Agent ([sources](docs/sources.md#limit-resets)). S
 ## How it works
 
 ```text
-Claude / Codex / YA clients -- gateway tokens --> local router
+Provider clients ---------- gateway tokens --> local router
                                                     |
                                       selected account access token
                                                     |
@@ -67,26 +77,23 @@ Official CLI helpers -- login / refresh --> isolated credential stores
                                              router reads only
 ```
 
-- Each upstream account has its own `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. On
-  macOS, Claude accounts use that profile's own Keychain entry, never your
-  normal Claude login. Codex accounts use file storage.
-- When a credential is close to expiring, the router asks the official CLI to
-  renew it (a no-prompt Claude Code control session, or the Codex app-server),
-  then rereads the store to confirm the credential changed. The router never
-  exchanges or refreshes tokens itself.
-- Pools are single-provider. Sessions are pinned to an account. Quota is read
-  on demand from each provider's usage endpoint, and recorded from the
-  rate-limit headers of every proxied response. Nothing polls in the
-  background; while a dashboard is open, the router reads each enabled
-  account whose quota is unknown, more than 15 minutes old, or past a window
-  reset, one at a time.
-  The last reading is kept across restarts for display, not for routing.
+- AAR uses the enrolled account’s profile. Claude Code supports file storage
+  and macOS Keychain. Codex and Antigravity use file storage, with Antigravity
+  sign-in isolated in a dedicated home directory.
+- When credentials are due for renewal, AAR runs the official CLI and checks
+  whether it saved a replacement. The CLI owns OAuth exchange and refresh.
+- Each pool holds accounts for one provider. AAR reads quota on demand through
+  the provider CLI and uses rate-limit headers when available. While the dashboard
+  is open, AAR refreshes enabled accounts with missing or stale quota or a passed
+  reset, one account at a time. It keeps the last reading across restarts for
+  display. Routing decisions use fresh observations.
 - Token usage is read passively from each relayed response (numbers and the
   model name only), so the dashboard can graph traffic without changing the
   stream.
-- The router listens on loopback only. It forwards an allowlisted set of
-  routes and headers to fixed upstream origins. Administration goes through an
-  owner-only Unix control socket.
+- By default the router listens on loopback. It forwards an allowlisted set of
+  routes and headers to fixed upstream origins. The owner-only Unix control
+  socket serves administration. An optional hosted listener supports
+  [cross-host access behind TLS](docs/remote.md).
 
 ## Headless / CLI
 
@@ -109,10 +116,11 @@ npm run aar -- doctor --json                    # passive local diagnostics
 npm run aar -- --help
 ```
 
-Clients point at `http://127.0.0.1:8417/claude` or
-`http://127.0.0.1:8417/codex`. State defaults to `~/.agent-auth-router`
-(override with `--state` or `AAR_STATE_DIR`) and is shared with the desktop
-app.
+Claude Code and Codex clients point at `http://127.0.0.1:8417/claude` or
+`http://127.0.0.1:8417/codex`. Antigravity uses a per-session proxy in paired
+Yep Anywhere or a [standalone CLI bridge](docs/antigravity.md#standalone-cli-bridge).
+State defaults to `~/.agent-auth-router` and is shared with the desktop app.
+Override the directory with `--state` or `AAR_STATE_DIR`.
 
 A client can instead present its gateway token in an `x-aar-gateway-token`
 header. Claude Code then keeps its own claude.ai login, which it needs to load
@@ -138,8 +146,8 @@ To host one router for several machines, run `aar serve --public-origin
 https://aar.example.com` behind a TLS reverse proxy forwarding to
 `127.0.0.1:8420`. Inference, `/control/` and the dashboard then share that
 origin, and other machines pair by showing a code that you approve with
-`aar pairing approve CODE` or in the dashboard's Connections tab. Yep Anywhere
-supports hosted pairing for Claude and Codex. See [the hosted router](docs/remote.md).
+`aar pairing approve CODE` or in the dashboard's Connections tab. See
+[the hosted router](docs/remote.md) for setup and client requirements.
 
 For UI work, `npm run dev` rebuilds the UI in `ui/` whenever its source changes
 and runs `aar serve --dev`, which reloads signed-in browsers after each rebuild.
@@ -160,7 +168,8 @@ the state directory for seven days: `aar logs [--follow]` prints it and
 
 A [`Dockerfile`](Dockerfile) packages the headless router with pinned `claude`
 and `codex` CLIs, and [`docker/compose.yaml`](docker/compose.yaml) runs it as a
-service with its state on a volume. See [Running the router in Docker](docs/docker.md).
+service with its state on a volume. For Antigravity, use a router host with
+`agy` installed. See [Running the router in Docker](docs/docker.md).
 
 ## Limitations
 
@@ -168,10 +177,9 @@ service with its state on a volume. See [Running the router in Docker](docs/dock
   lacks the control socket.
 - Claude Keychain storage is macOS only. On Linux, Claude accounts use file
   storage.
-- Claude usage comes from an internal OAuth endpoint observed in Claude Code,
-  not a documented API, and may change without notice.
-- Provider terms for subscription accounts apply. This is for routing your own
-  accounts on your own machine.
+- Antigravity routing is opt-in and uses personal Google accounts. Google
+  determines account eligibility.
+- Subscription provider terms apply. Use AAR with your own accounts.
 
 ## Docs
 
@@ -183,7 +191,7 @@ service with its state on a volume. See [Running the router in Docker](docs/dock
 - [Event log for later analysis](docs/events.md)
 - [Architecture and security boundaries](docs/architecture.md)
 - [Credential lifecycle](docs/auth-lifecycle.md)
-- [Experimental Antigravity subscription routing](docs/antigravity.md)
+- [Opt-in Antigravity subscription routing](docs/antigravity.md)
 - [Prototype history and observations](docs/prototype.md)
 - [Source repositories and evidence](docs/sources.md)
 - [Running the router in Docker](docs/docker.md)

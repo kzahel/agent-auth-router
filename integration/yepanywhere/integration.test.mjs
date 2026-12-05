@@ -121,12 +121,10 @@ async function fixture(t, provider, directGrants = true, enrollSecondLive = fals
       return;
     }
     if (request.url.startsWith("/v1internal:")) {
-      // Cloud Code, as Antigravity calls it. Only the catalog has content.
       const streamed = request.url.startsWith("/v1internal:streamGenerateContent");
+      response.statusCode = streamed ? 200 : 404;
       response.setHeader("content-type", streamed ? "text/event-stream" : "application/json");
-      response.end(streamed
-        ? `data: ${JSON.stringify({ text: `ROUTER:${JSON.parse(body).input}` })}\n\n`
-        : JSON.stringify(request.url === "/v1internal:fetchAvailableModels" ? { models: { "synthetic-model": { displayName: "Synthetic" } } } : {}));
+      response.end(streamed ? `data: ${JSON.stringify({ text: `ROUTER:${JSON.parse(body).input}` })}\n\n` : "{}");
       return;
     }
     if (request.url.includes("models")) {

@@ -11,7 +11,7 @@ Claude Code's `claudeAiOauth` credential ([credentials](../src/credentials.ts))
 and report five-hour and weekly quota windows. There is no per-session question
 of API-key versus subscription billing; every figure is "at API rates".
 
-Each finished request already stores the provider's own token counts:
+The router stores the token counts reported by the provider:
 uncached input, cache reads, cache writes and output (with reasoning as a
 subset of output). Cost is those counts times the model's per-token prices. No
 tokenizer is needed: the live characters-per-token output estimate only covers
@@ -42,13 +42,21 @@ move the `genai-prices` pin, `python3 scripts/references.py sync --only
 genai-prices`, `node scripts/update-prices.mjs`, review the diff, and commit.
 The router reprices stored history when the vendored commit changes.
 
+Antigravity's Gemini 4 Carbon, Neon, Hydrogen and Gemini 3.5 Flash-Lite use
+the published Standard input, cached input and output prices in the
+[Gemini Developer API pricing](https://ai.google.dev/gemini-api/docs/pricing#gemini-4-carbon),
+checked 2026-12-04. The match uses the exact model ID. The estimate covers
+tokens, including thinking, and excludes separately priced tools such as
+grounding and cache storage time. Antigravity aliases and third-party models
+are unpriced.
+
 ## Rules
 
 [src/pricing.ts](../src/pricing.ts) reproduces the genai-prices calculation for
 the price fields in use:
 
 - **Model match:** the provider section by provider (`claude` → `anthropic`,
-  `codex` → `openai`), then the first model whose match rule (equals,
+  `codex` → `openai`, `antigravity` → `google`), then the first model whose match rule (equals,
   starts_with, ends_with, contains, regex, and/or; case-insensitive except
   regex) accepts the reported model id.
 - **Dated prices:** the latest price list whose `start_date` is on or before
@@ -94,7 +102,8 @@ marked estimated (`~`) when:
 
 A request with tokens whose model has no price is unpriced: it counts toward
 "unpriced requests", never as zero cost. A request with no tokens at all (a
-model listing, or a failure before generation) costs $0.
+model listing, or a failure before generation) costs $0. A successful
+Antigravity inference request with no captured counts is unpriced.
 
 ## Recording
 
@@ -106,7 +115,10 @@ repeats totals without the split):
 - `speed` and `inference_geo`;
 - `server_tool_use.web_search_requests` (cumulative, also in the delta).
 
-From Codex it records `service_tier`. All are metadata; no content is kept.
+From Codex it records `service_tier`. Antigravity records token counts from
+`usageMetadata`. Historical Antigravity requests recorded before usage
+capture contribute to request counts and have no token totals to price.
+Only metadata is kept.
 
 `history.db` schema version 2 adds these to the `requests` table, with
 `cost_usd` and `cost_flags` computed when a request is stored. Version 4 has
@@ -122,7 +134,8 @@ after this change.
 - Requests and sessions tables: a Cost column, `~` when estimated.
 - Chart legend: the total for the selected range and scope, "$X at API
   rates", "≈ $X" when part of it is estimated; its tooltip counts estimated
-  and unpriced requests.
+  and unpriced requests. It shows "Cost unavailable" when the range has
+  unpriced requests and no positive estimate.
 - Tooltips say the figures are API list prices, not what a subscription pays.
 
 ## Plan

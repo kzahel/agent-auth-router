@@ -33,6 +33,8 @@ describe("quota windows", () => {
     expect(quotaLabel({ bucket: "codex:secondary", windowMinutes: 10_080 })).toBe("7d");
     expect(quotaLabel({ bucket: "codex:primary", windowMinutes: 45 })).toBe("45m");
     expect(quotaLabel({ bucket: "codex:primary", windowMinutes: null })).toBe("primary");
+    expect(["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"].map(bucket => quotaLabel({ bucket })))
+      .toEqual(["5h", "7d", "3p 5h", "3p 7d"]);
   });
 
   it("places the pace mark by elapsed time", () => {

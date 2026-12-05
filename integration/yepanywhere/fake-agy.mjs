@@ -17,10 +17,16 @@ const option = (name) => {
   return index < 0 ? undefined : argv[index + 1];
 };
 const endpoint = option("--cloud_code_endpoint");
-const profile = option("--gemini-dir");
-if (argv[0] !== "acp" || !endpoint || !profile)
+const profile = option("--gemini-dir") ?? join(process.env.HOME, ".gemini");
+if (argv[0] === "usage" && argv[1] === "--json") {
+  console.log(JSON.stringify({ status: "SUCCESS", command: { name: "usage", data: { groups: [{
+    buckets: [{ id: "gemini-weekly", window: "weekly", remaining_fraction: 1 }],
+  }] } } }));
+  process.exit(0);
+}
+if (argv[0] !== "acp" || (!endpoint && !argv.includes("--disable-telemetry")))
   throw new Error("Native launch lacked its routed transport");
-if (new URL(endpoint).hostname !== "127.0.0.1")
+if (endpoint && new URL(endpoint).hostname !== "127.0.0.1")
   throw new Error("Non-fixture provider origin");
 // agy presents the login in its profile. A routed profile holds no Google login.
 const loginFile = readFileSync(
@@ -55,6 +61,7 @@ const configOptions = [
 // A prompt of `rpc <path>` calls that path instead, as a later agy might,
 // and answers with the reply body as it came.
 async function prompt(id, text) {
+  if (!endpoint) throw new Error("Catalog probe sent an inference prompt");
   const stream = "/v1internal:streamGenerateContent?alt=sse";
   const path = text.startsWith("rpc ") ? text.slice(4) : stream;
   const response = await fetch(

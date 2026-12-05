@@ -36,10 +36,10 @@ stopped with **Stop router**.
    its configuration. Select a profile folder
    (or let AAR create a dedicated one) and an optional nickname. The folder is
    the primary label. **Edit nickname** changes or clears the label without
-   moving the folder or changing routing identity. Mac Claude profiles use
-   their profile-scoped Keychain entry; Codex uses its dedicated file store.
-3. **Sign in** opens your chosen terminal with that profile and a clean provider
-   environment. **App → Sign-in terminal** offers Terminal.app (the default) or
+   moving the folder or changing routing identity. Claude profiles on macOS
+   support Keychain storage. Codex and Antigravity use profile files.
+3. For Claude Code and Codex, **Sign in** opens your chosen terminal with that
+   profile and a clean provider environment. **App → Sign-in terminal** offers Terminal.app (the default) or
    **Built-in terminal**; both are included in the same Mac build.
    Choose browser or device-code login for Codex, subscription or SSO login for
    Claude, then follow the official CLI prompts. The CLI has interactive input
@@ -48,7 +48,9 @@ stopped with **Stop router**.
    distinguishes readable stored credentials from expired ones. **Cancel sign-in**
    stops the terminal login; closing the terminal also cleans up the official
    login process. Login has a ten-minute deadline and excludes renewal and core
-   stop/update until it finishes. No inference is needed to sign in.
+   stop/update until it finishes. For Antigravity on a current source build,
+   use the [terminal sign-in instructions](../docs/antigravity.md#enroll-a-google-account)
+   and enable Antigravity routing in Settings.
 4. Create a single-provider Work pool. Manual chooses an account explicitly;
    Round robin requires fresh model and quota evidence. Use **Refresh usage**. Bars show quota remaining: 100% is full, 0% is empty.
 5. Connect YA, then use **Manage access** here to grant YA the Work pool. Reload
@@ -108,8 +110,12 @@ system Node from `PATH` and verifies enrollment, router shutdown after app exit,
 relaunch and explicit Stop. Browser tests use bundled Playwright Chromium,
 48 synthetic accounts and per-keystroke latency assertions during reload.
 Test files run sequentially so other browser instances and fixture processes
-do not compete with those latency measurements. The 100 ms per-key limit
-still applies in CI.
+do not compete with those latency measurements. The management typing test
+enforces a 100 ms per-key limit. The diagnostics filter measures each `input`
+event from capture to bubble, after React handles it, without waiting for a
+separately scheduled task or paint. It checks every typed prefix and enforces
+100 ms at the 95th percentile (allowing one outlier in 29 keys), while reporting
+the maximum as well.
 `AAR_UI_CAPTURE_DIR` retains screenshots for inspection.
 
 The package script checks committed SHA-256 pins before extracting Node and

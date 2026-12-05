@@ -36,14 +36,16 @@ that request and is logged; the relay continues.
   other fields and comments are skipped as they stream.
 - An event is parsed whole up to 1 Mi characters. A larger event keeps its
   first 512 characters (for its `type`) and its last 64 Ki characters, from
-  which the final `"usage"` object is recovered. Codex's final event carries
-  the whole response object with usage at the end.
+  which the final `"usage"` or Antigravity `"usageMetadata"` object is
+  recovered. Codex's final event carries the whole response object with
+  usage at the end.
 - Non-streaming JSON responses use the same bound.
 - Only numbers and the model name leave the tap. Content is discarded as it
   is parsed, and nothing about it is logged.
-- Inference routes only: Claude `/v1/messages`, Codex `/responses` and
-  `/responses/compact`. Claude `count_tokens` and model lists count as
-  requests without tokens; no inference happens there.
+- Usage comes from inference routes: Claude `/v1/messages`, Codex
+  `/responses` and `/responses/compact`, and Antigravity's
+  `streamGenerateContent`. Setup, model-list and token-count calls have
+  request counts but no inference tokens.
 
 | Provider | Event | Fields |
 | --- | --- | --- |
@@ -53,15 +55,14 @@ that request and is logged; the relay continues.
 | Codex | `response.created` | model |
 | Codex | `*.delta` | delta lengths, for the estimate |
 | Codex | `response.completed`, `.failed`, `.incomplete` | `input_tokens` less `input_tokens_details.cached_tokens` as uncached input, cached tokens as cache read, `output_tokens`, `output_tokens_details.reasoning_tokens` |
+| Antigravity | `response.usageMetadata` | `promptTokenCount` less `cachedContentTokenCount` as uncached input, cached tokens as cache read, `candidatesTokenCount` plus `thoughtsTokenCount` as output, and thoughts as reasoning. Model comes from `response.modelVersion` when reported, or the requested model. |
 
-Output is reported once, at the end of a response. So that the live graph
-moves while a response streams, output follows a coarse estimate of four
-characters per token. When the provider's figure arrives, the difference is
-recorded at that moment, which can be negative. Completed totals therefore
-equal provider figures exactly. A response that never reports usage keeps
-its estimate, is flagged `estimated` in the request list (shown as `~`), and
-counts in the `unreported` series. Input fields are recorded when they are
-reported.
+For Claude and Codex, live output follows a coarse estimate of four
+characters per token until final usage arrives. The final count replaces
+the estimate and can lower the displayed total. A stream that ends with
+that estimate is shown with `~`. Antigravity records cumulative counts as
+they arrive. Inference responses that end without reported output count
+toward the `unreported` series.
 
 A better estimator can replace the heuristic. Before adding one, check what
 CLIProxyAPI uses and weigh it against the narrow-dependency rule.
@@ -349,7 +350,9 @@ no accounts it links to Accounts.
   requests read "streaming". Sessions show one row per client session active
   in the selected range, with its accounts, model, request count, input tokens
   with cache share, output and last activity, totalled over every stored
-  request of the session.
+  request of the session. Antigravity groups inference by its paired session
+  binding, including older requests that recorded only the binding ID.
+  Token totals cover streams with captured usage metadata.
 
 Rendering follows rstorrent's `SpeedPanel.tsx` and `speed-geometry.ts`:
 

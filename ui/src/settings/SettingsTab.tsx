@@ -26,7 +26,7 @@ export function SettingsTab({ visible, presentation, onPresentation, onNavigate 
       <CompressionSettings visible={visible} />
       <QuotaDisplaySettings />
       <LimitResetSettings visible={visible} />
-      <ExperimentalSettings visible={visible} />
+      <AntigravitySettings visible={visible} />
       <Diagnostics onNavigate={onNavigate} />
       {native && <AppSettings presentation={presentation} onPresentation={onPresentation} />}
       {web && (
@@ -176,8 +176,7 @@ function LimitResetSettings({ visible }: { visible: boolean }) {
   );
 }
 
-// Off by default. The warning stays in view while the box is clear, so the owner reads it before opting in.
-function ExperimentalSettings({ visible }: { visible: boolean }) {
+function AntigravitySettings({ visible }: { visible: boolean }) {
   const { api, native, router } = useApp();
   const [enabled, setEnabled] = useState(false);
   // The box cannot be clicked before the stored value is known, or while a change is being saved.
@@ -193,9 +192,9 @@ function ExperimentalSettings({ visible }: { visible: boolean }) {
   useEffect(() => { if (visible) void load(); }, [visible, load]);
   return (
     <div className={styles.group}>
-      <h3>Experimental providers</h3>
-      <label className={styles.row}>Enable experimental Antigravity routing
-        <input id="experimental-antigravity" type="checkbox" checked={enabled} disabled={pending} aria-describedby="experimental-antigravity-warning" onChange={async (event) => {
+      <h3>Antigravity</h3>
+      <label className={styles.row}>Enable Antigravity routing
+        <input id="experimental-antigravity" type="checkbox" checked={enabled} disabled={pending} aria-describedby="antigravity-routing-description" onChange={async (event) => {
           const desired = event.target.checked;
           setEnabled(desired);
           setPending(true);
@@ -207,15 +206,15 @@ function ExperimentalSettings({ visible }: { visible: boolean }) {
           } catch (failure) { setStatus(errorText(failure)); void load(false); }
         }} />
       </label>
-      <p id="experimental-antigravity-warning" className={styles.warning}>
-        This integration can break when Antigravity changes. Google may restrict account access for unsupported third-party use. See{" "}
+      <p id="antigravity-routing-description" className={ui.hint}>
+        Use a personal Google account with the official Antigravity CLI. Routed sessions use AAR as their endpoint.{" "}
         {/* The desktop WebView would navigate itself; the shell opens the browser instead. */}
         <a href="https://antigravity.google/terms" target="_blank" rel="noopener noreferrer"
           onClick={native ? (event) => { event.preventDefault(); native.openAntigravityTerms().catch((failure: unknown) => router.setError(failure)); } : undefined}>
           Google's Antigravity terms
-        </a>.
+        </a> apply.
       </p>
-      <p className={ui.hint}>While this is off, the router offers no Antigravity account or pool to connected apps, refuses requests from existing sessions, and reads nothing from Google for those accounts. Turning it on grants nothing new.</p>
+      <p className={ui.hint}>Routing starts off. Paired apps can use the Antigravity accounts and pools you grant them.</p>
       <p id="experimental-status" className={`${ui.hint} ${styles.note}`} role="status">{status}</p>
     </div>
   );

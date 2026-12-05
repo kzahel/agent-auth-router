@@ -25,7 +25,7 @@ operations include `overview`, `providers`, `diagnostics`,
 `accounts/login-status`, `accounts/open-login`, `accounts/cancel-login`,
 `accounts/refresh`, `accounts/renew`, `pools/save`, `pools/remove`,
 `grants/save`, `integrations/revoke`, `clients/add`, `clients/revoke`, `stop`,
-`shutdown` and `restart` (`aar serve` only), plus `accounts/login-command`, `metrics/snapshot`, `metrics/history`,
+`shutdown` and `restart` (`aar serve` only), plus `accounts/login-command`, CLI-only `accounts/quotas`, `metrics/snapshot`, `metrics/history`,
 `requests/recent`, the settings operations (`settings/request-compression`,
 `settings/limit-resets`, `settings/show-fable-quota`,
 `settings/experimental-providers`) and the CLI-only `dashboard/code`, `dashboard/sessions` and

@@ -99,7 +99,7 @@ export function windowScope(provider: Provider, bucket: string): WindowScope {
 }
 function antigravityModelScope(model: string, windows: readonly QuotaWindow[]): WindowScope {
   const lower = model.toLowerCase();
-  if (lower.startsWith("gemini-pro-orchestrator-")) return "unknown";
+  if (/^gemini-pro-orchestrator(?:-|$)/.test(lower)) return "unknown";
   if (lower.startsWith("gemini-")) {
     if (lower.includes("argon")) {
       return windows.some(w => windowScope("antigravity", w.bucket) === "gemini-argon") ? "gemini-argon" : "gemini";

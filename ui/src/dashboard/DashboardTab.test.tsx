@@ -22,7 +22,12 @@ async function dashboard(visible = true) {
   const app = await fakeApp({
     overview: () => state,
     "sessions/recent": () => ({ stored: true, sessions: [] }),
-    "history/cost": () => ({ summary: { cost: 1.5, low: 1, requests: 3, unpriced: 0, estimated: 0 }, prices: { date: "2026-10-14" } }),
+    "history/cost": (body) => ({
+      summary: body?.scope === "account:home"
+        ? { cost: 0, low: 0, requests: 2, unpriced: 1, estimated: 0 }
+        : { cost: 1.5, low: 1, requests: 3, unpriced: 0, estimated: 0 },
+      prices: { date: "2026-10-14" },
+    }),
   }, { snapshots: { history, requests: () => ({ requests: [...recent] }), live: () => ({ at: Date.now(), epoch: "e", scopes: {} }), activity: () => ({ accounts: {} }) } });
   await app.router.reload();
   const view = app.render(<DashboardTab visible={visible} onAddAccount={() => {}} />);
@@ -80,6 +85,8 @@ describe("DashboardTab", () => {
   it("shows the range's cost at API rates in the legend", async () => {
     await dashboard();
     expect((await screen.findByText("$1.50 at API rates")).title).toMatch(/Estimated cost of these 3 requests .*genai-prices 2026-10-14/);
+    await userEvent.selectOptions(screen.getByRole("combobox"), "Account · home");
+    expect((await screen.findByText("Cost unavailable")).title).toContain("1 unpriced due to missing model prices or token counts");
   });
 
   it("names accounts by nickname or folder, and highlights those in scope", async () => {

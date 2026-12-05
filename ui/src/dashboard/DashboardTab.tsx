@@ -340,13 +340,16 @@ function StatTiles({ rates: s, units }: { rates: LiveSnapshot["scopes"][string] 
 /** Legend total: what the selected range's traffic would cost at API list prices. */
 function RangeCostNote({ cost }: { cost: RangeCost | undefined }) {
   const summary = cost?.summary;
+  const caption = summary && (summary.unpriced && summary.cost === 0
+    ? "Cost unavailable"
+    : `${summary.estimated ? "≈ " : ""}${formatCost(summary.cost)} at API rates`);
   return (
     <span className={styles.legendCost} hidden={!summary?.requests} title={summary && cost ? [
-      `Estimated cost of these ${summary.requests} requests at the providers' published API prices (genai-prices ${cost.prices.date}).`,
+      `Estimated cost of these ${summary.requests} requests at the providers' published API prices (genai-prices ${cost.prices.date} for Claude and Codex).`,
       "Subscription accounts are not billed these amounts.",
       ...(summary.estimated ? [`${summary.estimated} partly estimated: cache writes recorded before the router noted their duration (priced as 1-hour), or output never reported.`] : []),
-      ...(summary.unpriced ? [`${summary.unpriced} unpriced: no price for their model.`] : [])].join(" ") : undefined}>
-      {summary ? `${summary.estimated ? "≈ " : ""}${formatCost(summary.cost)} at API rates` : ""}
+      ...(summary.unpriced ? [`${summary.unpriced} unpriced due to missing model prices or token counts.`] : [])].join(" ") : undefined}>
+      {caption}
     </span>
   );
 }
