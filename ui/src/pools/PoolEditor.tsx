@@ -22,12 +22,13 @@ export function PoolEditor({ pool, overview, onClose }: { pool: Pool | undefined
   const [provider, setProvider] = useState<Provider>(pool?.provider ?? "codex");
   const [policy, setPolicy] = useState<string>(pool?.policy ?? "manual");
   const [members, setMembers] = useState<ReadonlySet<string>>(new Set(pool?.accountIds));
-  const [access, setAccess] = useState<ReadonlySet<string>>(() => new Set(overview.integrations.filter(i => !i.revoked && i.poolIds.includes(id)).map(i => i.id)));
+  const [access, setAccess] = useState<ReadonlySet<string>>(() => new Set(overview.integrations.filter(i => !i.revoked && !i.grantAll && i.poolIds.includes(id)).map(i => i.id)));
   const [saving, save] = useAction();
   const [deleting, remove] = useAction();
   const nameInput = useRef<HTMLInputElement>(null);
   useEffect(() => { nameInput.current?.focus(); }, []);
-  const integrations = overview.integrations.filter(i => !i.revoked);
+  const integrations = overview.integrations.filter(i => !i.revoked && !i.grantAll);
+  const allAccess = overview.integrations.filter(i => !i.revoked && i.grantAll);
 
   return (
     <form id="pool-form" onSubmit={(event) => {
@@ -35,7 +36,7 @@ export function PoolEditor({ pool, overview, onClose }: { pool: Pool | undefined
       void save(async () => {
         await api("pools/save", { id, revision, name, provider, policy, accountIds: [...members] });
         // Sharing writes each changed connection's grant, as Manage access does.
-        for (const i of router.view.overview?.integrations.filter(i => !i.revoked && i.poolIds.includes(id) !== access.has(i.id)) ?? [])
+        for (const i of router.view.overview?.integrations.filter(i => !i.revoked && !i.grantAll && i.poolIds.includes(id) !== access.has(i.id)) ?? [])
           await api("grants/save", {
             id: i.id,
             revision: i.revision,
@@ -71,7 +72,10 @@ export function PoolEditor({ pool, overview, onClose }: { pool: Pool | undefined
         <legend>Available to</legend>
         <CheckList id="pool-access" selected={access} onChange={setAccess}
           items={integrations.map(i => ({ value: i.id, label: i.name }))}
-          empty={<p className={ui.hint}>No connections. Pair from Yep Anywhere to share this pool.</p>} />
+          empty={<p className={ui.hint}>{allAccess.length ? "Every active connection already has ongoing access to all pools." : "No connections. Pair from Yep Anywhere to share this pool."}</p>} />
+        {allAccess.length > 0 && (
+          <p className={ui.hint}>{`Always available to all-access connections: ${allAccess.map(i => i.name).join(", ")}.`}</p>
+        )}
       </fieldset>
       <p id="pool-impact" className={ui.hint}>
         {pool && revision

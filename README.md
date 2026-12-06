@@ -146,7 +146,9 @@ To host one router for several machines, run `aar serve --public-origin
 https://aar.example.com` behind a TLS reverse proxy forwarding to
 `127.0.0.1:8420`. Inference, `/control/` and the dashboard then share that
 origin, and other machines pair by showing a code that you approve with
-`aar pairing approve CODE` or in the dashboard's Connections tab. See
+`aar pairing approve CODE` (add `--pool NAME` or `--all` for ongoing access to
+all pools and accounts) or in the dashboard's Connections tab. Manage existing
+connections from the CLI with `aar connection list|grant|revoke`. See
 [the hosted router](docs/remote.md) for setup and client requirements.
 
 For UI work, `npm run dev` rebuilds the UI in `ui/` whenever its source changes

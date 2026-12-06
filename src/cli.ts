@@ -74,10 +74,16 @@ const USAGE = `usage: aar [--state DIR] <command>
   dashboard sessions                     list signed-in dashboard browsers
   dashboard revoke <session-id>|--all    sign out dashboard browsers
   pairing list                           list devices waiting to pair over the public origin
-  pairing approve <code> [--pool POOL]...
+  pairing approve <code> [--pool POOL]... [--all]
                                          approve the device showing <code>, granting each
-                                         POOL (id or name)
+                                         POOL (id or name) or --all for ongoing access to
+                                         every current and future pool and account
   pairing deny <request-id>              refuse a waiting device
+  connection list [--json]               list paired connections and their grants
+  connection grant <id-or-name> (--all | --none | [--pool POOL]... [--account ACCT]...)
+                                         replace a connection's grants (--all grants ongoing
+                                         access to every current and future pool and account)
+  connection revoke <id-or-name>         revoke a paired connection and its session pins
 
 State defaults to $AAR_STATE_DIR or ~/.agent-auth-router. The dashboard port can
 also be set with $AAR_DASHBOARD_PORT, the public origin and port with
@@ -193,11 +199,12 @@ async function main(argv: string[]): Promise<void> {
       pool: { type: "string", multiple: true },
       dev: { type: "boolean" },
       all: { type: "boolean" },
+      none: { type: "boolean" },
       cancel: { type: "boolean" },
       now: { type: "boolean" },
       "quiet-seconds": { type: "string" },
       help: { type: "boolean", short: "h" },
-      account: { type: "string" },
+      account: { type: "string", multiple: true },
       "check-login": { type: "boolean" },
       "refresh-usage": { type: "boolean" },
       json: { type: "boolean" },
@@ -238,8 +245,8 @@ async function main(argv: string[]): Promise<void> {
     }
     case "doctor": {
       try {
-        if (sub !== undefined) throw new Error();
-        const options = diagnosticOptions({ ...(values.account ? { accountId: values.account } : {}),
+        if (sub !== undefined || (values.account?.length ?? 0) > 1) throw new Error();
+        const options = diagnosticOptions({ ...(values.account?.[0] ? { accountId: values.account[0] } : {}),
           ...(values["check-login"] ? { checkLogin: true } : {}), ...(values["refresh-usage"] ? { refreshUsage: true } : {}) });
         let report: DiagnosticReport;
         let reachable = false;
@@ -428,14 +435,17 @@ async function main(argv: string[]): Promise<void> {
       if (sub === "approve") {
         if (!arg) fail("pairing approve requires the code shown on the device");
         const wanted = values.pool ?? [];
+        if (values.all && wanted.length) fail("--all cannot be combined with --pool");
         const known = wanted.length ? ((await ownerRequest(store, "overview", {})) as { pools: { id: string; name: string }[] }).pools : [];
         const poolIds = wanted.map(name => {
           const matches = known.filter(pool => pool.id === name || pool.name === name);
           if (matches.length !== 1) fail(matches.length ? `ambiguous pool ${name}` : `no pool ${name}`);
           return matches[0]!.id;
         });
-        const { name } = await ownerRequest(store, "pairings/approve", { userCode: arg, poolIds }) as { name: string };
-        process.stdout.write(`paired ${name}${poolIds.length ? ` with ${poolIds.length} pool grant${poolIds.length === 1 ? "" : "s"}` : "; it has no access until you grant pools in the dashboard's Connections tab"}\n`);
+        const { name } = await ownerRequest(store, "pairings/approve", { userCode: arg, poolIds, ...(values.all ? { grantAll: true } : {}) }) as { name: string };
+        process.stdout.write(values.all
+          ? `paired ${name} with ongoing access to all pools and accounts\n`
+          : `paired ${name}${poolIds.length ? ` with ${poolIds.length} pool grant${poolIds.length === 1 ? "" : "s"}` : "; it has no access until you grant pools or run aar connection grant"}\n`);
         return;
       }
       if (sub === "deny") {
@@ -445,6 +455,63 @@ async function main(argv: string[]): Promise<void> {
         return;
       }
       fail("pairing requires list, approve or deny");
+    }
+    case "connection": {
+      type OwnerOverview = {
+        integrations: { id: string; name: string; revision: number; revoked: boolean; grantAll?: boolean; poolIds: string[]; accountIds: string[] }[];
+        pools: { id: string; name: string }[];
+        accounts: { id: string }[];
+      };
+      if (sub === "list") {
+        const { integrations } = await administer("overview", {}) as OwnerOverview;
+        if (values.json) { process.stdout.write(JSON.stringify(integrations, null, 2) + "\n"); return; }
+        for (const i of integrations) {
+          const access = i.grantAll ? "all" : ([...i.poolIds.map(id => `pool:${id}`), ...i.accountIds.map(id => `account:${id}`)].join(",") || "none");
+          process.stdout.write(`${i.id}\t${i.name}\t${i.revoked ? "revoked" : "active"}\t${access}\n`);
+        }
+        if (!integrations.length) process.stdout.write("no connections\n");
+        return;
+      }
+      if (sub === "grant") {
+        if (!arg) fail("connection grant requires a connection id or name");
+        const grantAll = values.all === true;
+        const none = values.none === true;
+        const wantedPools = values.pool ?? [];
+        const wantedAccounts = values.account ?? [];
+        if (grantAll && (none || wantedPools.length || wantedAccounts.length)) fail("--all cannot be combined with --none, --pool or --account");
+        if (none && (wantedPools.length || wantedAccounts.length)) fail("--none cannot be combined with --pool or --account");
+        if (!grantAll && !none && !wantedPools.length && !wantedAccounts.length) fail("connection grant requires --all, --none, --pool or --account");
+        const overview = await administer("overview", {}) as OwnerOverview;
+        const matches = overview.integrations.filter(i => !i.revoked && (i.id === arg || i.name === arg));
+        if (matches.length !== 1) fail(matches.length ? `ambiguous connection ${arg}; pass its id` : `no active connection ${arg}`);
+        const target = matches[0]!;
+        const poolIds = [...new Set(wantedPools.map(name => {
+          const found = overview.pools.filter(pool => pool.id === name || pool.name === name);
+          if (found.length !== 1) fail(found.length ? `ambiguous pool ${name}` : `no pool ${name}`);
+          return found[0]!.id;
+        }))];
+        const accountIds = [...new Set(wantedAccounts.map(id => {
+          if (!overview.accounts.some(account => account.id === id)) fail(`no account ${id}`);
+          return id;
+        }))];
+        await administer("grants/save", { id: target.id, revision: target.revision, grantAll, poolIds, accountIds });
+        process.stdout.write(grantAll
+          ? `granted ${target.name} (${target.id}) ongoing access to all pools and accounts\n`
+          : none
+            ? `removed all grants from ${target.name} (${target.id})\n`
+            : `updated ${target.name} (${target.id}): ${poolIds.length} pool grant${poolIds.length === 1 ? "" : "s"}, ${accountIds.length} direct account grant${accountIds.length === 1 ? "" : "s"}\n`);
+        return;
+      }
+      if (sub === "revoke") {
+        if (!arg) fail("connection revoke requires a connection id or name");
+        const { integrations } = await administer("overview", {}) as OwnerOverview;
+        const matches = integrations.filter(i => !i.revoked && (i.id === arg || i.name === arg));
+        if (matches.length !== 1) fail(matches.length ? `ambiguous connection ${arg}; pass its id` : `no active connection ${arg}`);
+        await administer("integrations/revoke", { id: matches[0]!.id });
+        process.stdout.write(`revoked ${matches[0]!.name} (${matches[0]!.id})\n`);
+        return;
+      }
+      fail("connection requires list, grant or revoke");
     }
     case "restart": {
       if (!existsSync(join(store.dir, "control.sock"))) fail("the router is not running; start it with aar serve");

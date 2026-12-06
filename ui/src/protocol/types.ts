@@ -71,6 +71,7 @@ export interface Integration {
   name: string;
   revision: number;
   revoked: boolean;
+  grantAll?: boolean;
   poolIds: string[];
   accountIds: string[];
 }

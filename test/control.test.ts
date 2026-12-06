@@ -386,3 +386,61 @@ test("a proxied response's quota windows keep the last read's limit resets", asy
   assert.equal(evidence.get("a").quota?.windows[0]?.usedPercent, 40);
   assert.deepEqual(evidence.get("a").quota?.limitResets, limitResets);
 });
+
+test("grantAll gives ongoing access to current and future pools and accounts, respects experimental providers, and revokes cleanly", { skip: process.platform === "win32" }, async () => {
+  const store = storeFixture();
+  store.saveAccounts([
+    { id: "a1", provider: "claude", home: join(store.dir, "a1") },
+    { id: "old", provider: "claude", home: join(store.dir, "old"), enabled: false, retired: true },
+    { id: "agy1", provider: "antigravity", home: join(store.dir, "agy1") },
+  ]);
+  let registry = new ControlRegistry(store);
+  const token = ctlToken(), id = randomUUID();
+  registry.pair({ id, name: "Trusted YA", tokenHash: hashGatewayToken(token) });
+  let integration = registry.authenticate(`Bearer ${token}`);
+  assert.equal(registry.accounts(integration, true).length, 0);
+  assert.equal(registry.pools(integration).length, 0);
+  assert.equal(registry.ownerIntegrations()[0]!.grantAll, false);
+
+  assert.throws(() => registry.grant({ id, revision: 1, grantAll: "yes" }), /invalid grantAll/);
+  // Enabling grantAll without repeating poolIds/accountIds succeeds and survives restart.
+  registry.grant({ id, revision: 1, grantAll: true });
+  registry = new ControlRegistry(store);
+  integration = registry.authenticate(`Bearer ${token}`);
+  assert.equal(registry.ownerIntegrations()[0]!.grantAll, true);
+
+  // Retired accounts stay excluded; disabled experimental providers stay hidden until enabled.
+  assert.deepEqual(registry.accounts(integration, true).map(a => [a.id, a.directAccountAccess]), [["a1", true]]);
+  assert.throws(() => registry.account(integration, "agy1"), /Antigravity/);
+
+  // Adding a new account and pool later makes them available automatically without editing grants.
+  store.saveAccounts([...store.loadAccounts(), { id: "a2", provider: "claude", home: join(store.dir, "a2") }]);
+  const pool = registry.savePool({ id: randomUUID(), name: "All Claude", provider: "claude", policy: "manual", accountIds: ["a1", "a2"], revision: 0 }) as { id: string };
+  assert.deepEqual(registry.pools(integration).map(p => p.id), [pool.id]);
+  assert.deepEqual(registry.accounts(integration, true).map(a => [a.id, a.directAccountAccess]), [["a1", true], ["a2", true]]);
+
+  // Both direct and pool bindings on the newly added resources prepare, commit and authorize inference.
+  const evidence = new PoolEvidence(async () => [], async () => { throw Error("unexpected"); });
+  evidence.setCatalog("a2", [{ id: "m1", name: "M1" }]);
+  const directId = randomUUID(), poolBindId = randomUUID();
+  registry.prepare(integration, { id: directId, accountId: "a2", provider: "claude", model: "m1", tokenHash: hashGatewayToken(generateGatewayToken()) });
+  registry.transition(integration, directId, "commit", evidence);
+  registry.preparePool(integration, { id: poolBindId, poolId: pool.id, accountId: "a2", provider: "claude", model: "m1", tokenHash: hashGatewayToken(generateGatewayToken()) }, evidence);
+  registry.transition(integration, poolBindId, "commit", evidence);
+  assert.equal(registry.clients().length, 2);
+
+  // Enabling the experimental provider exposes its accounts and pools automatically too.
+  const agyPool = registry.savePool({ id: randomUUID(), name: "Agy", provider: "antigravity", policy: "manual", accountIds: ["agy1"], revision: 0 }) as { id: string };
+  assert.deepEqual(registry.pools(integration).map(p => p.id), [pool.id], "experimental pool stays hidden while provider is off");
+  store.saveSettings({ ...store.loadSettings(), experimentalProviders: { antigravity: true } });
+  assert.deepEqual(registry.pools(integration).map(p => p.id), [pool.id, agyPool.id]);
+  assert.deepEqual(registry.accounts(integration, true).map(a => a.id), ["a1", "agy1", "a2"]);
+
+  // Turning grantAll off immediately blocks uncovered bindings while preserving explicitly granted ones.
+  registry.grant({ id, revision: 2, grantAll: false, poolIds: [pool.id], accountIds: [] });
+  assert.equal(registry.ownerIntegrations()[0]!.grantAll, false);
+  assert.deepEqual(registry.clients().map(c => c.id), [poolBindId], "direct binding dropped; explicitly granted pool binding kept");
+  assert.throws(() => registry.transition(integration, directId, "inspect"), /pinned account or pool grant removed/);
+  assert.equal((registry.transition(integration, poolBindId, "inspect") as { state: string }).state, "committed");
+  assert.throws(() => registry.prepare(integration, { id: randomUUID(), accountId: "a2", provider: "claude", model: "m1", tokenHash: hashGatewayToken(generateGatewayToken()) }), /direct account access not granted/);
+});

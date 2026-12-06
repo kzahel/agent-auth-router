@@ -44,4 +44,22 @@ describe("PoolEditor", () => {
     await userEvent.selectOptions(screen.getByRole("combobox", { name: "Provider" }), "codex");
     expect(screen.getByRole("checkbox", { name: "/profiles/a" })).toHaveProperty("checked", false);
   });
+
+  it("notes all-access connections separately and does not rewrite their grants", async () => {
+    const mixed = overview({
+      ...state,
+      integrations: [
+        ...state.integrations,
+        { id: "full", name: "Server YA", revision: 2, revoked: false, grantAll: true, poolIds: [], accountIds: [] },
+      ],
+    });
+    const app = await fakeApp({ overview: () => mixed });
+    await app.router.reload();
+    app.render(<PoolEditor pool={pool} overview={mixed} onClose={() => {}} />);
+    expect(screen.queryByRole("checkbox", { name: "Server YA" })).toBeNull();
+    expect(screen.getByText("Always available to all-access connections: Server YA.")).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Save pool" }));
+    await waitFor(() => expect(app.called("pools/save")).toHaveLength(1));
+    expect(app.called("grants/save")).toHaveLength(0);
+  });
 });

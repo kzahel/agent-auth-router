@@ -109,10 +109,17 @@ The CLI owns token exchange and persistence.
 
 Integration discovery includes `directAccountAccess`; accounts visible solely
 through pools cannot be used for direct standalone allocation. Pool allocations
-must retain the exact pool grant and membership. Removing a grant, member or
-account blocks future requests without account substitution. Already accepted
-streams may finish. Owner metadata includes affected committed binding counts.
-Usage/catalog refresh remains explicit and per account.
+must retain the exact pool grant and membership. An owner may alternatively set
+`grantAll: true` on a specific integration (via `grants/save`, `pairings/approve`,
+`aar connection grant <id-or-name> --all`, `aar pairing approve CODE --all`, or
+the **All pools and accounts (ongoing)** toggle in the UI) to grant ongoing
+access to every current and future non-deleted pool and non-retired account,
+subject to experimental-provider enablement. Pairing still defaults to no
+access (`grantAll: false`). `aar connection list|grant|revoke` administers
+paired connections from the CLI. Removing a grant (including turning `grantAll`
+off), member or account blocks future requests without account substitution.
+Already accepted streams may finish. Owner metadata includes affected committed
+binding counts. Usage/catalog refresh remains explicit and per account.
 
 ## Migration
 

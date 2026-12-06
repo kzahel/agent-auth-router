@@ -16,6 +16,7 @@ import ui from "../styles/ui.module.css";
 export function PairDevice({ overview }: { overview: Overview }) {
   const { api, router } = useApp();
   const [code, setCode] = useState("");
+  const [grantAll, setGrantAll] = useState(false);
   const [pools, setPools] = useState<ReadonlySet<string>>(new Set());
   const [approved, setApproved] = useState<string>();
   const [saving, save] = useAction();
@@ -26,9 +27,14 @@ export function PairDevice({ overview }: { overview: Overview }) {
       <form id="pair-form" className={ui.card} onSubmit={(event) => {
         event.preventDefault();
         void save(async () => {
-          const result = await api("pairings/approve", { userCode: code, poolIds: [...pools] }) as { name: string };
+          const result = await api("pairings/approve", {
+            userCode: code,
+            poolIds: grantAll ? [] : [...pools],
+            ...(grantAll ? { grantAll: true } : {}),
+          }) as { name: string };
           setApproved(result.name);
           setCode("");
+          setGrantAll(false);
           setPools(new Set());
           await router.reload();
         });
@@ -44,11 +50,19 @@ export function PairDevice({ overview }: { overview: Overview }) {
           <input name="userCode" value={code} autoComplete="off" spellCheck={false} placeholder="XXXX-XXXX" maxLength={16}
             onChange={(event) => { setCode(event.target.value); setApproved(undefined); }} />
         </label>
-        <fieldset>
-          <legend>Pool access</legend>
-          <CheckList id="pair-pools" selected={pools} onChange={setPools} items={overview.pools.map(p => ({ value: p.id, label: `${p.name} · ${p.provider}` }))}
-            empty={<p className={ui.hint}>No pools yet. The device pairs with no access until you grant some.</p>} />
-        </fieldset>
+        <label className={ui.check}>
+          <input type="checkbox" checked={grantAll} onChange={(event) => setGrantAll(event.target.checked)} />
+          All pools and accounts (ongoing)
+        </label>
+        {grantAll ? (
+          <p className={ui.hint}>Includes every current and future pool and account. Experimental providers still follow Settings.</p>
+        ) : (
+          <fieldset>
+            <legend>Pool access</legend>
+            <CheckList id="pair-pools" selected={pools} onChange={setPools} items={overview.pools.map(p => ({ value: p.id, label: `${p.name} · ${p.provider}` }))}
+              empty={<p className={ui.hint}>No pools yet. The device pairs with no access until you grant some.</p>} />
+          </fieldset>
+        )}
         <div className={ui.actions}>
           <button type="submit" disabled={saving || !code.trim()}>Approve</button>
         </div>

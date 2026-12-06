@@ -22,7 +22,7 @@ export function ConnectionsTab() {
         {integrations.map(i => (
           <article key={i.id} className={ui.card}>
             <h3>{i.name}</h3>
-            <p className={ui.badge}>{i.revoked ? "Revoked" : `${i.poolIds.length} pool grants · ${i.accountIds.length} direct account grants`}</p>
+            <p className={ui.badge}>{i.revoked ? "Revoked" : i.grantAll ? "All pools & accounts (ongoing)" : `${i.poolIds.length} pool grants · ${i.accountIds.length} direct account grants`}</p>
             {!i.revoked && (
               <div className={ui.actions}>
                 <button type="button" onClick={() => setEditing(current => ({ integration: i, opened: (current?.opened ?? 0) + 1 }))}>Manage access</button>

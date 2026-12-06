@@ -239,3 +239,27 @@ test("without a public origin nothing extra listens and the dashboard link is lo
   assert.equal(minted.publicUrl, undefined);
   assert.equal((await ownerRequest(store, "overview", {})).publicOrigin, undefined);
 });
+
+test("device pairing approved with grantAll receives future pools and accounts over HTTPS", { skip }, async t => {
+  const { port, store } = await fixture(t);
+  const token = ctlToken(), id = randomUUID();
+  const pending = await send(port, "/control/v1/pair", { body: { id, name: "Server YA", tokenHash: hashGatewayToken(token) } });
+  assert.equal(pending.status, 200);
+  await assert.rejects(ownerRequest(store, "pairings/approve", { userCode: pending.value.userCode, grantAll: "yes" }), /invalid grantAll/);
+  await ownerRequest(store, "pairings/approve", { userCode: pending.value.userCode, grantAll: true });
+  const overview = await ownerRequest(store, "overview", {});
+  assert.equal(overview.integrations.find((i: any) => i.id === id)?.grantAll, true);
+
+  // Pool created after approval is immediately visible and allocatable over HTTPS.
+  const poolId = randomUUID();
+  await ownerRequest(store, "pools/save", { id: poolId, revision: 0, name: "Later", provider: "claude", policy: "manual", accountIds: ["work"] });
+  const remoteOverview = await send(port, "/control/v1/overview", { headers: bearer(token), body: {} });
+  assert.deepEqual(remoteOverview.value.pools.map((p: any) => p.id), [poolId]);
+  assert.deepEqual(remoteOverview.value.accounts.map((a: any) => [a.id, a.directAccountAccess]), [["work", true]]);
+
+  const gateway = generateGatewayToken(), binding = randomUUID();
+  const prepared = await send(port, "/control/v1/bindings/prepare", { headers: bearer(token), body: { id: binding, accountId: "work", provider: "claude", model: "synthetic-model", tokenHash: hashGatewayToken(gateway) } });
+  assert.equal(prepared.status, 200, prepared.text);
+  assert.equal((await send(port, "/control/v1/bindings/commit", { headers: bearer(token), body: { id: binding } })).status, 200);
+  assert.equal((await send(port, "/claude/v1/messages", { headers: bearer(gateway), body: {} })).status, 200);
+});

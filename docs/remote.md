@@ -84,8 +84,10 @@ The same protocol-1 operations as the socket ([control](control.md)), under
    same ID is refused (409). An already approved ID answers `{state: "active"}`.
 3. YA shows the code and link. The link opens the dashboard's Connections tab.
 4. The owner types the code into **Connections → Pair a device** and chooses
-   pool access in the same step, or runs `aar pairing approve CODE --pool NAME`
-   on the router host.
+   pool access (or **All pools and accounts (ongoing)**) in the same step, or
+   runs `aar pairing approve CODE --pool NAME` or `aar pairing approve CODE --all`
+   on the router host. Existing connections can also be updated with
+   `aar connection grant <id-or-name> --all|--none|--pool NAME|--account ID`.
 5. YA polls `GET /control/v1/pair/status` with its token. While waiting, that
    and every other authenticated operation answer 403
    `{code: "pairing_pending", userCode, expiresAt}`. After approval, status

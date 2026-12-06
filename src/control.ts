@@ -23,7 +23,7 @@ import { CredentialUnavailable, LOGIN_IN_PROGRESS, ProviderTurnedOff, type Crede
 import type { StateStore } from "./state.ts";
 import { EXPERIMENTAL_PROVIDERS, isProvider, providerDisabledMessage, type AccountConfig, type GatewayClientRecord, type Provider } from "./types.ts";
 
-interface Integration { id: string; name: string; tokenHash: string; accountIds: string[]; poolIds: string[]; revision: number; revoked: boolean }
+interface Integration { id: string; name: string; tokenHash: string; accountIds: string[]; poolIds: string[]; grantAll?: boolean; revision: number; revoked: boolean }
 interface Binding {
   id: string; integrationId: string; accountId: string; provider: Provider;
   model: string; tokenHash: string; state: "prepared" | "committed" | "cancelled";
@@ -194,16 +194,28 @@ export class ControlRegistry {
   private current(integration: Integration): Integration {
     return this.state.integrations.find(i => i.id === integration.id && !i.revoked) ?? reject(401, "integration revoked");
   }
+  private directAccountAccess(integration: Integration, accountId: string): boolean {
+    const i = this.current(integration);
+    if (i.accountIds.includes(accountId)) return true;
+    return i.grantAll === true && this.store.loadAccounts().some(a => a.id === accountId && !a.retired);
+  }
   private visibleIds(integration: Integration): Set<string> {
     const i = this.current(integration);
+    if (i.grantAll === true) {
+      return new Set([
+        ...this.store.loadAccounts().filter(a => !a.retired).map(a => a.id),
+        ...i.accountIds,
+        ...this.grantedPools(i).flatMap(p => p.accountIds),
+      ]);
+    }
     return new Set([...i.accountIds, ...this.grantedPools(i).flatMap(p => p.accountIds)]);
   }
   /** Experimental providers the owner has left off; integrations are offered nothing of theirs. */
   disabledProviders(): Provider[] { return EXPERIMENTAL_PROVIDERS.filter(p => !this.store.providerEnabled(p)); }
   /** Every pool the owner sees; for an integration, the granted ones whose provider is on. */
   pools(integration?: Integration): Pool[] { return integration ? this.grantedPools(integration).filter(p => this.store.providerEnabled(p.provider)) : (this.state.pools ?? []).filter(p => !p.deleted); }
-  private grantedPools(integration: Integration): Pool[] { const granted = this.current(integration).poolIds; return (this.state.pools ?? []).filter(p => !p.deleted && granted.includes(p.id)); }
-  ownerIntegrations() { return this.state.integrations.map(({ id, name, accountIds, poolIds, revision, revoked }) => ({ id, name, accountIds, poolIds, revision, revoked })); }
+  private grantedPools(integration: Integration): Pool[] { const i = this.current(integration); return (this.state.pools ?? []).filter(p => !p.deleted && (i.grantAll === true || i.poolIds.includes(p.id))); }
+  ownerIntegrations() { return this.state.integrations.map(({ id, name, accountIds, poolIds, grantAll, revision, revoked }) => ({ id, name, accountIds, poolIds, grantAll: grantAll === true, revision, revoked })); }
   private validGrants(poolIds: unknown, accountIds: unknown): { poolIds: string[]; accountIds: string[] } {
     if (!Array.isArray(poolIds) || poolIds.length > 256 || new Set(poolIds).size !== poolIds.length || poolIds.some(id => !this.pools().some(p => p.id === id))) reject(400, "invalid pool grants");
     if (!Array.isArray(accountIds) || accountIds.length > 256 || new Set(accountIds).size !== accountIds.length || accountIds.some(id => !this.store.loadAccounts().some(a => a.id === id))) reject(400, "invalid account grants");
@@ -213,8 +225,17 @@ export class ControlRegistry {
     const id = field(body, "id", UUID), i = this.state.integrations.find(i => i.id === id) ?? reject(404, "integration not found");
     if (i.revoked) reject(409, "integration revoked");
     if (body.revision !== i.revision) reject(409, "grants changed; reload before editing");
-    const { poolIds, accountIds } = this.validGrants(body.poolIds, body.accountIds ?? i.accountIds);
-    this.change(state => { const next = state.integrations.find(i => i.id === id)!; next.poolIds = poolIds; next.accountIds = accountIds; next.revision++; });
+    if (body.grantAll !== undefined && typeof body.grantAll !== "boolean") reject(400, "invalid grantAll");
+    const grantAll = body.grantAll === undefined ? i.grantAll === true : body.grantAll;
+    const rawPools = body.poolIds === undefined && body.grantAll !== undefined ? i.poolIds : body.poolIds;
+    const { poolIds, accountIds } = this.validGrants(rawPools, body.accountIds ?? i.accountIds);
+    this.change(state => {
+      const next = state.integrations.find(i => i.id === id)!;
+      next.poolIds = poolIds;
+      next.accountIds = accountIds;
+      if (grantAll) next.grantAll = true; else delete next.grantAll;
+      next.revision++;
+    });
     return { updated: true };
   }
   pool(integration: Integration, id: string): Pool {
@@ -254,8 +275,8 @@ export class ControlRegistry {
   private poolAllows(b: Binding): boolean {
     const i = this.state.integrations.find(i => i.id === b.integrationId && !i.revoked);
     if (!i) return false;
-    if (!b.poolId) return i.accountIds.includes(b.accountId);
-    const p = this.state.pools?.find(p => p.id === b.poolId && i.poolIds.includes(p.id) && !p.deleted);
+    if (!b.poolId) return i.accountIds.includes(b.accountId) || (i.grantAll === true && this.store.loadAccounts().some(a => a.id === b.accountId && !a.retired));
+    const p = this.state.pools?.find(p => p.id === b.poolId && (i.grantAll === true || i.poolIds.includes(p.id)) && !p.deleted);
     return !!p?.accountIds.includes(b.accountId);
   }
   poolMetadata(p: Pool, integration?: Integration): object {
@@ -549,12 +570,14 @@ export class ControlRegistry {
     const code = normalizePairingCode(body.userCode) ?? reject(400, "Enter the 8-character code shown on the device");
     this.prunePending();
     const request = [...this.pending.values()].find(p => p.userCode === code) ?? reject(404, "No pending pairing has that code; check the code shown on the device, or pair again if it expired");
+    if (body.grantAll !== undefined && typeof body.grantAll !== "boolean") reject(400, "invalid grantAll");
+    const grantAll = body.grantAll === true;
     const { poolIds, accountIds } = this.validGrants(body.poolIds ?? [], body.accountIds ?? []);
     if (this.state.integrations.some(i => i.id === request.id)) reject(409, "pairing identity already used");
     if (this.state.integrations.length >= 256) reject(409, "integration limit reached");
-    this.change(state => state.integrations.push({ id: request.id, name: request.name, tokenHash: request.tokenHash, accountIds, poolIds, revision: 1, revoked: false }));
+    this.change(state => state.integrations.push({ id: request.id, name: request.name, tokenHash: request.tokenHash, accountIds, poolIds, ...(grantAll ? { grantAll: true } : {}), revision: 1, revoked: false }));
     this.pending.delete(request.id);
-    this.events?.write("pairing", { action: "approved", integrationId: request.id, address: request.address });
+    this.events?.write("pairing", { action: "approved", integrationId: request.id, address: request.address, ...(grantAll ? { grantAll: true } : {}) });
     return { id: request.id, name: request.name };
   }
   denyPairing(body: Record<string, unknown>): object {
@@ -576,7 +599,9 @@ export class ControlRegistry {
    * launch on an existing pin reaches the refusal that names the cause.
    */
   accounts(integration?: Integration, offered = false) {
-    return this.store.loadAccounts().filter((a) => (!integration || (this.visibleIds(integration).has(a.id) && (!offered || this.store.providerEnabled(a.provider))))).map((a) => ({ id: a.id, ...(integration && a.nickname ? { displayName: a.nickname } : {}), ...(!integration ? { home: a.home, nickname: a.nickname ?? null, credentialStore: a.credentialStore ?? "file", usageCeiling: a.usageCeiling ?? null } : {}), provider: a.provider, enabled: a.enabled !== false, directAccountAccess: !integration || this.current(integration).accountIds.includes(a.id), retired: a.retired === true, bindingCount: this.state.bindings.filter(b => b.accountId === a.id && b.state === "committed" && (!integration || b.integrationId === integration.id)).length, revision: a.revision ?? 0, renewal: accountHelper(a) ? "unverified" : "manual", loginExpiresAt: this.loginExpiry(a.id) ?? null }));
+    const current = integration ? this.current(integration) : undefined;
+    const visible = current ? this.visibleIds(current) : undefined;
+    return this.store.loadAccounts().filter((a) => (!current || (visible!.has(a.id) && (!offered || this.store.providerEnabled(a.provider))))).map((a) => ({ id: a.id, ...(current && a.nickname ? { displayName: a.nickname } : {}), ...(!current ? { home: a.home, nickname: a.nickname ?? null, credentialStore: a.credentialStore ?? "file", usageCeiling: a.usageCeiling ?? null } : {}), provider: a.provider, enabled: a.enabled !== false, directAccountAccess: !current || current.accountIds.includes(a.id) || (current.grantAll === true && !a.retired), retired: a.retired === true, bindingCount: this.state.bindings.filter(b => b.accountId === a.id && b.state === "committed" && (!current || b.integrationId === current.id)).length, revision: a.revision ?? 0, renewal: accountHelper(a) ? "unverified" : "manual", loginExpiresAt: this.loginExpiry(a.id) ?? null }));
   }
   prepare(integration: Integration, body: Record<string, unknown>): object {
     const id = field(body, "id", UUID), accountId = field(body, "accountId"), model = field(body, "model"), tokenHash = field(body, "tokenHash", HASH);
@@ -592,7 +617,7 @@ export class ControlRegistry {
       if (existing.state === "prepared" && existing.createdAt + PREPARE_MS <= Date.now()) reject(409, "allocation expired");
       return this.metadata(existing);
     }
-    if (!this.current(integration).accountIds.includes(accountId)) reject(403, "direct account access not granted; allocate through a pool");
+    if (!this.directAccountAccess(integration, accountId)) reject(403, "direct account access not granted; allocate through a pool");
     if (this.state.bindings.length >= 100_000) reject(409, "binding limit reached");
     const binding: Binding = { id, integrationId: integration.id, accountId, provider: account.provider, model, tokenHash, state: "prepared", createdAt: Date.now(), ...(serviceTier ? { serviceTier } : {}), ...(body.thinking === undefined ? {} : { thinking: body.thinking as string }) };
     this.change((state) => state.bindings.push(binding));

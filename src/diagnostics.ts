@@ -241,6 +241,7 @@ export async function diagnose(store: StateStore, options: DiagnosticOptions = {
     }
     for (const integration of control.integrations) {
       if (!Array.isArray(integration.accountIds) || !Array.isArray(integration.poolIds)) throw new Error();
+      if (integration.grantAll !== undefined && typeof integration.grantAll !== "boolean") throw new Error();
       if (integration.revoked) continue;
       if (integration.accountIds.some((id: string) => !accounts?.some(a => a.id === id)) || integration.poolIds.some((id: string) => !pools.some(p => p.id === id && !p.deleted))) add("grants-invalid", "error", "router", "An active integration grants missing accounts or pools.", "integrations");
     }

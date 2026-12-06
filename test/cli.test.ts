@@ -298,3 +298,68 @@ test("the desktop router refuses restart, and a killed serve parent takes its ro
   serve.child.kill("SIGKILL"); await serve.exited;
   await waitFor(() => !existsSync(join(state, "control.sock")), 10_000);
 });
+
+test("cli manages connections and ongoing grant-all access via pairing approve and connection commands", { skip: process.platform === "win32" }, async (t) => {
+  const { randomBytes, randomUUID } = await import("node:crypto");
+  const { execFile } = await import("node:child_process");
+  const { startRouter } = await import("../src/runtime.ts");
+  const state = tempDir("arcon-"), store = new StateStore(state);
+  store.init();
+  writeFileSync(join(state, "config.json"), JSON.stringify({ listen: { host: "127.0.0.1", port: 0 } }), { mode: 0o600 });
+  store.saveAccounts([{ id: "work", provider: "claude", home: join(state, "work") }]);
+  const runCli = (...args: string[]) => new Promise<{ status: number; stdout: string; stderr: string }>((resolve) => {
+    execFile(process.execPath, ["src/cli.ts", "--state", state, ...args], { encoding: "utf8" }, (error, stdout, stderr) => {
+      resolve({ status: error && typeof error.code === "number" ? error.code : error ? 1 : 0, stdout, stderr });
+    });
+  });
+
+  const router = await startRouter(store, {}, { public: { origin: "https://aar.example.com", port: 0 } });
+  t.after(() => router.close(true));
+  const poolId = randomUUID();
+  await ownerRequest(store, "pools/save", { id: poolId, revision: 0, name: "Work", provider: "claude", policy: "manual", accountIds: ["work"] });
+
+  assert.equal((await runCli("connection", "list")).stdout, "no connections\n");
+
+  // Approve a remote pairing with --all.
+  const token = `aar_ctl_${randomBytes(32).toString("base64url")}`;
+  const id = randomUUID();
+  const pending = await new Promise<{ userCode: string }>((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port: router.public!.port, path: "/control/v1/pair", method: "POST", headers: { host: "aar.example.com", "content-type": "application/json" } }, (res) => {
+      let body = ""; res.on("data", c => { body += c; }); res.on("end", () => resolve(JSON.parse(body)));
+    });
+    req.on("error", reject);
+    req.end(JSON.stringify({ id, name: "Remote YA", tokenHash: hashGatewayToken(token) }));
+  });
+  assert.match((await runCli("pairing", "approve", pending.userCode, "--all", "--pool", "Work")).stderr, /cannot be combined/);
+  const approved = await runCli("pairing", "approve", pending.userCode, "--all");
+  assert.equal(approved.status, 0, approved.stderr);
+  assert.match(approved.stdout, /paired Remote YA with ongoing access to all pools and accounts/);
+
+  // Inspect via connection list (text and JSON).
+  const listed = await runCli("connection", "list");
+  assert.equal(listed.status, 0, listed.stderr);
+  assert.equal(listed.stdout, `${id}\tRemote YA\tactive\tall\n`);
+  const jsonList = JSON.parse((await runCli("connection", "list", "--json")).stdout) as { id: string; grantAll: boolean }[];
+  assert.equal(jsonList[0]!.grantAll, true);
+
+  // Switch from --all to explicit pool + direct account, then --none, then back to --all.
+  assert.match((await runCli("connection", "grant", "Remote YA", "--all", "--pool", "Work")).stderr, /cannot be combined/);
+  assert.match((await runCli("connection", "grant", "Remote YA")).stderr, /requires --all, --none, --pool or --account/);
+  const explicit = await runCli("connection", "grant", "Remote YA", "--pool", "Work", "--account", "work");
+  assert.equal(explicit.status, 0, explicit.stderr);
+  assert.equal((await runCli("connection", "list")).stdout, `${id}\tRemote YA\tactive\tpool:${poolId},account:work\n`);
+
+  const cleared = await runCli("connection", "grant", id, "--none");
+  assert.equal(cleared.status, 0, cleared.stderr);
+  assert.equal((await runCli("connection", "list")).stdout, `${id}\tRemote YA\tactive\tnone\n`);
+
+  const regranted = await runCli("connection", "grant", "Remote YA", "--all");
+  assert.equal(regranted.status, 0, regranted.stderr);
+  assert.equal((await runCli("connection", "list")).stdout, `${id}\tRemote YA\tactive\tall\n`);
+
+  // Revoke via CLI.
+  const revoked = await runCli("connection", "revoke", "Remote YA");
+  assert.equal(revoked.status, 0, revoked.stderr);
+  assert.equal((await runCli("connection", "list")).stdout, `${id}\tRemote YA\trevoked\tall\n`);
+  assert.match((await runCli("connection", "grant", "Remote YA", "--all")).stderr, /no active connection/);
+});

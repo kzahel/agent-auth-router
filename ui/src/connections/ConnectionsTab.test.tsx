@@ -25,8 +25,28 @@ describe("ConnectionsTab", () => {
     await app.router.reload();
     expect(screen.getByRole("checkbox", { name: "Team · codex" })).toHaveProperty("checked", true);
     await userEvent.click(screen.getByRole("button", { name: "Save access" }));
-    await waitFor(() => expect(app.called("grants/save")).toEqual([{ operation: "grants/save", body: { id: "ya", revision: 4, poolIds: ["p1"], accountIds: [] } }]));
+    await waitFor(() => expect(app.called("grants/save")).toEqual([{ operation: "grants/save", body: { id: "ya", revision: 4, grantAll: false, poolIds: ["p1"], accountIds: [] } }]));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Save access" })).toBeNull());
+  });
+
+  it("toggles ongoing all-pools-and-accounts access in the grant editor and shows its badge", async () => {
+    const app = await fakeApp({ overview: () => state });
+    await app.router.reload();
+    app.render(<ConnectionsTab />);
+    await userEvent.click(screen.getByRole("button", { name: "Manage access" }));
+    await userEvent.click(screen.getByRole("checkbox", { name: "All pools and accounts (ongoing)" }));
+    expect(screen.queryByRole("checkbox", { name: "Team · codex" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Save access" }));
+    await waitFor(() => expect(app.called("grants/save")).toEqual([{ operation: "grants/save", body: { id: "ya", revision: 4, grantAll: true, poolIds: [], accountIds: [] } }]));
+
+    const allAccess = overview({
+      ...state,
+      integrations: [{ id: "ya", name: "Yep Anywhere", revision: 5, revoked: false, grantAll: true, poolIds: [], accountIds: [] }],
+    });
+    const app2 = await fakeApp({ overview: () => allAccess });
+    await app2.router.reload();
+    app2.render(<ConnectionsTab />);
+    expect(screen.getByText("All pools & accounts (ongoing)")).toBeTruthy();
   });
 
   it("revokes a connection only after confirmation", async () => {
@@ -57,6 +77,18 @@ describe("ConnectionsTab", () => {
     expect(await screen.findByText("Paired Laptop YA.")).toBeTruthy();
     await userEvent.click(screen.getByRole("button", { name: "Deny" }));
     await waitFor(() => expect(app.called("pairings/deny")).toEqual([{ operation: "pairings/deny", body: { id: "req" } }]));
+  });
+
+  it("approves a device pairing with ongoing access to all pools and accounts", async () => {
+    const waiting = overview({ ...state, publicOrigin: "https://aar.example.com", pairings: [] });
+    const app = await fakeApp({ overview: () => waiting, "pairings/approve": () => ({ id: "req", name: "Server YA" }) });
+    await app.router.reload();
+    app.render(<ConnectionsTab />);
+    await userEvent.type(screen.getByRole("textbox", { name: "Code" }), "4f7q-k9m2");
+    await userEvent.click(screen.getByRole("checkbox", { name: "All pools and accounts (ongoing)" }));
+    expect(screen.queryByRole("checkbox", { name: "Team · codex" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(app.called("pairings/approve")).toEqual([{ operation: "pairings/approve", body: { userCode: "4f7q-k9m2", poolIds: [], grantAll: true } }]));
   });
 
   it("hides pairing when the router has no public origin and nothing is waiting", async () => {
