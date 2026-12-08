@@ -18,7 +18,7 @@ import { accountHelper } from "./helpers.ts";
 import { ADAPTERS, bindingTransport, parseUpstreamOrigin } from "./providers.ts";
 import { readAntigravityCatalog, type AntigravityProbeOptions } from "./antigravity-cli.ts";
 import { fetchAccountQuotas, readAccountQuotas, remainingCapacityUnits, type QuotaReadOptions, type QuotaSnapshot } from "./quotas.ts";
-import { PoolEvidence, burnWithCeiling, eligibility, withCeiling, windowScope, QUOTA_FRESH_MS, POOL_POLICIES, POLICY_LIST, isPoolPolicy, policyVersion, rankCandidates, selectionEvidence, selectionReason, type SelectionEvidence, type Pool, type PoolPolicy } from "./pools.ts";
+import { PoolEvidence, burnWithCeiling, eligibility, withCeiling, windowScope, QUOTA_FRESH_MS, POOL_POLICIES, POLICY_LIST, isPoolPolicy, policyVersion, rankCandidates, selectionEvidence, selectionReason, type CreditPolicy, type SelectionEvidence, type Pool, type PoolPolicy } from "./pools.ts";
 import { CredentialUnavailable, LOGIN_IN_PROGRESS, ProviderTurnedOff, type CredentialCoordinator } from "./coordinator.ts";
 import type { StateStore } from "./state.ts";
 import { EXPERIMENTAL_PROVIDERS, isProvider, providerDisabledMessage, type AccountConfig, type GatewayClientRecord, type Provider } from "./types.ts";
@@ -30,6 +30,8 @@ interface Binding {
   createdAt: number;
   thinking?: string;
   serviceTier?: string;
+  /** The session consented to paid provider credits past the plan limit. */
+  allowCredits?: true;
   policyVersion?: number; selectionEvidence?: SelectionEvidence;
   poolId?: string; policy?: PoolPolicy; request?: string; reason?: string; observedAt?: string | undefined;
 }
@@ -114,6 +116,10 @@ function requestedServiceTier(body: Record<string, unknown>): string | undefined
   if (tier === undefined || tier === null || tier === "default") return undefined;
   if (!validServiceTier(tier)) reject(400, "invalid service tier");
   return tier as string;
+}
+function requestedCredits(body: Record<string, unknown>): boolean {
+  if (body.allowCredits !== undefined && typeof body.allowCredits !== "boolean") reject(400, "invalid allowCredits");
+  return body.allowCredits === true;
 }
 const formatCode = (code: string) => `${code.slice(0, 4)}-${code.slice(4)}`;
 function equalHash(a: string, b: string): boolean {
@@ -299,13 +305,18 @@ export class ControlRegistry {
     const policy = body.policy ?? pool?.policy;
     if (policy !== undefined && !isPoolPolicy(policy)) reject(400, "invalid pool policy");
     const configs = this.store.loadAccounts();
+    const allowCredits = requestedCredits(body);
     const decisions = pool?.accountIds.map(accountId => { const a = accounts.find(a => a.id === accountId), { observation, burn } = this.capped(accountId, evidence, configs); return { accountId,
-      reason: eligibility(pool.provider, !!a?.enabled, model, observation, policy !== "manual", now),
+      reason: eligibility(pool.provider, !!a?.enabled, model, observation, policy !== "manual", now, this.creditPolicy(accountId, allowCredits, configs)),
       ...(model ? { evidence: selectionEvidence(pool.provider, observation, model, this.reservations(pool.id, accountId, now), now, burn) } : {}) }; });
     return { supportedPolicies: POOL_POLICIES, policies: POLICY_LIST, admissionRefresh: true, canManagePools: !integration, observedAt: new Date(now).toISOString(), quotaFreshSeconds: QUOTA_FRESH_MS / 1000,
       pools: this.pools(integration).map(p => this.poolMetadata(p, integration)), accounts,
       ...(integration && disabled.length ? { disabledProviders: disabled } : {}),
       ...(pool ? { selection: { poolId: pool.id, policy, model: model ?? null, decisions } } : {}) };
+  }
+  /** A session's credit consent, subject to the account owner's veto. */
+  private creditPolicy(accountId: string, allow: boolean, accounts = this.store.loadAccounts()): CreditPolicy {
+    return { allow, ownerBlocked: accounts.find(a => a.id === accountId)?.blockCredits === true };
   }
   /** An account's evidence under its owner's usage ceiling, as selection sees it. */
   private capped(accountId: string, evidence: PoolEvidence, accounts = this.store.loadAccounts()) {
@@ -318,13 +329,15 @@ export class ControlRegistry {
     return this.state.bindings.filter(b => b.poolId === poolId && b.accountId === accountId && b.state === "prepared" && b.createdAt + PREPARE_MS > now).length
       + (this.state.sessions ?? []).filter(s => s.poolId === poolId && s.accountId === accountId && s.createdAt + PREPARE_MS > now).length;
   }
-  private rank(pool: Pool, policy: PoolPolicy, model: string, thinking: string | undefined, evidence: PoolEvidence, now: number, serviceTier?: string) {
+  private rank(pool: Pool, policy: PoolPolicy, model: string, thinking: string | undefined, evidence: PoolEvidence, now: number, serviceTier?: string, allowCredits = false) {
     const accounts = this.store.loadAccounts();
     // Every member's decision is kept for the event log, not only the winner's.
     const decisions = pool.accountIds.map(accountId => {
       const a = accounts.find(a => a.id === accountId), { observation: o, burn } = this.capped(accountId, evidence, accounts);
-      const reason = eligibility(pool.provider, !!a && a.enabled !== false, model, o, policy !== "manual", now);
-      return { accountId, eligibility: reason !== "eligible" ? reason : !supportsThinking(o.models.find(m => m.id === model), thinking) ? "thinking-unsupported" : !supportsServiceTier(o.models.find(m => m.id === model), serviceTier) ? "service-tier-unsupported" : "eligible",
+      const reason = eligibility(pool.provider, !!a && a.enabled !== false, model, o, policy !== "manual", now, this.creditPolicy(accountId, allowCredits, accounts));
+      // A credit-only account is offered for consent only when it could then serve the request.
+      const unsupported = !supportsThinking(o.models.find(m => m.id === model), thinking) ? "thinking-unsupported" : !supportsServiceTier(o.models.find(m => m.id === model), serviceTier) ? "service-tier-unsupported" : undefined;
+      return { accountId, eligibility: reason === "eligible" || reason === "credits-required" ? unsupported ?? reason : reason,
         evidence: selectionEvidence(pool.provider, o, model, this.reservations(pool.id, accountId, now), now, burn) };
     });
     const eligible = decisions.filter(d => d.eligibility === "eligible").map(d => d.accountId);
@@ -343,7 +356,8 @@ export class ControlRegistry {
     const manual = body.accountId === undefined ? undefined : field(body, "accountId");
     if (body.thinking !== undefined && !validThinking(body.thinking)) reject(400, "invalid thinking");
     const serviceTier = requestedServiceTier(body);
-    const request = JSON.stringify([poolId, model, body.provider, requestedPolicy ?? null, manual ?? null, tokenHash, ...(body.thinking === undefined ? [] : [body.thinking]), ...(serviceTier ? [{ serviceTier }] : [])]);
+    const allowCredits = requestedCredits(body);
+    const request = JSON.stringify([poolId, model, body.provider, requestedPolicy ?? null, manual ?? null, tokenHash, ...(body.thinking === undefined ? [] : [body.thinking]), ...(serviceTier ? [{ serviceTier }] : []), ...(allowCredits ? [{ allowCredits }] : [])]);
     if (this.state.cancellations?.some(c => c.id === id && c.integrationId === integration.id)) reject(409, "allocation cancelled");
     const existing = this.state.bindings.find(b => b.id === id);
     if (existing && (existing.integrationId !== integration.id || existing.request !== request)) reject(409, "allocation conflicts with existing pin");
@@ -353,7 +367,7 @@ export class ControlRegistry {
     if (policy === "manual" && !manual) reject(400, "manual pool selection requires an account");
     if (policy !== "manual" && manual) reject(400, "automatic selection cannot specify an account");
     if (manual && !pool.accountIds.includes(manual)) reject(403, "account not in pool");
-    return { id, poolId, model, tokenHash, pool, request, existing, policy, manual, serviceTier };
+    return { id, poolId, model, tokenHash, pool, request, existing, policy, manual, serviceTier, allowCredits };
   }
   async preparePoolWithRefresh(integration: Integration, body: Record<string, unknown>, evidence: PoolEvidence, signal: AbortSignal, timeoutMs = 12_000): Promise<object> {
     const initial = this.poolRequest(integration, body);
@@ -377,18 +391,21 @@ export class ControlRegistry {
       // Codex's explicit usage permission expires even for Manual. Refresh
       // only the picked member; keep Manual's eligibility rules and account pin.
       if (initial.manual && initial.pool.provider !== "codex") await evidence.discover([initial.manual], controller.signal, allowed);
-      else await evidence.refreshAdmission(initial.manual ? [initial.manual] : initial.pool.accountIds, initial.pool.provider, initial.model, controller.signal, allowed);
+      else await evidence.refreshAdmission(initial.manual ? [initial.manual] : initial.pool.accountIds, initial.pool.provider, initial.model, controller.signal, allowed, { allow: initial.allowCredits });
       check();
       return this.preparePool(this.current(integration), body, evidence);
     } finally { controller.abort(new ControlError(409, "pool admission ended")); clearTimeout(timer); signal.removeEventListener("abort", abort); }
   }
   preparePool(integration: Integration, body: Record<string, unknown>, evidence: PoolEvidence): object {
-    const { id, poolId, model, tokenHash, pool, request, existing, policy, manual, serviceTier } = this.poolRequest(integration, body);
+    const { id, poolId, model, tokenHash, pool, request, existing, policy, manual, serviceTier, allowCredits } = this.poolRequest(integration, body);
     if (existing) return this.prepare(integration, { id, accountId: existing.accountId, provider: pool.provider, model, tokenHash, thinking: existing.thinking, serviceTier: existing.serviceTier });
     const now = Date.now();
-    const { decisions, eligible, ranked, candidates } = this.rank(pool, policy, model, body.thinking as string | undefined, evidence, now, serviceTier);
+    const { decisions, eligible, ranked, candidates } = this.rank(pool, policy, model, body.thinking as string | undefined, evidence, now, serviceTier, allowCredits);
+    // Accounts the session could use by consenting to credits, so the caller can ask and retry.
+    const creditOnly = candidates.filter(c => c.eligibility === "credits-required" && (!manual || c.accountId === manual));
     const refuse = (message: string): never => {
       this.events?.write("binding", { action: "refuse", bindingId: id, integrationId: integration.id, provider: pool.provider, model, poolId, policy, requestedAccountId: manual ?? null, error: message, candidates });
+      if (creditOnly.length) throw new ControlError(409, message, { code: "credits_required", creditAccounts: creditOnly.map(c => ({ accountId: c.accountId, creditBalance: c.creditBalance ?? null })) });
       return reject(409, message);
     };
     let chosen = manual;
@@ -401,7 +418,7 @@ export class ControlRegistry {
     if (this.state.bindings.length >= 100_000) reject(409, "binding limit reached");
     const selectedEvidence = decisions.find(d => d.accountId === chosen)!.evidence;
     const binding: Binding = { id, integrationId: integration.id, accountId: chosen!, provider: pool.provider, model, tokenHash,
-      state: "prepared", createdAt: now, poolId, policy, request, ...(serviceTier ? { serviceTier } : {}), ...(body.thinking === undefined ? {} : { thinking: body.thinking as string }),
+      state: "prepared", createdAt: now, poolId, policy, request, ...(serviceTier ? { serviceTier } : {}), ...(allowCredits ? { allowCredits: true as const } : {}), ...(body.thinking === undefined ? {} : { thinking: body.thinking as string }),
       policyVersion: policyVersion(policy), selectionEvidence: selectedEvidence,
       reason: selectionReason(policy, selectedEvidence),
       observedAt: evidence.get(chosen!).quota?.observedAt };
@@ -413,7 +430,7 @@ export class ControlRegistry {
   private record(action: "prepare" | "commit" | "cancel", b: Binding, extra: Record<string, unknown> = {}): void {
     this.events?.write("binding", { action, bindingId: b.id, integrationId: b.integrationId, accountId: b.accountId, provider: b.provider, model: b.model, state: b.state,
       poolId: b.poolId ?? null, policy: b.policy ?? "manual", createdAt: new Date(b.createdAt).toISOString(),
-      ...(b.thinking === undefined ? {} : { thinking: b.thinking }), ...(b.serviceTier ? { serviceTier: b.serviceTier } : {}), ...(b.policyVersion === undefined ? {} : { policyVersion: b.policyVersion }),
+      ...(b.thinking === undefined ? {} : { thinking: b.thinking }), ...(b.serviceTier ? { serviceTier: b.serviceTier } : {}), ...(b.allowCredits ? { allowCredits: true } : {}), ...(b.policyVersion === undefined ? {} : { policyVersion: b.policyVersion }),
       ...(b.reason === undefined ? {} : { reason: b.reason }), ...(b.selectionEvidence ? { selectionEvidence: b.selectionEvidence } : {}), ...(b.observedAt ? { observedAt: b.observedAt } : {}), ...extra });
   }
   private sessionJobs = new Map<string, Promise<string>>();
@@ -601,7 +618,7 @@ export class ControlRegistry {
   accounts(integration?: Integration, offered = false) {
     const current = integration ? this.current(integration) : undefined;
     const visible = current ? this.visibleIds(current) : undefined;
-    return this.store.loadAccounts().filter((a) => (!current || (visible!.has(a.id) && (!offered || this.store.providerEnabled(a.provider))))).map((a) => ({ id: a.id, ...(current && a.nickname ? { displayName: a.nickname } : {}), ...(!current ? { home: a.home, nickname: a.nickname ?? null, credentialStore: a.credentialStore ?? "file", usageCeiling: a.usageCeiling ?? null } : {}), provider: a.provider, enabled: a.enabled !== false, directAccountAccess: !current || current.accountIds.includes(a.id) || (current.grantAll === true && !a.retired), retired: a.retired === true, bindingCount: this.state.bindings.filter(b => b.accountId === a.id && b.state === "committed" && (!current || b.integrationId === current.id)).length, revision: a.revision ?? 0, renewal: accountHelper(a) ? "unverified" : "manual", loginExpiresAt: this.loginExpiry(a.id) ?? null }));
+    return this.store.loadAccounts().filter((a) => (!current || (visible!.has(a.id) && (!offered || this.store.providerEnabled(a.provider))))).map((a) => ({ id: a.id, ...(current && a.nickname ? { displayName: a.nickname } : {}), ...(!current ? { home: a.home, nickname: a.nickname ?? null, credentialStore: a.credentialStore ?? "file", usageCeiling: a.usageCeiling ?? null } : {}), provider: a.provider, enabled: a.enabled !== false, ...(a.provider === "codex" ? { creditUse: a.blockCredits ? "blocked" : "on-request" } : {}), directAccountAccess: !current || current.accountIds.includes(a.id) || (current.grantAll === true && !a.retired), retired: a.retired === true, bindingCount: this.state.bindings.filter(b => b.accountId === a.id && b.state === "committed" && (!current || b.integrationId === current.id)).length, revision: a.revision ?? 0, renewal: accountHelper(a) ? "unverified" : "manual", loginExpiresAt: this.loginExpiry(a.id) ?? null }));
   }
   prepare(integration: Integration, body: Record<string, unknown>): object {
     const id = field(body, "id", UUID), accountId = field(body, "accountId"), model = field(body, "model"), tokenHash = field(body, "tokenHash", HASH);
@@ -631,7 +648,7 @@ export class ControlRegistry {
   metadata(b: Binding): object {
     // A cancelled binding cannot infer, so it describes no transport.
     const transport = b.state === "cancelled" ? undefined : bindingTransport(b.provider);
-    return { ...(transport ? { transport } : {}), id: b.id, accountId: b.accountId, provider: b.provider, model: b.model, state: b.state, policy: b.policy ?? "manual", ...(b.poolId ? { poolId: b.poolId, policyVersion: b.policyVersion ?? 1, ...(b.selectionEvidence ? { selectionEvidence: b.selectionEvidence } : {}), reason: b.reason, observedAt: b.observedAt } : {}), routerId: this.routerId };
+    return { ...(transport ? { transport } : {}), id: b.id, accountId: b.accountId, provider: b.provider, model: b.model, state: b.state, policy: b.policy ?? "manual", ...(b.allowCredits ? { allowCredits: true } : {}), ...(b.poolId ? { poolId: b.poolId, policyVersion: b.policyVersion ?? 1, ...(b.selectionEvidence ? { selectionEvidence: b.selectionEvidence } : {}), reason: b.reason, observedAt: b.observedAt } : {}), routerId: this.routerId };
   }
   transition(integration: Integration, id: string, action: "commit" | "cancel" | "inspect", evidence?: PoolEvidence): object {
     if (action === "cancel" && !this.state.bindings.some(b => b.id === id && b.integrationId === integration.id)) {
@@ -646,7 +663,7 @@ export class ControlRegistry {
     if (action !== "cancel") { if (!this.poolAllows(b)) reject(409, "pinned account or pool grant removed"); this.account(integration, b.accountId); }
     if (action === "inspect") return this.metadata(b);
     if (action === "commit" && (b.state === "cancelled" || (b.state === "prepared" && b.createdAt + PREPARE_MS <= Date.now()))) reject(409, "allocation cancelled or expired");
-    if (action === "commit" && b.state === "prepared" && b.poolId && (!evidence || eligibility(b.provider, true, b.model, this.capped(b.accountId, evidence).observation, b.policy !== "manual") !== "eligible" || !supportsThinking(evidence.get(b.accountId).models.find(m => m.id === b.model), b.thinking) || !supportsServiceTier(evidence.get(b.accountId).models.find(m => m.id === b.model), b.serviceTier))) reject(409, "pool evidence changed; refresh and start a new session");
+    if (action === "commit" && b.state === "prepared" && b.poolId && (!evidence || eligibility(b.provider, true, b.model, this.capped(b.accountId, evidence).observation, b.policy !== "manual", Date.now(), this.creditPolicy(b.accountId, b.allowCredits === true)) !== "eligible" || !supportsThinking(evidence.get(b.accountId).models.find(m => m.id === b.model), b.thinking) || !supportsServiceTier(evidence.get(b.accountId).models.find(m => m.id === b.model), b.serviceTier))) reject(409, "pool evidence changed; refresh and start a new session");
     const state = action === "commit" ? "committed" : "cancelled";
     this.change((next) => {
       next.bindings.find((v) => v.id === id)!.state = state;
@@ -769,7 +786,7 @@ export async function startControl(store: StateStore, origin: string, coordinato
   let active = 0, publicActive = 0;
   let stopping = false;
   let closing: Promise<void> | undefined;
-  const capabilities = ["manual-bindings", "account-catalogs", "account-quotas", "pools-v1", "router-owned-pools-v1", "most-remaining-v1", "weekly-pace-v1", "admission-refresh-v1", "quota-inference-headers-v1", "catalog-cli-models-v1", "service-tiers-v1", "gateway-token-header-v1", "antigravity-control-v1", "binding-transport-v1"];
+  const capabilities = ["manual-bindings", "account-catalogs", "account-quotas", "pools-v1", "router-owned-pools-v1", "most-remaining-v1", "weekly-pace-v1", "admission-refresh-v1", "quota-inference-headers-v1", "catalog-cli-models-v1", "service-tiers-v1", "credits-v1", "gateway-token-header-v1", "antigravity-control-v1", "binding-transport-v1"];
   /**
    * One handler for both transports. The owner-only socket also carries owner
    * administration and trusted pairing; the public listener (behind a TLS

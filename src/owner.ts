@@ -439,6 +439,16 @@ export class OwnerService {
       this.store.saveAccounts(this.store.loadAccounts().map(a => a.id === next.id ? next : a));
       return { updated: true, usageCeiling: next.usageCeiling ?? null };
     }
+    if (operation === "accounts/set-credit-use") {
+      const account = this.account(body);
+      if (body.revision !== (account.revision ?? 0)) throw new ControlError(409, "account changed; reload before editing");
+      if (typeof body.allowCredits !== "boolean") throw new ControlError(400, "allowCredits must be true or false");
+      if (account.provider !== "codex") throw new ControlError(400, "credit use applies only to Codex accounts");
+      const next = { ...account, revision: (account.revision ?? 0) + 1 };
+      if (body.allowCredits) delete next.blockCredits; else next.blockCredits = true as const;
+      this.store.saveAccounts(this.store.loadAccounts().map(a => a.id === next.id ? next : a));
+      return { updated: true, allowCredits: body.allowCredits };
+    }
     if (operation === "profiles/discover" || operation === "profiles/inspect") {
       if (!isProvider(body.provider)) throw new ControlError(400, "invalid provider");
       if (operation === "profiles/discover") return { profiles: discoverProfiles(body.provider).map(p => ({ ...p, enrolled: this.store.loadAccounts().some(a => physicalHome(a.home) === physicalHome(p.home)) })) };

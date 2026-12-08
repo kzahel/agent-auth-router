@@ -493,6 +493,17 @@ test("owner profile metadata, optional nicknames and expiry preserve identity an
   assert.deepEqual(store.loadAccounts()[0]!.usageCeiling, { weeklyPercent: 40 }, "an omitted class is uncapped");
   await ownerRequest(store, "accounts/set-usage-ceiling", { id: added.id, revision: 5 });
   assert.equal(store.loadAccounts()[0]!.usageCeiling, undefined, "no percentages removes the ceiling");
+  assert.equal((await ownerRequest(store, "overview")).accounts[0].creditUse, undefined, "credit use is a Codex setting");
+  await assert.rejects(ownerRequest(store, "accounts/set-credit-use", { id: added.id, revision: 6, allowCredits: false }), /only to Codex/);
+  const codex = await ownerRequest(store, "accounts/add", { provider: "codex" });
+  const credits = () => store.loadAccounts().find(a => a.id === codex.id)!;
+  assert.equal((await ownerRequest(store, "overview")).accounts.find((a: { id: string }) => a.id === codex.id).creditUse, "on-request");
+  assert.deepEqual(await ownerRequest(store, "accounts/set-credit-use", { id: codex.id, revision: credits().revision ?? 0, allowCredits: false }), { updated: true, allowCredits: false });
+  await assert.rejects(ownerRequest(store, "accounts/set-credit-use", { id: codex.id, revision: credits().revision ?? 0, allowCredits: "no" }), /true or false/);
+  assert.equal(credits().blockCredits, true);
+  assert.equal((await ownerRequest(store, "overview")).accounts.find((a: { id: string }) => a.id === codex.id).creditUse, "blocked");
+  await ownerRequest(store, "accounts/set-credit-use", { id: codex.id, revision: credits().revision ?? 0, allowCredits: true });
+  assert.equal(credits().blockCredits, undefined);
   await assert.rejects(ownerRequest(store, "accounts/add", { provider: "claude", home: "relative" }), /absolute/);
   const f = fixture();
   f.registry.grant({ id: f.first.id, revision: 1, poolIds: [f.pool.id] });

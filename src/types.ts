@@ -92,6 +92,9 @@ export interface AccountConfig {
   renewBeforeSeconds?: number;
   /** Owner-set share of each window that pools may use; absent means all of it. */
   usageCeiling?: UsageCeiling;
+  /** Owner refusal of paid provider credits (Codex credits) past the plan
+   * limit, even when a session asks to allow them; absent permits the ask. */
+  blockCredits?: true;
 }
 
 /** Whole percentages from 1 to 99 of the account's total use, per window class. */

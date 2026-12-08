@@ -223,6 +223,7 @@ export function validateAccounts(accounts: AccountConfig[]): AccountConfig[] {
     if (!ACCOUNT_ID.test(account.id)) throw new Error(`invalid account id ${JSON.stringify(account.id)}`);
     if (account.nickname !== undefined && (typeof account.nickname !== "string" || account.nickname.length > 80 || /[\x00-\x1f\x7f]/.test(account.nickname))) throw new Error("invalid account nickname");
     if (account.usageCeiling !== undefined && !isUsageCeiling(account.usageCeiling)) throw new Error(`account ${account.id} has an invalid usage ceiling`);
+    if (account.blockCredits !== undefined && account.blockCredits !== true) throw new Error(`account ${account.id} has an invalid credit setting`);
     if (seen.has(account.id)) throw new Error(`duplicate account id ${account.id}`);
     if (!isProvider(account.provider)) throw new Error(`account ${account.id} has unknown provider`);
     if (typeof account.home !== "string" || !account.home.startsWith("/")) {

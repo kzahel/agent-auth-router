@@ -3,7 +3,7 @@ import { useConfirm } from "../app/ConfirmDialog.tsx";
 import { useApp } from "../app/context.tsx";
 import { ActionButton } from "../components/ActionButton.tsx";
 import { FABLE_QUOTA_BUCKET, quotaLabel, quotaVisible } from "../lib/quota.ts";
-import type { Account, LimitResets, LoginStatus } from "../protocol/types.ts";
+import type { Account, LimitResets, LoginStatus, ProviderCredits } from "../protocol/types.ts";
 import { ExpiryBadge } from "../resets/ExpiryBadge.tsx";
 import { useNow } from "../resets/use-now.ts";
 import type { TerminalPresentation } from "../settings/SettingsTab.tsx";
@@ -95,6 +95,10 @@ export function AccountCard({ account: a, login, presentation, showFableQuota, o
     await api("accounts/set-enabled", { id: a.id, revision: a.revision, enabled: !a.enabled });
     await router.reload();
   };
+  const setCreditUse = async () => {
+    await api("accounts/set-credit-use", { id: a.id, revision: a.revision, allowCredits: a.creditUse === "blocked" });
+    await router.reload();
+  };
   const remove = <ActionButton danger action={onRemove}>Remove</ActionButton>;
   const cancelSignIn = login?.status === "running" && (
     <ActionButton action={async () => { await api("accounts/cancel-login", { id: a.id }); await router.reload(); }}>Cancel sign-in</ActionButton>
@@ -116,6 +120,7 @@ export function AccountCard({ account: a, login, presentation, showFableQuota, o
         );
       })}
       {!windows.length && <p className={ui.hint}>Quota not checked</p>}
+      {a.quota?.credits && <p className={ui.hint}>{creditsText(a.quota.credits, a.quota.ordinaryUsageAllowed, a.creditUse)}</p>}
       {a.quota?.limitResets && <LimitResetList resets={a.quota.limitResets} />}
       {(a.error || a.blocked) && <p className={ui.unknown}>{a.blocked ?? a.error}</p>}
       {notice && <p className={notice.urgent ? ui.unknown : ui.hint}>{notice.text}</p>}
@@ -145,6 +150,7 @@ export function AccountCard({ account: a, login, presentation, showFableQuota, o
               <div className={ui.actions} onClick={(event) => { if (event.target instanceof HTMLButtonElement && more.current) more.current.open = false; }}>
                 <ActionButton action={checkSignIn}>Check sign-in</ActionButton>
                 <ActionButton action={onEditNickname}>Edit nickname</ActionButton>
+                {a.provider === "codex" && <ActionButton action={setCreditUse}>{a.creditUse === "blocked" ? "Allow credits on request" : "Block credits"}</ActionButton>}
                 <ActionButton danger={a.enabled} action={setEnabled}>{a.enabled ? "Disable" : "Enable"}</ActionButton>
                 {remove}
               </div>
@@ -155,4 +161,13 @@ export function AccountCard({ account: a, login, presentation, showFableQuota, o
       {notes}
     </article>
   );
+}
+
+/** Credits spend real money, so the line says when a session would draw on them. */
+export function creditsText(credits: ProviderCredits, ordinaryUsageAllowed: boolean | undefined, creditUse: Account["creditUse"]): string {
+  const amount = credits.unlimited ? "unlimited" : credits.balance ?? "balance not reported";
+  if (credits.spendControlReached) return `Credits: ${amount} · spend control reached`;
+  if (!credits.hasCredits && !credits.unlimited) return "Credits: none";
+  if (creditUse === "blocked") return `Credits: ${amount} · blocked for pool sessions`;
+  return `Credits: ${amount} · ${ordinaryUsageAllowed === false ? "sessions that allow credits will spend them" : "used only after included usage runs out, for sessions that allow it"}`;
 }

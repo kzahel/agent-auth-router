@@ -346,6 +346,58 @@ test("tier-aware pool admission preserves retries and pins and rechecks before c
   assert.equal(registry.clients().length, 1);
 });
 
+test("credit consent admits an exhausted Codex account, is part of the retry identity and is rechecked at commit", { skip: process.platform === "win32" }, async () => {
+  const store = storeFixture();
+  store.saveAccounts(["paid", "spent"].map(id => ({ id, provider: "codex" as const, home: join(store.dir, id) })));
+  const registry = new ControlRegistry(store);
+  const token = ctlToken(), id = randomUUID();
+  registry.pair({ id, name: "Credits", tokenHash: hashGatewayToken(token) });
+  const pool = registry.savePool({ id: randomUUID(), name: "Personal", provider: "codex", policy: "weekly-pace", accountIds: ["paid", "spent"], revision: 0 }) as { id: string };
+  registry.grant({ id, revision: 1, poolIds: [pool.id] });
+  const integration = registry.authenticate(`Bearer ${token}`);
+  let credits = { hasCredits: true, unlimited: false, balance: "12.5", spendControlReached: false };
+  const evidence = new PoolEvidence(async () => [{ id: "fixture", name: "Fixture" }], async accountId => {
+    const at = new Date().toISOString();
+    return { accountId, provider: "codex", observedAt: at, status: "ok", ordinaryUsageAllowed: false, ordinaryUsageObservedAt: at,
+      windows: [{ bucket: "codex:primary", windowMinutes: 10080, usedPercent: 100, remainingPercent: 0, resetsAt: null }],
+      ...(accountId === "paid" ? { credits } : {}) };
+  });
+  for (const account of ["paid", "spent"]) await evidence.refresh(account);
+  const request = { id: randomUUID(), poolId: pool.id, provider: "codex", model: "fixture", tokenHash: hashGatewayToken(generateGatewayToken()) };
+  assert.throws(() => registry.preparePool(integration, request, evidence), (error: any) => {
+    assert.match(error.message, /no eligible pool account: credits required, exhausted/);
+    assert.deepEqual(error.details, { code: "credits_required", creditAccounts: [{ accountId: "paid", creditBalance: "12.5" }] });
+    return true;
+  });
+  assert.throws(() => registry.preparePool(integration, { ...request, id: randomUUID(), allowCredits: "yes" }, evidence), /invalid allowCredits/);
+  assert.throws(() => registry.preparePool(integration, { ...request, id: randomUUID(), serviceTier: "priority" }, evidence), (error: any) => {
+    assert.equal(error.details, undefined, "consent is not suggested for an account that could not serve the request");
+    return true;
+  });
+  const consenting = { ...request, id: randomUUID(), allowCredits: true };
+  const pin = registry.preparePool(integration, consenting, evidence) as { accountId: string; allowCredits?: boolean; reason: string };
+  assert.equal(pin.accountId, "paid");
+  assert.equal(pin.allowCredits, true);
+  assert.match(pin.reason, /spends Codex credits \(balance 12\.5\)/);
+  assert.throws(() => registry.preparePool(integration, { ...consenting, allowCredits: false }, evidence), /conflicts/);
+  assert.deepEqual(registry.preparePool(integration, consenting, evidence), pin, "a retry with the same consent reuses the allocation");
+  credits = { ...credits, spendControlReached: true };
+  evidence.invalidate("paid"); await evidence.refresh("paid");
+  assert.throws(() => registry.transition(integration, consenting.id, "commit", evidence), /evidence changed/);
+  credits = { ...credits, spendControlReached: false };
+  evidence.invalidate("paid"); await evidence.refresh("paid");
+  registry.transition(integration, consenting.id, "commit", evidence);
+
+  store.saveAccounts(store.loadAccounts().map(a => a.id === "paid" ? { ...a, blockCredits: true as const } : a));
+  assert.throws(() => registry.preparePool(integration, { ...consenting, id: randomUUID() }, evidence), (error: any) => {
+    assert.match(error.message, /credits blocked/);
+    assert.equal(error.details, undefined, "an owner veto is not something the session can consent past");
+    return true;
+  });
+  const listed = registry.accounts(integration).find(a => a.id === "paid")!;
+  assert.equal(listed.creditUse, "blocked");
+});
+
 test("limit resets follow the owner's setting: read per quota read, hidden from the overview while off", { skip: process.platform === "win32" }, async t => {
   const store = storeFixture();
   const upstream = await mockUpstream((_req, res, recorded) => {

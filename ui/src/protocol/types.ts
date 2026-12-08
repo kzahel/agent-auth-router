@@ -37,6 +37,14 @@ export interface LimitResets {
   error?: string;
 }
 
+/** Paid Codex credits the provider spends after included usage runs out. */
+export interface ProviderCredits {
+  hasCredits: boolean;
+  unlimited: boolean;
+  balance: string | null;
+  spendControlReached: boolean;
+}
+
 export interface Account {
   id: string;
   home?: string;
@@ -49,7 +57,9 @@ export interface Account {
   bindingCount?: number;
   freshness: "fresh" | "stale" | "unknown";
   windows: (QuotaWindow & { scope: string })[];
-  quota?: { observedAt: string; limitResets?: LimitResets } | null;
+  quota?: { observedAt: string; limitResets?: LimitResets; ordinaryUsageAllowed?: boolean; credits?: ProviderCredits } | null;
+  /** Whether a session may consent to paid credits on this account. */
+  creditUse?: "on-request" | "blocked";
   error?: string | null;
   blocked?: string | null;
   /** When the saved login needs an interactive sign-in, as last read by the router. */

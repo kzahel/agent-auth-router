@@ -1,6 +1,6 @@
 // Pool observations are metadata only. Reading an overview never runs a provider.
 import type { CatalogModel, CliModel } from "./contract.ts";
-import { CLAUDE_FABLE_WEEKLY_BUCKET, normalizeResponseHeaderQuotas, type QuotaRead, type QuotaSnapshot, type QuotaWindow, type ResponseHeaders } from "./quotas.ts";
+import { CLAUDE_FABLE_WEEKLY_BUCKET, creditsUsable, normalizeResponseHeaderQuotas, type QuotaRead, type QuotaSnapshot, type QuotaWindow, type ResponseHeaders } from "./quotas.ts";
 import type { Provider, UsageCeiling } from "./types.ts";
 
 export const POOL_POLICIES = ["manual", "round-robin", "most-remaining", "weekly-pace"] as const;
@@ -43,7 +43,13 @@ export interface SelectionEvidence {
   /** Lowest (share of the week elapsed − percent used) across started applicable weekly windows.
    * Positive means behind pace: allowance that would otherwise go unused at reset. */
   weeklyPacePercent: number | null;
+  /** Included usage is refused but the provider would spend credits; such an
+   * account is chosen only for a session that allows credits, and ranks last. */
+  creditsRequired?: true;
+  creditBalance?: string | null;
 }
+/** A session's consent to paid credits, and the account owner's veto. */
+export interface CreditPolicy { allow: boolean; ownerBlocked?: boolean }
 export interface Pool {
   id: string; name: string; provider: Provider;
   accountIds: string[]; policy: PoolPolicy; revision: number;
@@ -57,7 +63,7 @@ export const CATALOG_FRESH_MS = 60_000;
 /** CLI model rows change with CLI releases, not per request. */
 export const CLI_MODELS_FRESH_MS = 3_600_000;
 const CLI_MODELS_RETRY_MS = 300_000;
-export type EligibilityReason = "eligible" | "disabled" | "model-required" | "catalog-unknown" | "catalog-stale" | "model-unavailable" | "quota-unknown" | "quota-stale" | "scope-unknown" | "exhausted" | "reset-unverified" | "cooldown" | "auth-unavailable";
+export type EligibilityReason = "eligible" | "disabled" | "model-required" | "catalog-unknown" | "catalog-stale" | "model-unavailable" | "quota-unknown" | "quota-stale" | "scope-unknown" | "exhausted" | "credits-required" | "credits-blocked" | "reset-unverified" | "cooldown" | "auth-unavailable";
 export interface Observation {
   quota: QuotaSnapshot | null;
   /** When the CLI last reported Claude usage, including model-scoped windows. */
@@ -182,11 +188,36 @@ export function selectionEvidence(provider: Provider, observation: Observation, 
     const left = Math.min(Math.max((Date.parse(w.resetsAt!) - now) / (WEEKLY_MINUTES * 60_000), 0), 1);
     return tenth((1 - left) * 100 - w.usedPercent!);
   });
-  return { headroomPercent, limitingBuckets: headroomPercent === null ? [] : windows.filter(w => w.remainingPercent === headroomPercent).map(w => w.bucket).sort(),
+  const quota = observation.quota;
+  const credits = creditsNeeded(provider, observation) ? { creditsRequired: true as const, creditBalance: quota!.credits!.balance } : {};
+  return { ...credits, headroomPercent, limitingBuckets: headroomPercent === null ? [] : windows.filter(w => w.remainingPercent === headroomPercent).map(w => w.bucket).sort(),
     reservations, catalogAt: observation.catalogAt, quotaAt: observation.quota?.observedAt ?? null,
     shortHeadroomPercent: short.length ? Math.min(...short.map(w => w.remainingPercent!)) : null,
     shortProjectedHeadroomPercent: projected?.headroom ?? null, shortBurnPercentPerHour: projected?.rate ?? null,
     weeklyUnstarted: weekly.some(unstarted), weeklyPacePercent: paces.length ? Math.min(...paces) : null };
+}
+/**
+ * Codex's permission and credit read expires on its own clock, which passive
+ * headers do not move; a header that shows the general allowance used up after
+ * a "permitted" read also calls for a new read before admission.
+ */
+function codexPermissionNeedsRead(o: Observation, now: number): boolean {
+  const quota = o.quota;
+  if (quota?.provider !== "codex" || quota.ordinaryUsageAllowed === undefined) return false;
+  const at = Date.parse(quota.ordinaryUsageObservedAt ?? "");
+  if (!Number.isFinite(at) || now - at >= QUOTA_FRESH_MS || now < at) return true;
+  return permissionContradicted(quota);
+}
+/** A "permitted" read followed by a response header that shows the general allowance used up. */
+function permissionContradicted(quota: QuotaSnapshot): boolean {
+  return quota.ordinaryUsageAllowed === true && quota.source === "inference" &&
+    Date.parse(quota.observedAt) > Date.parse(quota.ordinaryUsageObservedAt ?? quota.observedAt) &&
+    quota.windows.some(w => windowScope("codex", w.bucket) === "all" && w.remainingPercent !== null && w.remainingPercent <= 0);
+}
+/** Codex refuses included usage while credits it would spend are on hand. */
+function creditsNeeded(provider: Provider, observation: Observation): boolean {
+  const quota = observation.quota;
+  return provider === "codex" && quota?.ordinaryUsageAllowed === false && creditsUsable(quota.credits);
 }
 const projectedHeadroom = (e: SelectionEvidence) => e.shortProjectedHeadroomPercent ?? e.shortHeadroomPercent;
 const keepsReserve = (e: SelectionEvidence) => (projectedHeadroom(e) ?? 100) >= SHORT_RESERVE_PERCENT;
@@ -210,7 +241,8 @@ function weeklyPaceOrder(a: SelectionEvidence, b: SelectionEvidence, leader: num
 export function rankCandidates(policy: PoolPolicy, candidates: { accountId: string; evidence: SelectionEvidence }[]) {
   const leader = Math.max(-101, ...candidates.filter(c => keepsReserve(c.evidence)).map(c => c.evidence.weeklyPacePercent ?? -101));
   const behind = (e: SelectionEvidence) => policy === "weekly-pace" ? Number(behindPace(e)) : 0;
-  return [...candidates].sort((a, b) => behind(b.evidence) - behind(a.evidence) ||
+  return [...candidates].sort((a, b) => Number(!!a.evidence.creditsRequired) - Number(!!b.evidence.creditsRequired) ||
+    behind(b.evidence) - behind(a.evidence) ||
     a.evidence.reservations - b.evidence.reservations ||
     (policy === "most-remaining" ? (b.evidence.headroomPercent ?? -1) - (a.evidence.headroomPercent ?? -1)
       : policy === "weekly-pace" ? weeklyPaceOrder(a.evidence, b.evidence, leader) : 0));
@@ -218,6 +250,7 @@ export function rankCandidates(policy: PoolPolicy, candidates: { accountId: stri
 /** The persisted, human-readable explanation of an automatic or manual choice. */
 export function selectionReason(policy: PoolPolicy, e: SelectionEvidence): string {
   const spread = "; among accounts with fewest startup reservations";
+  if (e.creditsRequired) return `Credits allowed: included usage is used up, so this session spends Codex credits (balance ${e.creditBalance ?? "not reported"})${policy === "manual" ? "; explicit manual account" : spread}`;
   if (policy === "most-remaining") return `Most remaining: tightest window has ${e.headroomPercent}% remaining${spread}`;
   if (policy === "round-robin") return "Round robin among eligible accounts";
   if (policy === "manual") return "Explicit manual account";
@@ -231,7 +264,7 @@ export function selectionReason(policy: PoolPolicy, e: SelectionEvidence): strin
     : e.weeklyPacePercent >= 0 ? `${e.weeklyPacePercent} points behind weekly pace` : `${-e.weeklyPacePercent} points ahead of weekly pace`;
   return `Weekly pace: ${pace}; short-window headroom ${short}${among}`;
 }
-export function eligibility(provider: Provider, enabled: boolean, model: string | undefined, observation: Observation, automatic: boolean, now = Date.now()): EligibilityReason {
+export function eligibility(provider: Provider, enabled: boolean, model: string | undefined, observation: Observation, automatic: boolean, now = Date.now(), credits: CreditPolicy = { allow: false }): EligibilityReason {
   if (!enabled) return "disabled";
   if (observation.blocked) return observation.blocked;
   if (!model) return "model-required";
@@ -242,11 +275,27 @@ export function eligibility(provider: Provider, enabled: boolean, model: string 
   const windows = applicableWindows(provider, observation, model);
   if (windows.some(w => observation.usageCeilingBuckets?.includes(w.bucket))) return "exhausted";
   const permission = provider === "codex" ? quota?.ordinaryUsageAllowed : undefined;
-  if (permission === false) return "exhausted";
+  if (permission === false) {
+    if (!creditsNeeded(provider, observation)) return "exhausted";
+    // Credits stand in for the general included allowance only; any other applicable window still binds.
+    const other = windows.filter(w => windowScope(provider, w.bucket) !== "all");
+    if (other.some(w => w.remainingPercent !== null && w.remainingPercent <= 0)) return "exhausted";
+    if (credits.ownerBlocked) return "credits-blocked";
+    // Consent is asked for only when it would admit the account.
+    if (observation.error) return "quota-unknown";
+    if (automatic && other.length) return "scope-unknown";
+    if (!credits.allow) return "credits-required";
+    // Spending money needs current evidence: the credit state is as old as the permission read with it.
+    const at = Date.parse(quota!.ordinaryUsageObservedAt ?? "");
+    if (!Number.isFinite(at) || now - at >= QUOTA_FRESH_MS || now < at) return "quota-stale";
+    return "eligible";
+  }
   if (permission === true) {
     if (observation.error) return "quota-unknown";
     const at = Date.parse(quota!.ordinaryUsageObservedAt ?? quota!.observedAt);
     if (!Number.isFinite(at) || now - at >= QUOTA_FRESH_MS || now < at) return "quota-stale";
+    // A later response showing the allowance used up outranks the permission until a new read.
+    if (permissionContradicted(quota!)) return "quota-stale";
   }
   // Known rejection is retained even when freshness expires; only new evidence clears it.
   if (windows.some((w) => w.remainingPercent !== null && w.remainingPercent <= 0 &&
@@ -320,8 +369,11 @@ export class PoolEvidence {
     if (!windows.length) return false;
     const { blocked: _blocked, cooldownUntil: _cooldownUntil, ...previous } = this.get(id);
     const carried = previous.quota?.windows.filter(w => !windows.some(n => n.bucket === w.bucket)) ?? [];
+    // A header without the window length keeps the probed one, so ceilings and pace still classify it.
+    const merged = windows.map(w => w.windowMinutes !== null ? w
+      : { ...w, windowMinutes: previous.quota?.windows.find(p => p.bucket === w.bucket)?.windowMinutes ?? null });
     this.values.set(id, { ...previous,
-      quota: { ...previous.quota, accountId: id, provider, observedAt: new Date(now).toISOString(), status: "ok", windows: [...windows, ...carried], source: "inference" },
+      quota: { ...previous.quota, accountId: id, provider, observedAt: new Date(now).toISOString(), status: "ok", windows: [...merged, ...carried], source: "inference" },
       error: quotaRefreshFailed(previous.error) ? null : previous.error });
     this.sample(id, windows, now);
     this.onQuota?.(id, this.get(id), { source: "inference", windows, requestId });
@@ -330,19 +382,19 @@ export class PoolEvidence {
   setCatalog(id: string, models: CatalogModel[]): void {
     this.values.set(id, { ...this.get(id), models, catalogAt: new Date(Date.now()).toISOString() });
   }
-  needsRefresh(provider: Provider, model: string, id: string, now = Date.now()): boolean {
+  needsRefresh(provider: Provider, model: string, id: string, now = Date.now(), credits?: CreditPolicy): boolean {
     const o = this.get(id);
     if (o.blocked && Date.parse(o.cooldownUntil ?? "") > now) return false;
-    const reason = eligibility(provider, true, model, o, true, now);
+    const reason = eligibility(provider, true, model, o, true, now, credits);
     return !!o.blocked || !!o.error || !o.catalogAt || now - Date.parse(o.catalogAt) >= CATALOG_FRESH_MS || now < Date.parse(o.catalogAt) ||
       !o.quota || now - Date.parse(o.quota.observedAt) >= QUOTA_FRESH_MS || now < Date.parse(o.quota.observedAt) ||
-      fableQuotaStale(o, model, now) ||
+      fableQuotaStale(o, model, now) || codexPermissionNeedsRead(o, now) ||
       applicableWindows(provider, o, model).some(w => !!w.resetsAt && Date.parse(w.resetsAt) <= now) ||
       ["quota-unknown", "quota-stale", "reset-unverified"].includes(reason);
   }
   /** Demand-owned queue: at most four account reads globally, no retry loop/polling.
    * Aborting a waiter leaves shared reads to finish within their provider deadlines. */
-  async refreshAdmission(ids: string[], provider: Provider, model: string, signal: AbortSignal, allowed: (id: string) => boolean): Promise<void> {
+  async refreshAdmission(ids: string[], provider: Provider, model: string, signal: AbortSignal, allowed: (id: string) => boolean, credits?: CreditPolicy): Promise<void> {
     const wait = async (job: Promise<unknown>) => {
       signal.throwIfAborted();
       let abort!: () => void;
@@ -357,12 +409,12 @@ export class PoolEvidence {
     await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
       for (let id = queue.shift(); id; id = queue.shift()) {
         signal.throwIfAborted();
-        if (!allowed(id) || !this.needsRefresh(provider, model, id)) continue;
+        if (!allowed(id) || !this.needsRefresh(provider, model, id, Date.now(), credits)) continue;
         while (!this.jobs.has(id) && this.jobs.size >= 4) {
           await wait(Promise.race([...this.jobs.values()].map(job => job.catch(() => undefined))));
           signal.throwIfAborted();
         }
-        if (allowed(id) && this.needsRefresh(provider, model, id)) await wait(this.refresh(id).catch(() => undefined));
+        if (allowed(id) && this.needsRefresh(provider, model, id, Date.now(), credits)) await wait(this.refresh(id).catch(() => undefined));
       }
     }));
   }

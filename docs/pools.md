@@ -105,6 +105,65 @@ Selection policies still compare account-relative percentages as documented
 above; normalization is display metadata. Pool refusal messages now include
 the candidate eligibility reasons so integrations can explain the failure.
 
+## Codex credits (2026-12-08)
+
+Codex spends an account's prepaid credits once included usage runs out. On
+2026-12-08 a live turn on a Pro account reporting `ordinaryUsageAllowed: false`
+and 100% weekly use completed, and the reported balance fell by about 0.31
+credits for 5,454 tokens. Pool selection previously called such an account
+`exhausted` and refused it.
+
+- **Tracking.** The `account/rateLimits/read` answer's `credits`
+  (`hasCredits`, `unlimited`, `balance`) and `spendControlReached` are kept as
+  quota `credits`. The balance is the provider's decimal string in its own
+  credit units, not a currency. Credits are as fresh as the
+  `ordinaryUsageObservedAt` read they came with; passive response headers
+  carry them forward without extending that time.
+- **Consent.** Native `/v1/pools/prepare` accepts optional boolean
+  `allowCredits`. Without it, an account whose included usage is refused while
+  usable credits are on hand (held or unlimited, spend control not reached) is
+  `credits-required`, for Manual too. With it, that account is eligible when
+  its permission/credit read is under two minutes old (otherwise
+  `quota-stale`, which admission refreshes), after the usual ceiling,
+  catalog, authentication and cooldown checks. Owner ceilings still apply, so
+  a capped account never spends credits. Credits stand in only for the
+  general included allowance: another exhausted applicable window (such as a
+  model-specific limit) keeps the account `exhausted`. Consent is asked for
+  (`credits-required`) only when it would admit the account: a failed read is
+  `quota-unknown` and, for automatic policies, other unknown-scope windows are
+  `scope-unknown`.
+- **Refresh.** Admission rereads a Codex account whose permission/credit read
+  has expired, consenting or not, so recovered included usage is noticed. It
+  also rereads a "permitted" account once a later response header shows the
+  general allowance used up, and treats that permission as `quota-stale`
+  until the new read, so refresh backoff cannot admit on it. A header without a window length keeps the
+  probed length, so ceilings still classify the window. Consent participates in the retry
+  identity only when true, is stored on the binding and returned in its
+  metadata as `allowCredits: true`, and is rechecked at commit.
+- **Ranking.** Every policy places accounts that would spend credits after
+  all accounts with included usage left. The selection reason names the
+  credit balance, and selection evidence carries `creditsRequired: true` and
+  `creditBalance`.
+- **Refusal.** When no account is eligible and some would be with consent
+  and could then serve the requested thinking and speed (for Manual: the
+  picked account), the 409 reply adds
+  `code: "credits_required"` and `creditAccounts` (`accountId`,
+  `creditBalance`), so an integration can ask and retry with consent.
+- **Owner veto.** `accounts/set-credit-use` (`id`, `revision`,
+  boolean `allowCredits`) stores `blockCredits` on the account. A blocked
+  account is `credits-blocked` even with consent, and that refusal carries no
+  `credits_required` code. Account listings expose
+  `creditUse: "on-request" | "blocked"` on Codex accounts; the default is
+  `on-request`, and the operation refuses other providers. The
+  desktop account card shows the balance and a Block/Allow action.
+- **Capability.** `credits-v1` in `/v1/info`.
+
+Limits: like ceilings, consent only affects admission. A session already
+pinned keeps routing past its plan limit whether or not it consented, because
+the proxy does not gate requests on quota; Codex then spends credits as it does
+for its own CLI. Gateway-client pool selection does not take consent and
+never selects a credit-only account. Claude's `extra_usage` remains ignored.
+
 ## Weekly pace (2026-10-11)
 
 Capability `weekly-pace-v1`, policy `weekly-pace`. It aims to use weekly
@@ -403,7 +462,8 @@ owner mutations are POST `/v1/owner/pools/save` (id/name/provider/accountIds/pol
 and `/v1/owner/pools/remove` (id/revision). Integration use operations include
 `/v1/overview` (optional poolId/model/policy),
 `/v1/overview/refresh` (accountId), and `/v1/pools/prepare` (allocation UUID,
-poolId/provider/model/tokenHash, optional policy and manual accountId).
+poolId/provider/model/tokenHash, optional policy, manual accountId and
+[`allowCredits`](#codex-credits-2026-12-08)).
 Save uses revision 0 for creation and the current revision for updates/deletion.
 Existing binding commit/cancel/inspect operations also handle pool allocations.
 

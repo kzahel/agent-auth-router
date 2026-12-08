@@ -43,6 +43,33 @@ export interface QuotaSnapshot {
   retryAfterSeconds?: number;
   /** Granted usage-limit resets; present only while the owner's limit-reset setting is on. */
   limitResets?: LimitResets;
+  /** Paid Codex credits, read with `ordinaryUsageAllowed` and valid only as long. */
+  credits?: ProviderCredits;
+}
+
+/**
+ * Codex's prepaid credits, which the provider spends once included usage runs
+ * out. Observed 2026-12-08: with `ordinaryUsageAllowed: false` and credits on
+ * hand, a turn completed and the balance fell. `balance` is the provider's
+ * decimal string in its own credit units, not a currency amount.
+ */
+export interface ProviderCredits {
+  hasCredits: boolean;
+  unlimited: boolean;
+  balance: string | null;
+  /** The account's own spend control has stopped further credit use. */
+  spendControlReached: boolean;
+}
+
+/** Credits the provider says it would spend now: held, or unlimited, and not stopped by spend control. */
+export const creditsUsable = (credits: ProviderCredits | undefined): boolean =>
+  !!credits && (credits.hasCredits || credits.unlimited) && !credits.spendControlReached;
+
+export function normalizeCodexCredits(row: Record<string, unknown> | undefined): ProviderCredits | undefined {
+  const credits = object(row?.credits);
+  if (!credits || typeof credits.hasCredits !== "boolean") return undefined;
+  const balance = typeof credits.balance === "string" && /^-?\d{1,15}(\.\d{1,12})?$/.test(credits.balance) ? credits.balance : null;
+  return { hasCredits: credits.hasCredits, unlimited: credits.unlimited === true, balance, spendControlReached: row?.spendControlReached === true };
 }
 
 /** One kind of granted usage-limit reset, as the provider describes it. */
@@ -565,6 +592,7 @@ export async function readAccountQuotas(account: AccountConfig, workDir: string,
     const general = object(object(codex?.rateLimitsByLimitId)?.codex) ?? object(codex?.rateLimits);
     const planType = general?.planType;
     const planCapacityUnits = codexPlanCapacityUnits(planType);
+    const credits = normalizeCodexCredits(general);
     let resets: LimitResets | undefined;
     if (options.limitResets) {
       try { resets = account.provider === "codex" ? normalizeCodexLimitResets(response.value) : await claudeLimitResets(account, options); }
@@ -575,6 +603,7 @@ export async function readAccountQuotas(account: AccountConfig, workDir: string,
       ...(typeof codex?.ordinaryUsageAllowed === "boolean" ? { ordinaryUsageAllowed: codex.ordinaryUsageAllowed, ordinaryUsageObservedAt: new Date().toISOString() } : {}),
       ...(planCapacityUnits !== undefined ? { planCapacityUnits } : {}),
       ...(typeof planType === "string" && /^[a-z_]{1,64}$/.test(planType) ? { planType } : {}),
+      ...(credits ? { credits } : {}),
       ...(resets ? { limitResets: resets } : {})
     });
   } catch {

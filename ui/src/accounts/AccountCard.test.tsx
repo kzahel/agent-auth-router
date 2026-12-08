@@ -37,6 +37,16 @@ describe("AccountCard", () => {
     expect(screen.queryByTestId("limit-resets")).toBeNull();
   });
 
+  it("says whether a Codex account's credits would be spent, and lets the owner block them", async () => {
+    const app = await fakeApp();
+    const credits = { hasCredits: true, unlimited: false, balance: "58833.27", spendControlReached: false };
+    app.render(<AccountCard {...props} account={account("personal", { provider: "codex", creditUse: "on-request", quota: { observedAt: "2026-12-08T21:00:00.000Z", ordinaryUsageAllowed: false, credits } })} />);
+    expect(screen.getByText("Credits: 58833.27 · sessions that allow credits will spend them")).toBeTruthy();
+    await userEvent.click(screen.getByText("More"));
+    await userEvent.click(screen.getByRole("button", { name: "Block credits" }));
+    await waitFor(() => expect(app.called("accounts/set-credit-use").map(c => c.body)).toEqual([{ id: "personal", revision: 1, allowCredits: false }]));
+  });
+
   it("folds More after one of its actions is chosen", async () => {
     const app = await fakeApp();
     const onEditNickname = vi.fn();

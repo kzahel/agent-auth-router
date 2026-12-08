@@ -32,6 +32,14 @@ rl.on("line", (line) => {
       });
       return;
     }
+    if (mode === "credits" || mode === "credits-spend-control") {
+      send({ id: request.id, result: { ordinaryUsageAllowed: false, rateLimits: {
+        limitId: "codex", planType: "pro", rateLimitReachedType: "rate_limit_reached", spendControlReached: mode === "credits-spend-control",
+        primary: { usedPercent: 100, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 86400 },
+        credits: { hasCredits: true, unlimited: false, balance: "58833.2743975000" },
+      } } });
+      return;
+    }
     send({ id: request.id, result: { email: "SECRET-email", token: "SECRET-token", rateLimitsByLimitId: {
       codex: { primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1791000000 },
         secondary: { usedPercent: 0, windowDurationMins: 10080, resetsAt: null } },
