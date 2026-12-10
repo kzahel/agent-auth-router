@@ -389,6 +389,28 @@ test("a consumer can pick an account in an automatic pool; admission refreshes o
   assert.equal(other.policy, "round-robin", "any policy can override the pool default per session");
 });
 
+test("manual admission re-reads a pinned account once its rejection cooldown has elapsed", async t => {
+  const f = fixture(), { short, weekly } = paceFixture(Date.now()), reads: string[] = [];
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const evidence = new PoolEvidence(async accountId => { reads.push(`catalog:${accountId}`); return [{ id: "claude-sonnet-fixture", name: "Fixture" }]; }, async accountId => {
+    reads.push(`quota:${accountId}`);
+    return { accountId, provider: "claude", status: "ok", observedAt: new Date(now).toISOString(), windows: [short(80), weekly(10, 6 * HOUR)] };
+  });
+  await evidence.refresh("b");
+  evidence.reject("b", 429, "60");
+  reads.length = 0;
+  const prepare = () => f.registry.preparePoolWithRefresh(f.integration, { ...f.allocation(), policy: "manual", accountId: "b" }, evidence, new AbortController().signal) as Promise<any>;
+  now += 5_000;
+  await assert.rejects(prepare(), /manual account is not eligible: cooldown/);
+  assert.deepEqual(reads, [], "a running cooldown sends no read");
+  now += 60_000;
+  const picked = await prepare();
+  assert.deepEqual([picked.accountId, picked.policy], ["b", "manual"]);
+  assert.deepEqual(reads.toSorted(), ["catalog:b", "quota:b"], "an elapsed cooldown is cleared by one fresh read of the pinned account");
+  assert.equal(evidence.get("b").blocked, undefined);
+});
+
 test("manual Codex admission refreshes only its selected account's permission and preserves refusals", async (t) => {
   for (const scenario of ["cold", "stale", "fresh", "denied", "failed", "cooldown"] as const) await t.test(scenario, async (scenarioTest) => {
     const f = fixture("codex"), reads: string[] = [];

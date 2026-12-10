@@ -419,7 +419,9 @@ export class ControlRegistry {
       };
       // Codex's explicit usage permission expires even for Manual. Refresh
       // only the picked member; keep Manual's eligibility rules and account pin.
-      if (initial.manual && initial.pool.provider !== "codex") await evidence.discover([initial.manual], controller.signal, allowed);
+      // A recorded rejection clears only on a fresh read, so a blocked pin takes
+      // the refresh path; it reads nothing while the cooldown is still running.
+      if (initial.manual && initial.pool.provider !== "codex" && !evidence.get(initial.manual).blocked) await evidence.discover([initial.manual], controller.signal, allowed);
       else await evidence.refreshAdmission(initial.manual ? [initial.manual] : initial.pool.accountIds, initial.pool.provider, initial.model, controller.signal, allowed, { allow: initial.allowCredits }, initial.sessionSize);
       check();
       return this.preparePool(this.current(integration), body, evidence);
