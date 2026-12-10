@@ -63,10 +63,10 @@ export function writeCodexAuth(home: string, accessToken: string, accountId = "a
   );
 }
 
-export function writeClaudeCredentials(home: string, accessToken: string, expiresAt: number): void {
+export function writeClaudeCredentials(home: string, accessToken: string, expiresAt: number, meta?: { subscriptionType?: string; rateLimitTier?: string }): void {
   writeFileSync(
     join(home, ".credentials.json"),
-    JSON.stringify({ claudeAiOauth: { accessToken, refreshToken: "SECRET-REFRESH-claude", expiresAt, scopes: ["user:inference"] } }),
+    JSON.stringify({ claudeAiOauth: { accessToken, refreshToken: "SECRET-REFRESH-claude", expiresAt, scopes: ["user:inference"], ...meta } }),
   );
 }
 

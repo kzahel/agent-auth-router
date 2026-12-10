@@ -16,8 +16,8 @@ The router appends one JSON object per line to
 | Type | When | Fields beyond the common ones |
 | --- | --- | --- |
 | `router` | the control socket is up; the router closes | `action` (`start`/`stop`), `routerId`, `pid`, `accounts` |
-| `quota` | a usage probe returns, or a proxied 2xx carries rate-limit headers | `accountId`, `provider`, `source` (`probe`/`inference`), `requestId` (inference only), `windows` as the normalizer produced them: `bucket`, `windowMinutes`, `usedPercent`, `remainingPercent`, `resetsAt` |
-| `rejection` | a provider answers 401, 403 or 429 | `accountId`, `provider`, `status`, `retryAfter`, `requestId` |
+| `quota` | a usage probe returns, or a proxied 2xx carries rate-limit headers | `accountId`, `provider`, `source` (`probe`/`inference`), `requestId` (inference only), `windows` as the normalizer produced them: `bucket`, `windowMinutes`, `usedPercent`, `remainingPercent`, `resetsAt`, plus optional `planType`, `rateLimitTier`, `planCapacityUnits`, probe-only Codex `ordinaryUsageAllowed`/`credits`, and `meta` (`status`, `representativeClaim`, `fallbackPercentage`, `windowStatuses`, or probe `activeLimitKind`) |
+| `rejection` | a provider answers 401, 403 or 429 | `accountId`, `provider`, `status`, `retryAfter`, `requestId`, plus optional `windows` and `meta` normalized from the rejection's rate-limit headers (recorded for analysis without altering cooldowns) |
 | `cyber-access` | upstream headers arrive for a Codex `/responses` request with an explicit recognized cyber program | `accountId`, `model`, `program`, `status`, `requestId` |
 | `pairing` | a network pairing request arrives on the public listener, or the owner approves or denies one ([remote](remote.md)) | `action` (`requested`/`approved`/`denied`), `integrationId`, `address` (as the reverse proxy reported it; absent for denials) |
 | `request` | a proxied request ends | the dashboard's request entry: `requestId`, `startedAt`, `endedAt`, `client`, `accountId`, `provider`, `poolId`, `bindingId`, `sessionId`, `route`, `model`, `status`, `outcome`, `bytesUp`, `bytesDown`, `usage`, `estimated` |
@@ -32,8 +32,9 @@ come from probes; the merged view the pool logic uses is not duplicated here.
 its `rank` among eligible accounts (null when ineligible), and its selection
 evidence: `headroomPercent`, `limitingBuckets`, `reservations`, `catalogAt`,
 `quotaAt`, and the Weekly pace fields `shortHeadroomPercent`,
-`shortProjectedHeadroomPercent`, `shortBurnPercentPerHour`, `weeklyUnstarted`
-and `weeklyPacePercent`. A refused prepare records the same list with the `error`
+`shortProjectedHeadroomPercent`, `shortBurnPercentPerHour`, `shortUnstarted`,
+`weeklyUnstarted` and `weeklyPacePercent`, plus optional account metadata
+(`planType`, `rateLimitTier`, `planCapacityUnits`, `usageCeiling`). A refused prepare records the same list with the `error`
 message and the `requestedAccountId` for Manual. Replays of an existing
 binding are not recorded, and expiry of a prepared binding is not an event;
 derive it from `createdAt` plus the five-minute window.

@@ -114,12 +114,22 @@ function control(socketPath: string, path: string, token: string, body: object):
 test("the router records bindings, requests, quota observations and rejections end to end", { skip: process.platform === "win32" }, async t => {
   const store = new StateStore(tempDir("ev-")); store.init();
   const home = join(store.profilesDir, "fixture"); mkdirSync(home);
-  writeClaudeCredentials(home, "synthetic-provider-secret", Date.now() + 3600_000);
-  store.saveAccounts([{ id: "fixture", provider: "claude", home }]);
+  writeClaudeCredentials(home, "synthetic-provider-secret", Date.now() + 3600_000, {
+    subscriptionType: "team",
+    rateLimitTier: "default_claude_max_5x",
+  });
+  store.saveAccounts([{ id: "fixture", provider: "claude", home, usageCeiling: { weeklyPercent: 80 } }]);
   let status = 200;
   const upstream = await mockUpstream((_req, res, recorded) => {
     if (recorded.url === "/v1/models") { res.setHeader("content-type", "application/json"); return res.end(JSON.stringify({ data: [{ id: "synthetic-model" }] })); }
-    res.writeHead(status, { "content-type": "application/json", "anthropic-ratelimit-unified-5h-utilization": "0.25", "anthropic-ratelimit-unified-5h-reset": "1790000000", ...(status === 429 ? { "retry-after": "30" } : {}) });
+    res.writeHead(status, {
+      "content-type": "application/json",
+      "anthropic-ratelimit-unified-5h-utilization": status === 429 ? "1.0" : "0.25",
+      "anthropic-ratelimit-unified-5h-reset": "1790000000",
+      "anthropic-ratelimit-unified-status": status === 429 ? "rejected" : "allowed",
+      "anthropic-ratelimit-unified-representative-claim": "five_hour",
+      ...(status === 429 ? { "retry-after": "30" } : {}),
+    });
     res.end(JSON.stringify({ type: "message", model: "synthetic-model", usage: { input_tokens: 10, output_tokens: 5 } }));
   });
   writePrivateJson(store.configPath, { listen: { host: "127.0.0.1", port: 0 }, upstreams: { claude: upstream.origin } });
@@ -154,15 +164,22 @@ test("the router records bindings, requests, quota observations and rejections e
   const [start, probe, refuse, prepare, commit, observed, ok, rejection, failed, cancel, unprepared, stop] = events as Record<string, any>[];
   assert.equal(start!.routerId, stop!.routerId);
   assert.equal(probe!.accountId, "fixture"); assert.ok(probe!.windows.length > 1, "the probe reports every bucket");
+  assert.equal(probe!.planType, "team"); assert.equal(probe!.rateLimitTier, "default_claude_max_5x"); assert.equal(probe!.planCapacityUnits, 0.25);
   assert.equal(refuse!.candidates[0].eligibility, "model-unavailable"); assert.equal(refuse!.bindingId, allocation.id);
   assert.equal(prepare!.policy, "most-remaining"); assert.equal(prepare!.accountId, "fixture");
-  assert.deepEqual(prepare!.candidates.map((c: any) => [c.accountId, c.eligibility, c.rank, c.headroomPercent]), [["fixture", "eligible", 0, 55]]);
+  // 45% weekly used against an 80% weekly ceiling scales to 56.3% used -> 43.7% remaining.
+  assert.deepEqual(prepare!.candidates.map((c: any) => [c.accountId, c.eligibility, c.rank, c.headroomPercent, c.shortUnstarted, c.planType, c.rateLimitTier, c.planCapacityUnits, c.usageCeiling]),
+    [["fixture", "eligible", 0, 43.7, false, "team", "default_claude_max_5x", 0.25, { weeklyPercent: 80 }]]);
   assert.equal(commit!.previousState, "prepared"); assert.equal(commit!.state, "committed");
   assert.equal(ok!.bindingId, allocation.id); assert.equal(ok!.sessionId, session); assert.equal(ok!.poolId, poolId);
   assert.equal(ok!.outcome, "ok"); assert.equal(ok!.usage.output, 5); assert.equal(ok!.model, "synthetic-model");
   assert.equal(observed!.requestId, ok!.requestId, "header quota joins its request");
   assert.deepEqual(observed!.windows.map((w: any) => [w.bucket, w.remainingPercent, w.resetsAt]), [["five_hour", 75, new Date(1_790_000_000_000).toISOString()]]);
+  assert.equal(observed!.planType, "team"); assert.equal(observed!.rateLimitTier, "default_claude_max_5x"); assert.equal(observed!.planCapacityUnits, 0.25);
+  assert.deepEqual(observed!.meta, { status: "allowed", representativeClaim: "five_hour" });
   assert.equal(rejection!.status, 429); assert.equal(rejection!.retryAfter, "30"); assert.equal(rejection!.requestId, failed!.requestId);
+  assert.deepEqual(rejection!.windows.map((w: any) => [w.bucket, w.usedPercent]), [["five_hour", 100]]);
+  assert.deepEqual(rejection!.meta, { status: "rejected", representativeClaim: "five_hour" });
   assert.equal(failed!.outcome, "error");
   assert.equal(cancel!.accountId, "fixture"); assert.equal(unprepared!.unprepared, true);
 });

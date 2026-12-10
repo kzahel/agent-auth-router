@@ -87,16 +87,23 @@ they cannot extend its two-minute validity. An expired permission triggers an
 admission refresh. This contract is source-inspected in Codex 0.166.0 and covered
 through a synthetic app-server; it is not a live-account qualification.
 
-Quota metadata includes `planType`, `planCapacityUnits` and
-`ordinaryUsageObservedAt` when available. Overview windows add nullable
-`remainingCapacityUnits`, measured against the provider's standard USD 200 plan.
-Codex Plus / Pro 100 / Pro 200 use 0.05 / 0.5 / 1 units of included allowance,
-not 0.1 / 0.5 / 1 from subscription price. These November 2026 defaults combine
-the [previous 5x/20x allowance table](https://learn.chatgpt.com/docs/pricing?translationFallback=fr-FR)
+Quota metadata includes `planType`, optional `rateLimitTier`,
+`planCapacityUnits` and `ordinaryUsageObservedAt` when available. Overview
+windows add nullable `remainingCapacityUnits`, measured against the provider's
+standard USD 200 plan. Codex Plus / Pro 100 / Pro 200 use 0.05 / 0.5 / 1 units
+of included allowance, not 0.1 / 0.5 / 1 from subscription price. These
+November 2026 defaults combine the
+[previous 5x/20x allowance table](https://learn.chatgpt.com/docs/pricing?translationFallback=fr-FR)
 with the [Pro allowance update](https://help.openai.com/en/articles/9793128-about-chatgpt-pro-tiers):
 Pro 100 doubled, the higher Pro 200 allowance remained, and Plus did not change.
-The CLI plan identifiers are `plus`, `prolite`, and `pro`. Other plans and
-Claude remain unknown rather than being counted as full USD 200 subscriptions.
+The CLI plan identifiers are `plus`, `prolite`, and `pro`. Since 2026-12-10,
+Claude probes also record `planType` (from `claudeAiOauth.subscriptionType` or
+`get_usage.subscription_type`), `rateLimitTier` (from
+`claudeAiOauth.rateLimitTier`), and `planCapacityUnits` for recognized Claude
+rate-limit tiers (`default_claude_ai` = 0.05, `default_claude_max_5x` = 0.25,
+`default_claude_max_20x` = 1), and prefer `utilization_precise` /
+`percent_precise` when reported by the CLI. Other plans remain unknown rather
+than being counted as full USD 200 subscriptions.
 A reported zero remaining with explicit permission to continue also has an
 unknown remaining amount. Permission alone cannot quantify headroom.
 

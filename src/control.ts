@@ -337,14 +337,21 @@ export class ControlRegistry {
       const reason = eligibility(pool.provider, !!a && a.enabled !== false, model, o, policy !== "manual", now, this.creditPolicy(accountId, allowCredits, accounts));
       // A credit-only account is offered for consent only when it could then serve the request.
       const unsupported = !supportsThinking(o.models.find(m => m.id === model), thinking) ? "thinking-unsupported" : !supportsServiceTier(o.models.find(m => m.id === model), serviceTier) ? "service-tier-unsupported" : undefined;
+      const q = o.quota;
       return { accountId, eligibility: reason === "eligible" || reason === "credits-required" ? unsupported ?? reason : reason,
-        evidence: selectionEvidence(pool.provider, o, model, this.reservations(pool.id, accountId, now), now, burn) };
+        evidence: selectionEvidence(pool.provider, o, model, this.reservations(pool.id, accountId, now), now, burn),
+        meta: {
+          ...(q?.planType ? { planType: q.planType } : {}),
+          ...(q?.rateLimitTier ? { rateLimitTier: q.rateLimitTier } : {}),
+          ...(q?.planCapacityUnits !== undefined ? { planCapacityUnits: q.planCapacityUnits } : {}),
+          ...(a?.usageCeiling ? { usageCeiling: a.usageCeiling } : {}),
+        } };
     });
     const eligible = decisions.filter(d => d.eligibility === "eligible").map(d => d.accountId);
     const cursor = pool.cursor ? pool.accountIds.indexOf(pool.cursor) : -1;
     const ordered = [...pool.accountIds.slice(cursor + 1), ...pool.accountIds.slice(0, cursor + 1)].filter(id => eligible.includes(id));
     const ranked = rankCandidates(policy, ordered.map(accountId => ({ accountId, evidence: decisions.find(d => d.accountId === accountId)!.evidence }))).map(c => c.accountId);
-    const candidates = decisions.map(d => ({ accountId: d.accountId, eligibility: d.eligibility, rank: ranked.indexOf(d.accountId) < 0 ? null : ranked.indexOf(d.accountId), ...d.evidence }));
+    const candidates = decisions.map(d => ({ accountId: d.accountId, eligibility: d.eligibility, rank: ranked.indexOf(d.accountId) < 0 ? null : ranked.indexOf(d.accountId), ...d.evidence, ...d.meta }));
     return { decisions, eligible, ranked, candidates };
   }
   private poolRequest(integration: Integration, body: Record<string, unknown>) {
@@ -781,7 +788,16 @@ export async function startControl(store: StateStore, origin: string, coordinato
   const evidence = new PoolEvidence(id => catalog(id, true), id => readAccountQuotas(store.loadAccounts().find(a => a.id === id)!, store.workDir, readOptions(id)));
   evidence.onQuota = (id, observation, observed) => {
     metrics.quota(id, observation.quota?.windows ?? []);
-    events?.write("quota", { accountId: id, provider: observation.quota?.provider ?? null, source: observed.source, requestId: observed.requestId ?? null, windows: observed.windows });
+    const q = observation.quota;
+    events?.write("quota", {
+      accountId: id, provider: q?.provider ?? null, source: observed.source, requestId: observed.requestId ?? null, windows: observed.windows,
+      ...(q?.planType ? { planType: q.planType } : {}),
+      ...(q?.rateLimitTier ? { rateLimitTier: q.rateLimitTier } : {}),
+      ...(q?.planCapacityUnits !== undefined ? { planCapacityUnits: q.planCapacityUnits } : {}),
+      ...(observed.source === "probe" && q?.ordinaryUsageAllowed !== undefined ? { ordinaryUsageAllowed: q.ordinaryUsageAllowed } : {}),
+      ...(observed.source === "probe" && q?.credits ? { credits: q.credits } : {}),
+      ...(observed.meta ? { meta: observed.meta } : {}),
+    });
   };
   let active = 0, publicActive = 0;
   let stopping = false;

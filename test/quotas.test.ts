@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { cliVersion, fetchAccountQuotas, normalizeClaudeLimitResets, normalizeClaudeQuotas, normalizeCodexLimitResets, readAccountQuotas, normalizeCodexQuotas, normalizeResponseHeaderQuotas } from "../src/quotas.ts";
+import { claudePlanCapacityUnits, cliVersion, fetchAccountQuotas, normalizeClaudeLimitResets, normalizeClaudeProbeMeta, normalizeClaudeQuotas, normalizeCodexLimitResets, readAccountQuotas, normalizeCodexQuotas, normalizeResponseHeaderMeta, normalizeResponseHeaderQuotas } from "../src/quotas.ts";
 import type { AccountConfig } from "../src/types.ts";
 import { captureLogs, FIXTURES, tempDir, writeClaudeCredentials } from "./support.ts";
 
@@ -45,6 +45,69 @@ test("Claude reports one Fable weekly window from the usage summary or active di
   assert.deepEqual(normalizeClaudeQuotas({ model_scoped: [summary], limits: [meter] }), expected);
   assert.deepEqual(normalizeClaudeQuotas({ model_scoped: [null, { ...summary, utilization: "unknown" }], limits: [meter] }), expected);
   assert.deepEqual(normalizeClaudeQuotas({ model_scoped: [{ ...summary, display_name: "Mythos" }], limits: [{ ...meter, is_active: false }] }), []);
+});
+
+test("Claude usage prefers utilization_precise and percent_precise when present", () => {
+  const reset = "2026-12-17T12:00:00.000Z";
+  assert.deepEqual(normalizeClaudeQuotas({
+    five_hour: { utilization: 21, utilization_precise: 20.4, resets_at: reset },
+    seven_day: { utilization: 3, utilization_precise: 2.1, resets_at: reset },
+    model_scoped: [{ display_name: "Fable", utilization: 46, utilization_precise: 45.9, resets_at: reset }],
+  }), [
+    { bucket: "five_hour", windowMinutes: 300, usedPercent: 20.4, remainingPercent: 79.6, resetsAt: reset },
+    { bucket: "seven_day", windowMinutes: 10080, usedPercent: 2.1, remainingPercent: 97.9, resetsAt: reset },
+    { bucket: "seven_day_fable", windowMinutes: 10080, usedPercent: 45.9, remainingPercent: 54.1, resetsAt: reset },
+  ]);
+  assert.deepEqual(normalizeClaudeQuotas({
+    limits: [{ kind: "weekly_scoped", is_active: true, scope: { model: { display_name: "Fable" } }, percent: 46, percent_precise: 45.9, resets_at: reset }],
+  }), [
+    { bucket: "seven_day_fable", windowMinutes: 10080, usedPercent: 45.9, remainingPercent: 54.1, resetsAt: reset },
+  ]);
+});
+
+test("Claude plan tier capacity, probe active limit, and response header metadata are normalized safely", async () => {
+  assert.equal(claudePlanCapacityUnits("default_claude_ai"), 0.05);
+  assert.equal(claudePlanCapacityUnits("default_claude_max_5x"), 0.25);
+  assert.equal(claudePlanCapacityUnits("default_claude_max_20x"), 1);
+  assert.equal(claudePlanCapacityUnits("unknown_tier"), undefined);
+  assert.equal(claudePlanCapacityUnits(undefined), undefined);
+
+  assert.deepEqual(normalizeClaudeProbeMeta({
+    limits: [
+      { kind: "session", is_active: false },
+      { kind: "weekly_all", is_active: true },
+    ],
+  }), { activeLimitKind: "weekly_all" });
+  assert.equal(normalizeClaudeProbeMeta({ limits: [{ kind: "session", is_active: false }] }), undefined);
+
+  assert.deepEqual(normalizeResponseHeaderMeta("claude", {
+    "anthropic-ratelimit-unified-status": "allowed_warning",
+    "anthropic-ratelimit-unified-representative-claim": "five_hour",
+    "anthropic-ratelimit-unified-fallback-percentage": "0.5",
+    "anthropic-ratelimit-unified-5h-status": "allowed_warning",
+    "anthropic-ratelimit-unified-7d-status": "allowed",
+  }), {
+    status: "allowed_warning",
+    representativeClaim: "five_hour",
+    fallbackPercentage: 0.5,
+    windowStatuses: { five_hour: "allowed_warning", seven_day: "allowed" },
+  });
+  assert.equal(normalizeResponseHeaderMeta("claude", { "anthropic-ratelimit-unified-status": "bad value with spaces" }), undefined);
+  assert.equal(normalizeResponseHeaderMeta("codex", { "anthropic-ratelimit-unified-status": "allowed" }), undefined);
+
+  const account = profile("claude");
+  writeClaudeCredentials(account.home, "synthetic-claude-token", Date.now() + 3600_000, {
+    subscriptionType: "team",
+    rateLimitTier: "default_claude_max_5x",
+  });
+  const read = await readAccountQuotas(account, tempDir(), {
+    claudeCommand: process.execPath,
+    claudeArgs: [join(FIXTURES, "fake-claude-cli.ts"), "ok"],
+  });
+  assert.equal(read.status, "ok");
+  assert.equal(read.planType, "team");
+  assert.equal(read.rateLimitTier, "default_claude_max_5x");
+  assert.equal(read.planCapacityUnits, 0.25);
 });
 
 test("Claude paid overage credits are not a quota window, whether disabled or in use", () => {

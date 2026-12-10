@@ -1,5 +1,5 @@
 import { recoverDesktopSocket } from "./desktop-lifecycle.ts";
-import type { QuotaReadOptions } from "./quotas.ts";
+import { normalizeResponseHeaderMeta, normalizeResponseHeaderQuotas, type QuotaReadOptions } from "./quotas.ts";
 import { startControl } from "./control.ts";
 import { startDashboard, type Dashboard } from "./dashboard.ts";
 import { parsePublicOrigin, startPublic, type PublicListener } from "./public.ts";
@@ -113,7 +113,15 @@ export async function startRouter(store: StateStore, quotaOptions: QuotaReadOpti
     // A reply to a request sent before the provider was turned off starts no cooldown for when it is back on.
     if (provider && !store.providerEnabled(provider)) return;
     control.evidence.reject(accountId, status, retryAfter);
-    if ([401, 403, 429].includes(status)) events?.write("rejection", { accountId, provider: provider ?? null, status, retryAfter: retryAfter ?? null, requestId: requestId ?? null });
+    if ([401, 403, 429].includes(status)) {
+      const rejectionWindows = provider && headers ? normalizeResponseHeaderQuotas(provider, headers, Date.now()) : [];
+      const rejectionMeta = provider && headers ? normalizeResponseHeaderMeta(provider, headers) : undefined;
+      events?.write("rejection", {
+        accountId, provider: provider ?? null, status, retryAfter: retryAfter ?? null, requestId: requestId ?? null,
+        ...(rejectionWindows.length ? { windows: rejectionWindows } : {}),
+        ...(rejectionMeta ? { meta: rejectionMeta } : {}),
+      });
+    }
     // Every successful proxied turn is quota evidence; rejections keep their cooldown path.
     if (provider && headers && status >= 200 && status < 300) control.evidence.observe(accountId, provider, headers, Date.now(), requestId);
   } });

@@ -260,7 +260,7 @@ export const CLAUDE_CLI_ARGS: readonly string[] = [
  * usage read that follows succeeds.
  */
 export type ClaudeProbe = (
-  | { outcome: "completed"; rateLimits: Record<string, unknown> }
+  | { outcome: "completed"; rateLimits: Record<string, unknown>; subscriptionType?: string }
   | Exclude<HelperOutcome, { outcome: "completed" }>
 ) & { cliModels?: CliModel[] };
 
@@ -395,5 +395,7 @@ async function runClaudeProbe(context: HelperContext, options: ClaudeProbeOption
   if (value?.rate_limits_available !== true || !rateLimits) {
     return finish(withModels({ outcome: "failed", detail: "Claude CLI returned no subscription usage; the saved login may need renewal" }));
   }
-  return finish(withModels({ outcome: "completed", rateLimits }));
+  const rawSub = typeof value.subscription_type === "string" ? value.subscription_type.trim().toLowerCase() : "";
+  const subscriptionType = /^[a-z0-9_.-]{1,64}$/.test(rawSub) ? rawSub : undefined;
+  return finish(withModels({ outcome: "completed", rateLimits, ...(subscriptionType ? { subscriptionType } : {}) }));
 }

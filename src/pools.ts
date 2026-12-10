@@ -1,6 +1,6 @@
 // Pool observations are metadata only. Reading an overview never runs a provider.
 import type { CatalogModel, CliModel } from "./contract.ts";
-import { CLAUDE_FABLE_WEEKLY_BUCKET, creditsUsable, normalizeResponseHeaderQuotas, type QuotaRead, type QuotaSnapshot, type QuotaWindow, type ResponseHeaders } from "./quotas.ts";
+import { CLAUDE_FABLE_WEEKLY_BUCKET, creditsUsable, normalizeResponseHeaderMeta, normalizeResponseHeaderQuotas, type QuotaHeaderMeta, type QuotaRead, type QuotaSnapshot, type QuotaWindow, type ResponseHeaders } from "./quotas.ts";
 import type { Provider, UsageCeiling } from "./types.ts";
 
 export const POOL_POLICIES = ["manual", "round-robin", "most-remaining", "weekly-pace"] as const;
@@ -38,6 +38,8 @@ export interface SelectionEvidence {
   shortProjectedHeadroomPercent: number | null;
   /** Recent use of the window that sets the projection, in points per hour; null when unknown. */
   shortBurnPercentPerHour: number | null;
+  /** An applicable short window (e.g. Claude's five_hour) is unused with no reset time. */
+  shortUnstarted: boolean;
   /** An applicable weekly window is unused with no reset time, so its timer starts on first use. */
   weeklyUnstarted: boolean;
   /** Lowest (share of the week elapsed − percent used) across started applicable weekly windows.
@@ -80,9 +82,9 @@ export interface Observation {
   cooldownUntil?: string;
   usageCeilingBuckets?: string[];
 }
-export interface QuotaObserved { source: "inference" | "probe"; windows: QuotaWindow[]; requestId?: string | undefined }
+export interface QuotaObserved { source: "inference" | "probe"; windows: QuotaWindow[]; requestId?: string | undefined; meta?: QuotaHeaderMeta | undefined }
 export const emptyObservation = (): Observation => ({ quota: null, models: [], catalogAt: null, attemptedAt: null, error: null });
-const snapshotOf = ({ cliModels: _cliModels, ...snapshot }: QuotaRead): QuotaSnapshot => snapshot;
+const snapshotOf = ({ cliModels: _cliModels, probeMeta: _probeMeta, ...snapshot }: QuotaRead): QuotaSnapshot => snapshot;
 const cliModelsFresh = (o: Observation, now: number): boolean =>
   !!o.cliModelsAt && now - Date.parse(o.cliModelsAt) < CLI_MODELS_FRESH_MS && now >= Date.parse(o.cliModelsAt);
 
@@ -194,6 +196,7 @@ export function selectionEvidence(provider: Provider, observation: Observation, 
     reservations, catalogAt: observation.catalogAt, quotaAt: observation.quota?.observedAt ?? null,
     shortHeadroomPercent: short.length ? Math.min(...short.map(w => w.remainingPercent!)) : null,
     shortProjectedHeadroomPercent: projected?.headroom ?? null, shortBurnPercentPerHour: projected?.rate ?? null,
+    shortUnstarted: short.some(unstarted),
     weeklyUnstarted: weekly.some(unstarted), weeklyPacePercent: paces.length ? Math.min(...paces) : null };
 }
 /**
@@ -367,6 +370,7 @@ export class PoolEvidence {
   observe(id: string, provider: Provider, headers: ResponseHeaders, now = Date.now(), requestId?: string): boolean {
     const windows = normalizeResponseHeaderQuotas(provider, headers, now);
     if (!windows.length) return false;
+    const meta = normalizeResponseHeaderMeta(provider, headers);
     const { blocked: _blocked, cooldownUntil: _cooldownUntil, ...previous } = this.get(id);
     const carried = previous.quota?.windows.filter(w => !windows.some(n => n.bucket === w.bucket)) ?? [];
     // A header without the window length keeps the probed one, so ceilings and pace still classify it.
@@ -376,7 +380,7 @@ export class PoolEvidence {
       quota: { ...previous.quota, accountId: id, provider, observedAt: new Date(now).toISOString(), status: "ok", windows: [...merged, ...carried], source: "inference" },
       error: quotaRefreshFailed(previous.error) ? null : previous.error });
     this.sample(id, windows, now);
-    this.onQuota?.(id, this.get(id), { source: "inference", windows, requestId });
+    this.onQuota?.(id, this.get(id), { source: "inference", windows, requestId, ...(meta ? { meta } : {}) });
     return true;
   }
   setCatalog(id: string, models: CatalogModel[]): void {
@@ -471,7 +475,7 @@ export class PoolEvidence {
           ...(ok ? { quota: { ...snapshot, source: "probe" }, error: quotaRefreshFailed(previous.error) ? null : previous.error } : {}),
           ...(ok && snapshot.provider === "claude" ? { claudeUsageObservedAt: snapshot.observedAt } : {}),
           ...(read.cliModels ? { cliModels: read.cliModels, cliModelsAt: new Date(Date.now()).toISOString() } : {}) });
-        if (ok) { this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, this.get(id), { source: "probe", windows: snapshot.windows }); }
+        if (ok) { this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, this.get(id), { source: "probe", windows: snapshot.windows, ...(read.probeMeta ? { meta: read.probeMeta } : {}) }); }
         if (!read.cliModels) this.cliRetryAt.set(id, Date.now() + CLI_MODELS_RETRY_MS);
       }).catch(() => { this.cliRetryAt.set(id, Date.now() + CLI_MODELS_RETRY_MS); })
         .finally(() => this.cliReads.delete(id));
@@ -511,7 +515,8 @@ export class PoolEvidence {
         ...(previous.blocked && (previous !== before || error || Date.parse(previous.cooldownUntil!) > Date.now()) ? { blocked: previous.blocked, cooldownUntil: previous.cooldownUntil } : {}),
       };
       this.values.set(id, result);
-      if (snapshot) { this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, result, { source: "probe", windows: snapshot.windows }); }
+      const probeMeta = quota.status === "fulfilled" ? quota.value.probeMeta : undefined;
+      if (snapshot) { this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, result, { source: "probe", windows: snapshot.windows, ...(probeMeta ? { meta: probeMeta } : {}) }); }
       const retry = quota.status === "fulfilled" ? quota.value.retryAfterSeconds : undefined;
       this.retryAt.set(id, Date.now() + (error ? Math.max(5, Math.min(retry ?? 5, 3600)) * 1000 : 1000));
       return result;

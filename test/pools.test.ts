@@ -236,7 +236,10 @@ test("Weekly pace starts unused weekly timers, keeps a short-window reserve, the
 
   const idle = [short(10), weekly(0, null)];
   assert.equal(eligibility("claude", true, "claude-sonnet-fixture", observed(idle), true, now), "eligible");
-  assert.deepEqual(evidence(idle), { ...evidence(idle), weeklyUnstarted: true, weeklyPacePercent: null });
+  assert.deepEqual(evidence(idle), { ...evidence(idle), shortUnstarted: false, weeklyUnstarted: true, weeklyPacePercent: null });
+  const coldShort: QuotaWindow[] = [{ bucket: "five_hour", windowMinutes: 300, usedPercent: 0, remainingPercent: 100, resetsAt: null }, weekly(45, 6 * HOUR)];
+  assert.equal(evidence(coldShort).shortUnstarted, true);
+  assert.equal(evidence(coldShort).weeklyUnstarted, false);
   assert.deepEqual(rank({ expiring, idle }), ["idle", "expiring"], "an unstarted weekly timer outranks everything, even the reserve");
 
   const ahead = [short(SHORT_RESERVE_PERCENT), weekly(60, 72 * HOUR)], tight = [short(SHORT_RESERVE_PERCENT - 1), weekly(10, 6 * HOUR)];

@@ -152,6 +152,11 @@ export function loginEndedReason(loginExpiresAt: number | undefined, now = Date.
 function positiveMs(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
+function planIdentifier(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim().toLowerCase();
+  return /^[a-z0-9_.-]{1,64}$/.test(trimmed) ? trimmed : undefined;
+}
 
 function claudeCredential(value: unknown): ReadResult {
   const oauth = record(record(value)?.claudeAiOauth);
@@ -167,10 +172,14 @@ function claudeCredential(value: unknown): ReadResult {
   if (typeof accessToken !== "string" || !accessToken) {
     return { status: "malformed", reason: "Claude access token absent" };
   }
+  const subscriptionType = planIdentifier(oauth.subscriptionType);
+  const rateLimitTier = planIdentifier(oauth.rateLimitTier);
   return {
     status: "ok",
     credential: { accessToken, expiresAt: positiveMs(oauth.expiresAt), accountId: undefined, revision: revisionOf(accessToken),
-      refreshable, ...(loginExpiresAt !== undefined ? { loginExpiresAt } : {}) },
+      refreshable, ...(loginExpiresAt !== undefined ? { loginExpiresAt } : {}),
+      ...(subscriptionType ? { subscriptionType } : {}),
+      ...(rateLimitTier ? { rateLimitTier } : {}) },
   };
 }
 

@@ -40,6 +40,10 @@ export interface UpstreamCredential {
    * Renewals do not move it.
    */
   loginExpiresAt?: number;
+  /** Non-secret subscription kind from the credential store (e.g. Claude `pro`/`max`/`team`). */
+  subscriptionType?: string;
+  /** Non-secret rate-limit tier from the credential store (e.g. Claude `default_claude_max_5x`). */
+  rateLimitTier?: string;
 }
 
 export type HelperConfig =

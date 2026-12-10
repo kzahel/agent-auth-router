@@ -34,6 +34,8 @@ export interface QuotaSnapshot {
   ordinaryUsageAllowed?: boolean;
   ordinaryUsageObservedAt?: string;
   planType?: string;
+  /** Provider-reported rate-limit tier (e.g. Claude `default_claude_max_5x`). */
+  rateLimitTier?: string;
   /** Included allowance relative to the standard USD 200 plan; absent for unverified plans. */
   planCapacityUnits?: number;
   /** "probe" is an explicit or admission read; "inference" is passively
@@ -145,6 +147,51 @@ export function normalizeResponseHeaderQuotas(provider: Provider, headers: Respo
   return windows;
 }
 
+/** Non-secret rate-limit signals carried by response headers or usage probes. */
+export interface QuotaHeaderMeta {
+  status?: string;
+  representativeClaim?: string;
+  fallbackPercentage?: number;
+  windowStatuses?: Record<string, string>;
+  activeLimitKind?: string;
+}
+
+const META_TOKEN = /^[a-z0-9_.:-]{1,64}$/i;
+const metaToken = (value: unknown): string | undefined =>
+  typeof value === "string" && META_TOKEN.test(value.trim()) ? value.trim().toLowerCase() : undefined;
+
+/**
+ * Non-secret rate-limit header metadata on proxied responses (both 2xx and
+ * 429 rejections) for event-log analysis. Never alters eligibility or cooldowns.
+ */
+export function normalizeResponseHeaderMeta(provider: Provider, headers: ResponseHeaders): QuotaHeaderMeta | undefined {
+  if (provider !== "claude") return undefined;
+  const status = metaToken(header(headers, "anthropic-ratelimit-unified-status"));
+  const representativeClaim = metaToken(header(headers, "anthropic-ratelimit-unified-representative-claim"));
+  const rawFallback = finite(header(headers, "anthropic-ratelimit-unified-fallback-percentage"));
+  const fallbackPercentage = rawFallback !== undefined && rawFallback >= 0 && rawFallback <= 1
+    ? Math.round(rawFallback * 1000) / 1000 : undefined;
+  const five = metaToken(header(headers, "anthropic-ratelimit-unified-5h-status"));
+  const seven = metaToken(header(headers, "anthropic-ratelimit-unified-7d-status"));
+  const windowStatuses = five || seven ? { ...(five ? { five_hour: five } : {}), ...(seven ? { seven_day: seven } : {}) } : undefined;
+  if (!status && !representativeClaim && fallbackPercentage === undefined && !windowStatuses) return undefined;
+  return {
+    ...(status ? { status } : {}),
+    ...(representativeClaim ? { representativeClaim } : {}),
+    ...(fallbackPercentage !== undefined ? { fallbackPercentage } : {}),
+    ...(windowStatuses ? { windowStatuses } : {}),
+  };
+}
+
+/** Extracts non-secret active-limit metadata from Claude's `get_usage.rate_limits`. */
+export function normalizeClaudeProbeMeta(value: unknown): QuotaHeaderMeta | undefined {
+  const result = object(value);
+  if (!result || !Array.isArray(result.limits)) return undefined;
+  const active = result.limits.slice(0, 64).map(object).find(row => row?.is_active === true);
+  const activeLimitKind = metaToken(active?.kind);
+  return activeLimitKind ? { activeLimitKind } : undefined;
+}
+
 /** Dependency overrides for synthetic tests; not exposed in account config. */
 export interface QuotaReadOptions extends AntigravityProbeOptions {
   codexCommand?: string;
@@ -189,6 +236,13 @@ export function codexPlanCapacityUnits(plan: unknown): number | undefined {
   return plan === "plus" ? 0.05 : plan === "prolite" ? 0.5 : plan === "pro" ? 1 : undefined;
 }
 
+// Claude OAuth `rateLimitTier` relative to the 20x (USD 200) tier: 1x Pro = 0.05, 5x = 0.25, 20x = 1.
+export function claudePlanCapacityUnits(rateLimitTier: unknown): number | undefined {
+  return rateLimitTier === "default_claude_ai" ? 0.05
+    : rateLimitTier === "default_claude_max_5x" ? 0.25
+    : rateLimitTier === "default_claude_max_20x" ? 1 : undefined;
+}
+
 /** Remaining allowance in USD 200 plan units, never inferred from permission alone. */
 export function remainingCapacityUnits(quota: QuotaSnapshot, w: QuotaWindow): number | null {
   if (quota.planCapacityUnits === undefined || w.remainingPercent === null ||
@@ -231,7 +285,7 @@ export function normalizeClaudeQuotas(value: unknown): QuotaWindow[] {
   const windows: QuotaWindow[] = [];
   for (const bucket of ["five_hour", "seven_day", "seven_day_oauth_apps", "seven_day_opus", "seven_day_sonnet"]) {
     const data = object(result[bucket]);
-    if (data) windows.push(window(bucket, bucket === "five_hour" ? 300 : 10080, data.utilization, iso(data.resets_at)));
+    if (data) windows.push(window(bucket, bucket === "five_hour" ? 300 : 10080, nonnegative(data.utilization_precise) ?? data.utilization, iso(data.resets_at)));
   }
   const fable = claudeFableWindow(result);
   if (fable) windows.push(fable);
@@ -240,7 +294,7 @@ export function normalizeClaudeQuotas(value: unknown): QuotaWindow[] {
     // router never enables overage, so it is neither headroom nor a limit.
     if (bucket === "extra_usage" || windows.some(w => w.bucket === bucket) || !/^[a-zA-Z0-9_.:-]{1,80}$/.test(bucket)) continue;
     const data = object(value);
-    if (data && "utilization" in data) windows.push(window(bucket, null, data.utilization, iso(data.resets_at)));
+    if (data && "utilization" in data) windows.push(window(bucket, null, nonnegative(data.utilization_precise) ?? data.utilization, iso(data.resets_at)));
   }
   return windows;
 }
@@ -250,18 +304,18 @@ function claudeFableWindow(result: Record<string, unknown>): QuotaWindow | undef
   // The usage summary and the server's display meters can report the same
   // limit. Emit one bucket regardless of which representation is present.
   const summary = Array.isArray(result.model_scoped) ? result.model_scoped.slice(0, 64).map(object).find(
-    row => isFable(row?.display_name) && nonnegative(row?.utilization) !== null,
+    row => isFable(row?.display_name) && (nonnegative(row?.utilization_precise) !== null || nonnegative(row?.utilization) !== null),
   ) : undefined;
-  if (summary) return window(CLAUDE_FABLE_WEEKLY_BUCKET, 10080, summary.utilization, iso(summary.resets_at));
+  if (summary) return window(CLAUDE_FABLE_WEEKLY_BUCKET, 10080, nonnegative(summary.utilization_precise) ?? summary.utilization, iso(summary.resets_at));
 
   const meter = Array.isArray(result.limits) ? result.limits.slice(0, 64).map(object).find(
     row => row?.kind === "weekly_scoped" && row.is_active !== false &&
-      isFable(object(object(row.scope)?.model)?.display_name) && nonnegative(row.percent) !== null,
+      isFable(object(object(row.scope)?.model)?.display_name) && (nonnegative(row.percent_precise) !== null || nonnegative(row.percent) !== null),
   ) : undefined;
-  if (meter) return window(CLAUDE_FABLE_WEEKLY_BUCKET, 10080, meter.percent, iso(meter.resets_at));
+  if (meter) return window(CLAUDE_FABLE_WEEKLY_BUCKET, 10080, nonnegative(meter.percent_precise) ?? meter.percent, iso(meter.resets_at));
 
   const keyed = object(result[CLAUDE_FABLE_WEEKLY_BUCKET]);
-  if (keyed) return window(CLAUDE_FABLE_WEEKLY_BUCKET, 10080, keyed.utilization, iso(keyed.resets_at));
+  if (keyed) return window(CLAUDE_FABLE_WEEKLY_BUCKET, 10080, nonnegative(keyed.utilization_precise) ?? keyed.utilization, iso(keyed.resets_at));
 }
 
 const MAX_RESET_ROWS = 32;
@@ -531,11 +585,11 @@ export function stderrExcerpt(stderr: string): string {
   return scrubbed.length > 160 ? `${scrubbed.slice(0, 160)}…` : scrubbed;
 }
 
-/** A quota read plus the model rows the Claude CLI reported during it. */
-export type QuotaRead = QuotaSnapshot & { cliModels?: CliModel[] };
+/** A quota read plus the model rows and probe metadata reported during it. */
+export type QuotaRead = QuotaSnapshot & { cliModels?: CliModel[]; probeMeta?: QuotaHeaderMeta };
 
 export async function fetchAccountQuotas(account: AccountConfig, workDir: string, options: QuotaReadOptions = {}): Promise<QuotaSnapshot> {
-  const { cliModels: _cliModels, ...snapshot } = await readAccountQuotas(account, workDir, options);
+  const { cliModels: _cliModels, probeMeta: _probeMeta, ...snapshot } = await readAccountQuotas(account, workDir, options);
   return snapshot;
 }
 
@@ -569,7 +623,13 @@ export async function readAccountQuotas(account: AccountConfig, workDir: string,
     }
   }
   let cliModels: CliModel[] | undefined;
-  const read = (snapshot: QuotaSnapshot): QuotaRead => cliModels ? { ...snapshot, cliModels } : snapshot;
+  let claudePlanType: string | undefined;
+  let claudeRateLimitTier: string | undefined;
+  const read = (snapshot: QuotaSnapshot, probeMeta?: QuotaHeaderMeta): QuotaRead => ({
+    ...snapshot,
+    ...(cliModels ? { cliModels } : {}),
+    ...(probeMeta ? { probeMeta } : {}),
+  });
   try {
     let response: ReadResponse;
     if (account.provider === "codex") response = await codexUsage(account, workDir, options);
@@ -579,10 +639,13 @@ export async function readAccountQuotas(account: AccountConfig, workDir: string,
       const credential = await credentialReaderFor("claude", account.home, account.credentialStore)();
       if (credential.status === "signed_out") return unavailable(credential.reason);
       if (credential.status !== "ok") return unavailable("credential unavailable; check official CLI login");
+      claudePlanType = credential.credential.subscriptionType;
+      claudeRateLimitTier = credential.credential.rateLimitTier;
       const helper = account.helper?.kind === "claude-cli" ? account.helper : undefined;
       const probe = await probeClaudeCli({ account, workDir, ...(options.env ? { env: options.env } : {}) }, {
         command: options.claudeCommand ?? helper?.command, args: options.claudeArgs ?? helper?.args, timeoutMs: options.timeoutMs ?? 30_000 });
       response = probe.outcome === "completed" ? { value: probe.rateLimits } : { error: probe.detail };
+      if (probe.outcome === "completed" && !claudePlanType) claudePlanType = probe.subscriptionType;
       cliModels = probe.cliModels;
     }
     if ("error" in response) return read(unavailable(response.error, response.retryAfterSeconds));
@@ -590,8 +653,10 @@ export async function readAccountQuotas(account: AccountConfig, workDir: string,
     if (!windows.length) return read(unavailable("provider returned no recognized quota windows"));
     const codex = account.provider === "codex" ? object(response.value) : undefined;
     const general = object(object(codex?.rateLimitsByLimitId)?.codex) ?? object(codex?.rateLimits);
-    const planType = general?.planType;
-    const planCapacityUnits = codexPlanCapacityUnits(planType);
+    const planType = account.provider === "codex" ? general?.planType : claudePlanType;
+    const rateLimitTier = account.provider === "claude" ? claudeRateLimitTier : undefined;
+    const planCapacityUnits = account.provider === "codex" ? codexPlanCapacityUnits(planType) : claudePlanCapacityUnits(rateLimitTier);
+    const probeMeta = account.provider === "claude" ? normalizeClaudeProbeMeta(response.value) : undefined;
     const credits = normalizeCodexCredits(general);
     let resets: LimitResets | undefined;
     if (options.limitResets) {
@@ -602,10 +667,11 @@ export async function readAccountQuotas(account: AccountConfig, workDir: string,
       ...base, observedAt: new Date().toISOString(), status: "ok", windows,
       ...(typeof codex?.ordinaryUsageAllowed === "boolean" ? { ordinaryUsageAllowed: codex.ordinaryUsageAllowed, ordinaryUsageObservedAt: new Date().toISOString() } : {}),
       ...(planCapacityUnits !== undefined ? { planCapacityUnits } : {}),
-      ...(typeof planType === "string" && /^[a-z_]{1,64}$/.test(planType) ? { planType } : {}),
+      ...(typeof planType === "string" && /^[a-z0-9_.-]{1,64}$/.test(planType) ? { planType } : {}),
+      ...(rateLimitTier ? { rateLimitTier } : {}),
       ...(credits ? { credits } : {}),
       ...(resets ? { limitResets: resets } : {})
-    });
+    }, probeMeta);
   } catch {
     // Process/network/credential errors may contain private data. No raw errors.
     return read(unavailable("quota read failed"));
