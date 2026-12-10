@@ -273,6 +273,96 @@ hour, and the busiest took 161 sessions and peaked at 49% used. The projected
 reserve demotes an account whose stacked sessions burn its short window, once
 10 minutes of samples exist.
 
+## Warm weekly pace and session sizes (2026-12-10)
+
+Capabilities `weekly-pace-warm-v1` and `session-size-v1`. Both are additive:
+Weekly pace keeps `policyVersion` 3, and a prepare without `sessionSize`
+ranks exactly as before.
+
+### Recent starts
+
+Selection evidence gains `recentStarts`: the account's non-cancelled bindings
+(prepared or committed, in any pool or none) and gateway session pins created
+after its last quota observation and within the five-minute prepare window.
+These are starts the quota evidence cannot show yet. Startup reservations
+(`reservations`) are unchanged: they count prepared bindings in this pool only,
+so a consumer that prepares and commits one session at a time leaves none.
+
+### Warm weekly pace
+
+Policy `weekly-pace-warm`, label "Warm weekly pace", `policyVersion` 1. It
+starts idle timers before it uses warm accounts, so windows begin rolling
+early instead of when the warm accounts run low. After credits and size fit
+(below), candidates rank by:
+
+1. An applicable weekly window not started, with `recentStarts` 0.
+2. An applicable short window (Claude's `five_hour`) not started, with
+   `recentStarts` 0 and `headroomPercent` (the tightest applicable window,
+   weekly included) at least the short reserve: 30%, or the session size's
+   percentage. A nearly spent week is not warmed.
+3. Everything else, in Weekly pace version 3 order.
+
+Within tiers 1 and 2, a small or large session prefers the plan size it
+suits (as below), then pace, furthest behind first; ties keep cursor order.
+`recentStarts` makes the jump start one session per account: a second
+launch before that account's usage is observed goes elsewhere. Version 1
+falls back to Weekly pace version 3; bump it whenever that fallback ordering
+changes. Reasons begin "Warm weekly pace:" and name the tier, e.g.
+`short window not started; this session starts its timer (headroom 40%)`.
+
+### Session size
+
+Prepare and `/v1/overview` accept an optional `sessionSize`: `small`,
+`standard` or `large` (anything else is `400 invalid session size`). Omitted,
+nothing changes; an explicit `standard` opts into sizing. The size joins the
+durable request identity, so a retry with another size or none conflicts. It
+is stored on the binding, returned by prepare and inspect, and recorded on
+the binding's `prepare`, `refuse` and `commit` events.
+
+A size sets two targets:
+
+| Size | Claude short-window units | Percentage reserve otherwise |
+|---|---|---|
+| `small` | 0.01 | 15% |
+| `standard` | 0.04 | 30% |
+| `large` | 0.12 | 50% |
+
+Units are USD 200 plan units (Pro 0.05, Max 5x 0.25, Max 20x 1). The
+calibration, observed on Claude on 2026-12-10, put Pro's five-hour window at
+about USD 19 at API rates and Max 5x at about USD 95; Max 20x's USD 380 is an
+extrapolation. For Claude with a known plan, `shortPlanCapacityUnits` is the
+plan's units scaled by the owner's short usage ceiling, and
+`shortProjectedCapacityUnits` is that times the projected short-window
+headroom, rounded to four decimals. The account `fits` when the projected units
+reach the size's target, else it is `tight`; the percentage is not consulted,
+so a Max 20x account at 45% (0.45 units) fits a large session. With no
+calibrated units (unknown Claude tier, Codex, Antigravity, or no short window)
+the account is `unknown` when its projected short headroom keeps the size's
+percentage, else `tight`. Codex plan units are not calibrated for sizing.
+
+Ranking puts `fits` ahead of `unknown` ahead of `tight`, after credits and
+before the policy's own order, in every automatic policy. Nothing is refused:
+when no account fits, Weekly pace and Warm weekly pace still choose among the
+tight ones with the most known projected units first (never letting a cold tight
+account outrank a tighter one with more capacity), then unknown plans by
+projected headroom, and the reason says `every candidate is under the large
+capacity target`. Most remaining and Round robin fall back to their usual order
+within the tight tier. The size's fit also defines the Weekly pace short-window
+reserve, and the pace-band leader is computed per tier so lower-tier candidates
+never disable the band among fitting ones. Within the pace band a small session
+prefers the smallest known plan and a large one the largest; known plans precede
+unknown ones. Reasons end with the size, e.g.
+`; large session (fits, 0.45 short units)`.
+
+Plan units come only from the usage probe. After a restart, response headers
+alone leave them unknown, so a sized Claude admission probes an account whose
+quota came from inference without plan units. A probe that cannot name the
+plan is retried at most every five minutes.
+
+Limits: the targets are fixed constants from one day's observations, the
+projection assumes recent burn continues, and a size is a hint the consumer
+chooses; the router does not measure the session afterwards.
+
 ## Usage ceilings (2026-11-04)
 
 An account lent to a pool by someone who also uses it can carry a ceiling: the
@@ -467,10 +557,11 @@ integration/tripwire tests. These use synthetic credentials and upstreams.
 `pools-v1` is an additive `/v1/info` capability. Authenticated owner-socket
 owner mutations are POST `/v1/owner/pools/save` (id/name/provider/accountIds/policy/revision)
 and `/v1/owner/pools/remove` (id/revision). Integration use operations include
-`/v1/overview` (optional poolId/model/policy),
+`/v1/overview` (optional poolId/model/policy and
+[`sessionSize`](#session-size)),
 `/v1/overview/refresh` (accountId), and `/v1/pools/prepare` (allocation UUID,
-poolId/provider/model/tokenHash, optional policy, manual accountId and
-[`allowCredits`](#codex-credits-2026-12-08)).
+poolId/provider/model/tokenHash, optional policy, manual accountId,
+[`allowCredits`](#codex-credits-2026-12-08) and [`sessionSize`](#session-size)).
 Save uses revision 0 for creation and the current revision for updates/deletion.
 Existing binding commit/cancel/inspect operations also handle pool allocations.
 

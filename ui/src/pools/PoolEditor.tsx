@@ -7,7 +7,7 @@ import { accountLabel } from "../lib/accounts.ts";
 import type { Overview, Pool, Provider } from "../protocol/types.ts";
 import ui from "../styles/ui.module.css";
 
-const NEW_POOL_HINT = "Sessions use the default policy unless the app starting them picks another policy or a specific account. Automatic policies refresh stale quota and model observations when a session starts. Most remaining prefers the greatest headroom in the tightest applicable window. Weekly pace starts unused weekly timers first, backs off accounts whose recent use would leave under 30% short-window headroom at reset, then prefers the account furthest behind its weekly pace, treating accounts within 5 points as even and choosing the one with the most short-window headroom. Sessions that start together spread across accounts behind pace before any account ahead of pace takes one.";
+const NEW_POOL_HINT = "Sessions use the default policy unless the app starting them picks another policy or a specific account. Automatic policies refresh stale quota and model observations when a session starts. Most remaining prefers the greatest headroom in the tightest applicable window. Weekly pace starts unused weekly timers first, backs off accounts whose recent use would leave under 30% short-window headroom at reset, then prefers the account furthest behind its weekly pace, treating accounts within 5 points as even and choosing the one with the most short-window headroom. Sessions that start together spread across accounts behind pace before any account ahead of pace takes one. Warm weekly pace first starts unused weekly timers, then unused five-hour timers on accounts with headroom to spare, one session per account until its usage shows the start; otherwise it follows Weekly pace.";
 
 /**
  * Creates or edits a pool: members, default policy and which connections may
@@ -61,6 +61,7 @@ export function PoolEditor({ pool, overview, onClose }: { pool: Pool | undefined
           <option value="round-robin">Round robin</option>
           <option value="most-remaining">Most remaining</option>
           <option value="weekly-pace">Weekly pace</option>
+          <option value="weekly-pace-warm">Warm weekly pace</option>
         </select>
       </label>
       <fieldset>

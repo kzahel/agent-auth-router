@@ -45,6 +45,18 @@ describe("PoolEditor", () => {
     expect(screen.getByRole("checkbox", { name: "/profiles/a" })).toHaveProperty("checked", false);
   });
 
+  it("offers Warm weekly pace and explains it for a new pool", async () => {
+    const app = await fakeApp();
+    app.render(<PoolEditor pool={undefined} overview={state} onClose={() => {}} />);
+    expect(screen.getByText(/Warm weekly pace first starts unused weekly timers, then unused five-hour timers/)).toBeTruthy();
+    await userEvent.type(screen.getByRole("textbox", { name: "Pool name" }), "Warm");
+    await userEvent.click(screen.getByRole("checkbox", { name: "/profiles/a" }));
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Default policy" }), "Warm weekly pace");
+    await userEvent.click(screen.getByRole("button", { name: "Save pool" }));
+    await waitFor(() => expect(app.called("pools/save")).toHaveLength(1));
+    expect(app.called("pools/save")[0]!.body).toMatchObject({ name: "Warm", provider: "codex", policy: "weekly-pace-warm", accountIds: ["a"], revision: 0 });
+  });
+
   it("notes all-access connections separately and does not rewrite their grants", async () => {
     const mixed = overview({
       ...state,

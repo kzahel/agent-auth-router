@@ -11,6 +11,7 @@ export const POLICY_LABELS: Record<string, string> = {
   "round-robin": "Round robin",
   "most-remaining": "Most remaining",
   "weekly-pace": "Weekly pace",
+  "weekly-pace-warm": "Warm weekly pace",
 };
 
 export function PoolsTab() {

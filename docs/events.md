@@ -21,7 +21,7 @@ The router appends one JSON object per line to
 | `cyber-access` | upstream headers arrive for a Codex `/responses` request with an explicit recognized cyber program | `accountId`, `model`, `program`, `status`, `requestId` |
 | `pairing` | a network pairing request arrives on the public listener, or the owner approves or denies one ([remote](remote.md)) | `action` (`requested`/`approved`/`denied`), `integrationId`, `address` (as the reverse proxy reported it; absent for denials) |
 | `request` | a proxied request ends | the dashboard's request entry: `requestId`, `startedAt`, `endedAt`, `client`, `accountId`, `provider`, `poolId`, `bindingId`, `sessionId`, `route`, `model`, `status`, `outcome`, `bytesUp`, `bytesDown`, `usage`, `estimated` |
-| `binding` | a session binding is prepared, committed, cancelled, or a pool prepare is refused | `action`, `bindingId`, `integrationId`, `accountId`, `provider`, `model`, `poolId`, `policy`, `state`, `createdAt`, and for pool prepares the stored `reason`, `selectionEvidence`, `observedAt` and `candidates` |
+| `binding` | a session binding is prepared, committed, cancelled, or a pool prepare is refused | `action`, `bindingId`, `integrationId`, `accountId`, `provider`, `model`, `poolId`, `policy`, `state`, `createdAt`, `sessionSize` when the session gave one ([pools](pools.md#session-size)), and for pool prepares the stored `reason`, `selectionEvidence`, `observedAt` and `candidates` |
 
 `quota.windows` holds only the windows that read reported. An inference
 response carries the shared windows, so Claude's model-family weeklies still
@@ -33,7 +33,11 @@ its `rank` among eligible accounts (null when ineligible), and its selection
 evidence: `headroomPercent`, `limitingBuckets`, `reservations`, `catalogAt`,
 `quotaAt`, and the Weekly pace fields `shortHeadroomPercent`,
 `shortProjectedHeadroomPercent`, `shortBurnPercentPerHour`, `shortUnstarted`,
-`weeklyUnstarted` and `weeklyPacePercent`, plus optional account metadata
+`weeklyUnstarted` and `weeklyPacePercent`, `recentStarts` (starts on that
+account since its last quota observation), with a session size also
+`sessionSize`, `sessionSizeFit`, `effectiveShortReservePercent` and, for a
+Claude account with a known plan, `shortPlanCapacityUnits` and
+`shortProjectedCapacityUnits`; plus optional account metadata
 (`planType`, `rateLimitTier`, `planCapacityUnits`, `usageCeiling`). A refused prepare records the same list with the `error`
 message and the `requestedAccountId` for Manual. Replays of an existing
 binding are not recorded, and expiry of a prepared binding is not an event;

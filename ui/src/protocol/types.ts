@@ -12,7 +12,7 @@ export interface DiagnosticReport {
   exitCode: 0 | 1 | 2;
   copyText: string;
 }
-export type PoolPolicy = "manual" | "round-robin" | "most-remaining" | "weekly-pace";
+export type PoolPolicy = "manual" | "round-robin" | "most-remaining" | "weekly-pace" | "weekly-pace-warm";
 
 export interface QuotaWindow {
   bucket: string;

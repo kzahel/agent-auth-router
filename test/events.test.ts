@@ -184,6 +184,44 @@ test("the router records bindings, requests, quota observations and rejections e
   assert.equal(cancel!.accountId, "fixture"); assert.equal(unprepared!.unprepared, true);
 });
 
+test("a session size travels over HTTP into the binding and its refuse, prepare and commit events", { skip: process.platform === "win32" }, async t => {
+  const store = new StateStore(tempDir("ev-size-")); store.init();
+  const home = join(store.profilesDir, "fixture"); mkdirSync(home);
+  writeClaudeCredentials(home, "synthetic-provider-secret", Date.now() + 3600_000, { subscriptionType: "max", rateLimitTier: "default_claude_max_5x" });
+  store.saveAccounts([{ id: "fixture", provider: "claude", home }]);
+  const upstream = await mockUpstream((_req, res, recorded) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(recorded.url === "/v1/models" ? { data: [{ id: "synthetic-model" }] } : {}));
+  });
+  writePrivateJson(store.configPath, { listen: { host: "127.0.0.1", port: 0 }, upstreams: { claude: upstream.origin } });
+  const router = await startRouter(store, fakeClaude); t.after(() => router.close());
+  const socket = router.controlSocket!, ctl = "aar_ctl_" + "b".repeat(43), integrationId = randomUUID(), poolId = randomUUID();
+  await control(socket, "/v1/pair", ctl, { id: integrationId, name: "YA", tokenHash: hashGatewayToken(ctl) });
+  await ownerRequest(store, "pools/save", { id: poolId, name: "Work", revision: 0, provider: "claude", policy: "weekly-pace-warm", accountIds: ["fixture"] });
+  await ownerRequest(store, "grants/save", { id: integrationId, revision: 1, poolIds: [poolId] });
+  const allocation = { id: randomUUID(), poolId, model: "synthetic-model", provider: "claude", tokenHash: hashGatewayToken(generateGatewayToken()), sessionSize: "large" };
+
+  assert.deepEqual(await control(socket, "/v1/pools/prepare", ctl, { ...allocation, sessionSize: "huge" }), { status: 400, value: { error: "invalid session size" } });
+  assert.deepEqual(await control(socket, "/v1/overview", ctl, { poolId, model: "synthetic-model", sessionSize: 3 }), { status: 400, value: { error: "invalid session size" } });
+  assert.equal((await control(socket, "/v1/pools/prepare", ctl, { ...allocation, id: randomUUID(), model: "absent", sessionSize: "small" })).status, 409);
+  const prepared = await control(socket, "/v1/pools/prepare", ctl, allocation);
+  assert.equal(prepared.status, 200);
+  // The fake CLI reports 20% of the five-hour window used; Max 5x is 0.25 units, so 0.2 remain.
+  assert.deepEqual([prepared.value.sessionSize, prepared.value.policy, prepared.value.selectionEvidence.shortPlanCapacityUnits, prepared.value.selectionEvidence.shortProjectedCapacityUnits, prepared.value.selectionEvidence.sessionSizeFit],
+    ["large", "weekly-pace-warm", 0.25, 0.2, "fits"]);
+  assert.match(prepared.value.reason, /; large session \(fits, 0.2 short units\)$/);
+  assert.equal((await control(socket, "/v1/pools/prepare", ctl, { ...allocation, sessionSize: "small" })).status, 409, "a retry cannot change the size");
+  const overview = await control(socket, "/v1/overview", ctl, { poolId, model: "synthetic-model", sessionSize: "standard" });
+  assert.deepEqual(overview.value.selection.decisions.map((d: any) => [d.evidence.sessionSize, d.evidence.sessionSizeFit, d.evidence.recentStarts]), [["standard", "fits", 1]]);
+  assert.equal((await control(socket, "/v1/bindings/commit", ctl, { id: allocation.id })).status, 200);
+  await router.close();
+
+  const bindings = readEvents(join(store.dir, "events")).filter(e => e.type === "binding");
+  assert.deepEqual(bindings.map(e => [e.action, e.sessionSize ?? null]), [["refuse", "small"], ["prepare", "large"], ["commit", "large"]]);
+  assert.deepEqual(bindings[1]!.candidates.map((c: any) => [c.accountId, c.sessionSize, c.sessionSizeFit, c.shortProjectedCapacityUnits, c.planCapacityUnits]), [["fixture", "large", "fits", 0.2, 0.25]]);
+  assert.equal(bindings[2]!.selectionEvidence.sessionSizeFit, "fits");
+});
+
 test("--no-event-log and AAR_EVENT_LOG=0 keep the state directory free of events", { skip: process.platform === "win32" }, async t => {
   const store = new StateStore(tempDir("ev-off-")); store.init();
   writePrivateJson(store.configPath, { listen: { host: "127.0.0.1", port: 0 } });

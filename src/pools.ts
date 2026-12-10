@@ -3,10 +3,10 @@ import type { CatalogModel, CliModel } from "./contract.ts";
 import { CLAUDE_FABLE_WEEKLY_BUCKET, creditsUsable, normalizeResponseHeaderMeta, normalizeResponseHeaderQuotas, type QuotaHeaderMeta, type QuotaRead, type QuotaSnapshot, type QuotaWindow, type ResponseHeaders } from "./quotas.ts";
 import type { Provider, UsageCeiling } from "./types.ts";
 
-export const POOL_POLICIES = ["manual", "round-robin", "most-remaining", "weekly-pace"] as const;
+export const POOL_POLICIES = ["manual", "round-robin", "most-remaining", "weekly-pace", "weekly-pace-warm"] as const;
 export type PoolPolicy = typeof POOL_POLICIES[number];
 export const isPoolPolicy = (value: unknown): value is PoolPolicy => POOL_POLICIES.includes(value as PoolPolicy);
-export const POLICY_LABELS: Record<PoolPolicy, string> = { manual: "Manual", "round-robin": "Round robin", "most-remaining": "Most remaining", "weekly-pace": "Weekly pace" };
+export const POLICY_LABELS: Record<PoolPolicy, string> = { manual: "Manual", "round-robin": "Round robin", "most-remaining": "Most remaining", "weekly-pace": "Weekly pace", "weekly-pace-warm": "Warm weekly pace" };
 /** English display names, so a consumer can offer every policy without knowing it. */
 export const POLICY_LIST = POOL_POLICIES.map(id => ({ id, label: POLICY_LABELS[id] }));
 export const WEEKLY_MINUTES = 10_080;
@@ -22,9 +22,31 @@ const BURN_LOOKBACK_MS = 30 * 60_000, BURN_MIN_SPAN_MS = 10 * 60_000;
 const BURN_SAMPLE_MS = 30_000;
 const HOUR_MS = 3_600_000;
 const tenth = (n: number) => Math.round(n * 10) / 10;
+const round4 = (n: number) => Math.round(n * 10_000) / 10_000;
 /** Version 2 of Weekly pace projects short-window burn and bands pace; version 3 spreads
- * startup reservations only among accounts behind pace. The others are unchanged. */
-export const policyVersion = (policy: PoolPolicy) => policy === "weekly-pace" ? 3 : 1;
+ * startup reservations only among accounts behind pace. Warm weekly pace version 1 falls
+ * back to Weekly pace version 3's ordering; bump it whenever that fallback ordering changes.
+ * The others are unchanged. */
+const POLICY_VERSIONS: Record<PoolPolicy, number> = { manual: 1, "round-robin": 1, "most-remaining": 1, "weekly-pace": 3, "weekly-pace-warm": 1 };
+export const policyVersion = (policy: PoolPolicy) => POLICY_VERSIONS[policy];
+/** An optional hint of how much short-window allowance a new session is expected to use. */
+export const SESSION_SIZES = ["small", "standard", "large"] as const;
+export type SessionSize = typeof SESSION_SIZES[number];
+export const isSessionSize = (value: unknown): value is SessionSize => SESSION_SIZES.includes(value as SessionSize);
+/** Short-window headroom a sized session wants left at reset when the plan's capacity is unknown. */
+export const SESSION_SIZE_RESERVE_PERCENT: Record<SessionSize, number> = { small: 15, standard: 30, large: 50 };
+/** Short-window allowance a sized session wants left at reset, in USD 200 plan units
+ * (Claude Pro 0.05, Max 5x 0.25, Max 20x 1). Calibrated on Claude 2026-12-10: Pro's
+ * five-hour window is about USD 19 at API rates, Max 5x about USD 95. */
+export const SESSION_SIZE_MIN_UNITS: Record<SessionSize, number> = { small: 0.01, standard: 0.04, large: 0.12 };
+export type SessionSizeFit = "fits" | "unknown" | "tight";
+export interface SelectionOptions {
+  /** Starts on this account, in any pool, since its quota was last observed (ControlRegistry). */
+  recentStarts?: number;
+  sessionSize?: SessionSize;
+  /** The owner's short-window usage ceiling, which scales the plan's short capacity. */
+  shortCeilingPercent?: number;
+}
 export interface SelectionEvidence {
   headroomPercent: number | null;
   limitingBuckets: string[];
@@ -45,6 +67,20 @@ export interface SelectionEvidence {
   /** Lowest (share of the week elapsed − percent used) across started applicable weekly windows.
    * Positive means behind pace: allowance that would otherwise go unused at reset. */
   weeklyPacePercent: number | null;
+  /** Sessions started on this account, in any pool, since its quota was last observed,
+   * within the prepare window: starts the quota evidence cannot reflect yet. */
+  recentStarts: number;
+  /** The requested session size; absent when the session gave none. The fields below appear only with it. */
+  sessionSize?: SessionSize;
+  /** `fits`: the projected short-window capacity meets the size's target; `unknown`: no
+   * calibrated plan capacity, but the size's percentage reserve is kept; `tight`: neither. */
+  sessionSizeFit?: SessionSizeFit;
+  /** The size's percentage reserve, used when capacity units are unknown. */
+  effectiveShortReservePercent?: number;
+  /** Claude only: the plan's short-window capacity in USD 200 plan units, scaled by a short usage ceiling. */
+  shortPlanCapacityUnits?: number;
+  /** That capacity times the projected short-window headroom, to 4 decimals. */
+  shortProjectedCapacityUnits?: number;
   /** Included usage is refused but the provider would spend credits; such an
    * account is chosen only for a session that allows credits, and ranks last. */
   creditsRequired?: true;
@@ -174,8 +210,26 @@ export function burnWithCeiling(burn: Readonly<Record<string, number>>, ceiling:
   const percent = ceiling?.shortPercent;
   return Object.fromEntries(Object.entries(burn).map(([bucket, rate]) => [bucket, percent ? rate * 100 / percent : rate]));
 }
+/** How a sized session fits: by Claude plan capacity units when the plan and a short window
+ * are known (v1 calibration covers Claude only), otherwise by the size's percentage reserve. */
+type SessionSizing = Pick<SelectionEvidence, "sessionSize" | "sessionSizeFit" | "effectiveShortReservePercent" | "shortPlanCapacityUnits" | "shortProjectedCapacityUnits">;
+function sessionSizing(provider: Provider, observation: Observation, projected: number | undefined, options: SelectionOptions): SessionSizing {
+  const size = options.sessionSize;
+  if (!size) return {};
+  const plan = provider === "claude" ? observation.quota?.planCapacityUnits : undefined;
+  const shortPlanCapacityUnits = plan === undefined ? undefined : round4(plan * (options.shortCeilingPercent ?? 100) / 100);
+  const shortProjectedCapacityUnits = shortPlanCapacityUnits === undefined || projected === undefined ? undefined
+    : Math.round(shortPlanCapacityUnits * Math.max(0, projected) * 100) / 10_000;
+  const reserve = SESSION_SIZE_RESERVE_PERCENT[size];
+  const fit: SessionSizeFit = shortProjectedCapacityUnits !== undefined
+    ? shortProjectedCapacityUnits >= SESSION_SIZE_MIN_UNITS[size] ? "fits" : "tight"
+    : (projected ?? 100) >= reserve ? "unknown" : "tight";
+  return { sessionSize: size, sessionSizeFit: fit, effectiveShortReservePercent: reserve,
+    ...(shortPlanCapacityUnits === undefined ? {} : { shortPlanCapacityUnits }),
+    ...(shortProjectedCapacityUnits === undefined ? {} : { shortProjectedCapacityUnits }) };
+}
 /** `burn` holds recent use per short-window bucket in points per hour (PoolEvidence.burn). */
-export function selectionEvidence(provider: Provider, observation: Observation, model: string, reservations: number, now = Date.now(), burn: Readonly<Record<string, number>> = {}): SelectionEvidence {
+export function selectionEvidence(provider: Provider, observation: Observation, model: string, reservations: number, now = Date.now(), burn: Readonly<Record<string, number>> = {}, options: SelectionOptions = {}): SelectionEvidence {
   const windows = applicableWindows(provider, observation, model);
   const headroomPercent = windows.length && windows.every(w => w.remainingPercent !== null)
     ? Math.min(...windows.map(w => w.remainingPercent!)) : null;
@@ -197,7 +251,8 @@ export function selectionEvidence(provider: Provider, observation: Observation, 
     shortHeadroomPercent: short.length ? Math.min(...short.map(w => w.remainingPercent!)) : null,
     shortProjectedHeadroomPercent: projected?.headroom ?? null, shortBurnPercentPerHour: projected?.rate ?? null,
     shortUnstarted: short.some(unstarted),
-    weeklyUnstarted: weekly.some(unstarted), weeklyPacePercent: paces.length ? Math.min(...paces) : null };
+    weeklyUnstarted: weekly.some(unstarted), weeklyPacePercent: paces.length ? Math.min(...paces) : null,
+    recentStarts: options.recentStarts ?? 0, ...sessionSizing(provider, observation, projected?.headroom, options) };
 }
 /**
  * Codex's permission and credit read expires on its own clock, which passive
@@ -217,55 +272,119 @@ function permissionContradicted(quota: QuotaSnapshot): boolean {
     Date.parse(quota.observedAt) > Date.parse(quota.ordinaryUsageObservedAt ?? quota.observedAt) &&
     quota.windows.some(w => windowScope("codex", w.bucket) === "all" && w.remainingPercent !== null && w.remainingPercent <= 0);
 }
+/**
+ * Claude's plan capacity comes only from the usage probe; after a restart, response headers
+ * alone leave it unknown, and a sized session would fall back to a percentage reserve. Probe
+ * once, and again at most every CLI_MODELS_RETRY_MS while the probe cannot name the plan.
+ */
+function claudePlanNeedsProbe(o: Observation, now: number): boolean {
+  const quota = o.quota;
+  if (quota?.source !== "inference" || quota.planCapacityUnits !== undefined) return false;
+  const probed = Date.parse(o.claudeUsageObservedAt ?? "");
+  return !Number.isFinite(probed) || now - probed >= CLI_MODELS_RETRY_MS || now < probed;
+}
 /** Codex refuses included usage while credits it would spend are on hand. */
 function creditsNeeded(provider: Provider, observation: Observation): boolean {
   const quota = observation.quota;
   return provider === "codex" && quota?.ordinaryUsageAllowed === false && creditsUsable(quota.credits);
 }
 const projectedHeadroom = (e: SelectionEvidence) => e.shortProjectedHeadroomPercent ?? e.shortHeadroomPercent;
-const keepsReserve = (e: SelectionEvidence) => (projectedHeadroom(e) ?? 100) >= SHORT_RESERVE_PERCENT;
-/** Weekly allowance that would otherwise go unused: an unstarted weekly timer, or behind
- * pace with the short-window reserve kept. Weekly pace spreads startup reservations among
- * these accounts before any account ahead of pace takes a session. */
-const behindPace = (e: SelectionEvidence) => e.weeklyUnstarted || (keepsReserve(e) && e.weeklyPacePercent !== null && e.weeklyPacePercent >= 0);
+const effectiveReserve = (e: SelectionEvidence) => e.effectiveShortReservePercent ?? SHORT_RESERVE_PERCENT;
+/** A sized session keeps the reserve when it fits or, with no calibrated capacity, keeps its
+ * size's percentage reserve; an unsized one keeps SHORT_RESERVE_PERCENT. */
+const keepsReserve = (e: SelectionEvidence) => e.sessionSizeFit !== undefined ? e.sessionSizeFit !== "tight" : (projectedHeadroom(e) ?? 100) >= SHORT_RESERVE_PERCENT;
+/** Sized sessions rank fitting accounts first, then those with unknown capacity that keep the
+ * size's reserve, then the rest. Unsized sessions all rank alike. Nothing is refused. */
+const fitRank = (e: SelectionEvidence) => e.sessionSizeFit === "fits" ? 2 : e.sessionSizeFit === "tight" ? 0 : 1;
+// Pace lies in [-100, 100]; no started weekly window ranks last.
+const pace = (e: SelectionEvidence) => e.weeklyPacePercent ?? -101;
+/** Weekly allowance that would otherwise go unused: an unstarted weekly timer (when not tight
+ * for a requested session size), or behind pace with the short-window reserve kept. Weekly pace
+ * spreads startup reservations among these accounts before any account ahead of pace takes a session. */
+const coldWeek = (e: SelectionEvidence) => e.weeklyUnstarted && e.sessionSizeFit !== "tight";
+const behindPace = (e: SelectionEvidence) => coldWeek(e) || (keepsReserve(e) && e.weeklyPacePercent !== null && e.weeklyPacePercent >= 0);
+/** Among otherwise even accounts, a small session takes the smallest known plan and a large
+ * one the largest, keeping big windows for big work. Unknown plans follow known ones. */
+function planAffinity(a: SelectionEvidence, b: SelectionEvidence): number {
+  const direction = a.sessionSize === "small" ? 1 : a.sessionSize === "large" ? -1 : 0;
+  if (!direction) return 0;
+  const unknown = (e: SelectionEvidence) => Number(e.shortPlanCapacityUnits === undefined);
+  return unknown(a) - unknown(b) || direction * ((a.shortPlanCapacityUnits ?? 0) - (b.shortPlanCapacityUnits ?? 0));
+}
+/** Among accounts under the reserve: for a sized session, the most projected capacity units
+ * (known before unknown); then the most projected short-window headroom. */
+function tightHeadroomOrder(a: SelectionEvidence, b: SelectionEvidence): number {
+  const headroom = (projectedHeadroom(b) ?? 100) - (projectedHeadroom(a) ?? 100);
+  if (a.sessionSize === undefined) return headroom;
+  const known = (e: SelectionEvidence) => Number(e.shortProjectedCapacityUnits !== undefined);
+  return known(b) - known(a) || (b.shortProjectedCapacityUnits ?? -1) - (a.shortProjectedCapacityUnits ?? -1) || headroom;
+}
 /** Unstarted weekly timer first, then the projected short-window reserve, then weekly pace:
- * accounts within PACE_BAND_POINTS of `leader` (the furthest behind) by projected headroom,
- * the rest furthest behind first. */
+ * accounts within PACE_BAND_POINTS of `leader` (the furthest behind) by plan affinity and
+ * projected headroom, the rest furthest behind first. */
 function weeklyPaceOrder(a: SelectionEvidence, b: SelectionEvidence, leader: number): number {
-  // Pace lies in [-100, 100]; no started weekly window ranks last.
-  const pace = (e: SelectionEvidence) => e.weeklyPacePercent ?? -101, inBand = (e: SelectionEvidence) => pace(e) >= leader - PACE_BAND_POINTS;
-  return Number(b.weeklyUnstarted) - Number(a.weeklyUnstarted) ||
-    Number(keepsReserve(b)) - Number(keepsReserve(a)) ||
-    (keepsReserve(a) ? Number(inBand(b)) - Number(inBand(a)) : 0) ||
-    (!keepsReserve(a) || inBand(a) ? (projectedHeadroom(b) ?? 100) - (projectedHeadroom(a) ?? 100) : 0) ||
+  const inBand = (e: SelectionEvidence) => pace(e) >= leader - PACE_BAND_POINTS, keeps = keepsReserve(a);
+  return Number(coldWeek(b)) - Number(coldWeek(a)) ||
+    Number(keepsReserve(b)) - Number(keeps) ||
+    (keeps ? Number(inBand(b)) - Number(inBand(a)) || (inBand(a) ? planAffinity(a, b) || (projectedHeadroom(b) ?? 100) - (projectedHeadroom(a) ?? 100) : 0)
+      : tightHeadroomOrder(a, b)) ||
     pace(b) - pace(a);
 }
-/** Input is already eligible and in cursor order; stable ties preserve that order. */
+/** Warm weekly pace starts idle timers before using warm accounts: 2 for an unstarted weekly
+ * window, 1 for an unstarted short window with the reserve's headroom in every applicable
+ * window, 0 otherwise. Tight accounts and accounts with a start since the last quota
+ * observation never win the warm tier. */
+const warmRank = (e: SelectionEvidence) => e.recentStarts > 0 || e.sessionSizeFit === "tight" ? 0
+  : e.weeklyUnstarted ? 2 : e.shortUnstarted && (e.headroomPercent ?? 0) >= effectiveReserve(e) ? 1 : 0;
+/** Input is already eligible and in cursor order; stable ties preserve that order. Each key
+ * reads only the two candidates' evidence and their preceding tier's leader, so the order is total. */
 export function rankCandidates(policy: PoolPolicy, candidates: { accountId: string; evidence: SelectionEvidence }[]) {
-  const leader = Math.max(-101, ...candidates.filter(c => keepsReserve(c.evidence)).map(c => c.evidence.weeklyPacePercent ?? -101));
-  const behind = (e: SelectionEvidence) => policy === "weekly-pace" ? Number(behindPace(e)) : 0;
-  return [...candidates].sort((a, b) => Number(!!a.evidence.creditsRequired) - Number(!!b.evidence.creditsRequired) ||
-    behind(b.evidence) - behind(a.evidence) ||
-    a.evidence.reservations - b.evidence.reservations ||
-    (policy === "most-remaining" ? (b.evidence.headroomPercent ?? -1) - (a.evidence.headroomPercent ?? -1)
-      : policy === "weekly-pace" ? weeklyPaceOrder(a.evidence, b.evidence, leader) : 0));
+  const tierKey = (e: SelectionEvidence) => `${Number(!!e.creditsRequired)}:${fitRank(e)}`;
+  const leaders = new Map<string, number>();
+  for (const { evidence: e } of candidates) {
+    if (!keepsReserve(e) || (policy === "weekly-pace-warm" && warmRank(e) > 0)) continue;
+    const key = tierKey(e);
+    leaders.set(key, Math.max(leaders.get(key) ?? -101, pace(e)));
+  }
+  const weeklyPace = (a: SelectionEvidence, b: SelectionEvidence) =>
+    Number(behindPace(b)) - Number(behindPace(a)) || a.reservations - b.reservations || weeklyPaceOrder(a, b, leaders.get(tierKey(a)) ?? -101);
+  const order = (a: SelectionEvidence, b: SelectionEvidence): number => {
+    switch (policy) {
+      case "most-remaining": return a.reservations - b.reservations || (b.headroomPercent ?? -1) - (a.headroomPercent ?? -1);
+      case "weekly-pace": return weeklyPace(a, b);
+      case "weekly-pace-warm": return warmRank(b) - warmRank(a) || (warmRank(a) > 0 ? planAffinity(a, b) || pace(b) - pace(a) : weeklyPace(a, b));
+      default: return a.reservations - b.reservations;
+    }
+  };
+  return [...candidates].sort(({ evidence: a }, { evidence: b }) => Number(!!a.creditsRequired) - Number(!!b.creditsRequired) ||
+    fitRank(b) - fitRank(a) || order(a, b));
 }
 /** The persisted, human-readable explanation of an automatic or manual choice. */
 export function selectionReason(policy: PoolPolicy, e: SelectionEvidence): string {
+  if (!e.sessionSize) return baseReason(policy, e);
+  const units = e.shortProjectedCapacityUnits === undefined ? "" : `, ${e.shortProjectedCapacityUnits} short units`;
+  return `${baseReason(policy, e)}; ${e.sessionSize} session (${e.sessionSizeFit}${units})`;
+}
+function baseReason(policy: PoolPolicy, e: SelectionEvidence): string {
   const spread = "; among accounts with fewest startup reservations";
   if (e.creditsRequired) return `Credits allowed: included usage is used up, so this session spends Codex credits (balance ${e.creditBalance ?? "not reported"})${policy === "manual" ? "; explicit manual account" : spread}`;
   if (policy === "most-remaining") return `Most remaining: tightest window has ${e.headroomPercent}% remaining${spread}`;
   if (policy === "round-robin") return "Round robin among eligible accounts";
   if (policy === "manual") return "Explicit manual account";
+  const name = POLICY_LABELS[policy];
+  if (policy === "weekly-pace-warm" && warmRank(e) === 2) return `${name}: weekly window not started; this session starts its timer`;
+  if (policy === "weekly-pace-warm" && warmRank(e) === 1) return `${name}: short window not started; this session starts its timer (headroom ${e.headroomPercent}%)`;
   const among = behindPace(e) ? "; among accounts behind weekly pace, fewest startup reservations"
     : "; no candidate is behind weekly pace, so among all with fewest startup reservations";
   const short = e.shortHeadroomPercent === null ? "not reported" : `${e.shortHeadroomPercent}%` +
     (e.shortBurnPercentPerHour === null ? "" : `, ${projectedHeadroom(e)}% projected at reset at ${e.shortBurnPercentPerHour} points/hour`);
-  if (e.weeklyUnstarted) return `Weekly pace: weekly window not started; this session starts its timer${among}`;
-  if (!keepsReserve(e)) return `Weekly pace: every candidate is under the ${SHORT_RESERVE_PERCENT}% short-window reserve; this one has the most (${short})${among}`;
-  const pace = e.weeklyPacePercent === null ? "no started weekly window"
+  if (coldWeek(e)) return `${name}: weekly window not started; this session starts its timer${among}`;
+  if (!keepsReserve(e)) return e.sessionSizeFit === "tight" && e.shortProjectedCapacityUnits !== undefined
+    ? `${name}: every candidate is under the ${e.sessionSize} capacity target (this one has ${e.shortProjectedCapacityUnits} short units; ${short})${among}`
+    : `${name}: every candidate is under the ${effectiveReserve(e)}% short-window reserve; this one has the most (${short})${among}`;
+  const paceText = e.weeklyPacePercent === null ? "no started weekly window"
     : e.weeklyPacePercent >= 0 ? `${e.weeklyPacePercent} points behind weekly pace` : `${-e.weeklyPacePercent} points ahead of weekly pace`;
-  return `Weekly pace: ${pace}; short-window headroom ${short}${among}`;
+  return `${name}: ${paceText}; short-window headroom ${short}${among}`;
 }
 export function eligibility(provider: Provider, enabled: boolean, model: string | undefined, observation: Observation, automatic: boolean, now = Date.now(), credits: CreditPolicy = { allow: false }): EligibilityReason {
   if (!enabled) return "disabled";
@@ -386,19 +505,19 @@ export class PoolEvidence {
   setCatalog(id: string, models: CatalogModel[]): void {
     this.values.set(id, { ...this.get(id), models, catalogAt: new Date(Date.now()).toISOString() });
   }
-  needsRefresh(provider: Provider, model: string, id: string, now = Date.now(), credits?: CreditPolicy): boolean {
+  needsRefresh(provider: Provider, model: string, id: string, now = Date.now(), credits?: CreditPolicy, sessionSize?: SessionSize): boolean {
     const o = this.get(id);
     if (o.blocked && Date.parse(o.cooldownUntil ?? "") > now) return false;
     const reason = eligibility(provider, true, model, o, true, now, credits);
     return !!o.blocked || !!o.error || !o.catalogAt || now - Date.parse(o.catalogAt) >= CATALOG_FRESH_MS || now < Date.parse(o.catalogAt) ||
       !o.quota || now - Date.parse(o.quota.observedAt) >= QUOTA_FRESH_MS || now < Date.parse(o.quota.observedAt) ||
-      fableQuotaStale(o, model, now) || codexPermissionNeedsRead(o, now) ||
+      fableQuotaStale(o, model, now) || codexPermissionNeedsRead(o, now) || (!!sessionSize && provider === "claude" && claudePlanNeedsProbe(o, now)) ||
       applicableWindows(provider, o, model).some(w => !!w.resetsAt && Date.parse(w.resetsAt) <= now) ||
       ["quota-unknown", "quota-stale", "reset-unverified"].includes(reason);
   }
   /** Demand-owned queue: at most four account reads globally, no retry loop/polling.
    * Aborting a waiter leaves shared reads to finish within their provider deadlines. */
-  async refreshAdmission(ids: string[], provider: Provider, model: string, signal: AbortSignal, allowed: (id: string) => boolean, credits?: CreditPolicy): Promise<void> {
+  async refreshAdmission(ids: string[], provider: Provider, model: string, signal: AbortSignal, allowed: (id: string) => boolean, credits?: CreditPolicy, sessionSize?: SessionSize): Promise<void> {
     const wait = async (job: Promise<unknown>) => {
       signal.throwIfAborted();
       let abort!: () => void;
@@ -413,12 +532,12 @@ export class PoolEvidence {
     await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
       for (let id = queue.shift(); id; id = queue.shift()) {
         signal.throwIfAborted();
-        if (!allowed(id) || !this.needsRefresh(provider, model, id, Date.now(), credits)) continue;
+        if (!allowed(id) || !this.needsRefresh(provider, model, id, Date.now(), credits, sessionSize)) continue;
         while (!this.jobs.has(id) && this.jobs.size >= 4) {
           await wait(Promise.race([...this.jobs.values()].map(job => job.catch(() => undefined))));
           signal.throwIfAborted();
         }
-        if (allowed(id) && this.needsRefresh(provider, model, id, Date.now(), credits)) await wait(this.refresh(id).catch(() => undefined));
+        if (allowed(id) && this.needsRefresh(provider, model, id, Date.now(), credits, sessionSize)) await wait(this.refresh(id).catch(() => undefined));
       }
     }));
   }

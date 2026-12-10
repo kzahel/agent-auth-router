@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { ControlRegistry } from "../src/control.ts";
 import { hashGatewayToken, generateGatewayToken } from "../src/gateway-auth.ts";
-import { PoolEvidence, burnWithCeiling, eligibility, rankCandidates, selectionEvidence, selectionReason, withCeiling, PACE_BAND_POINTS, QUOTA_FRESH_MS, SHORT_RESERVE_PERCENT, type Observation } from "../src/pools.ts";
-import type { UsageCeiling } from "../src/types.ts";
+import { PoolEvidence, burnWithCeiling, eligibility, policyVersion, rankCandidates, selectionEvidence, selectionReason, withCeiling, PACE_BAND_POINTS, QUOTA_FRESH_MS, SHORT_RESERVE_PERCENT, type Observation, type PoolPolicy, type SelectionEvidence, type SelectionOptions, type SessionSize } from "../src/pools.ts";
+import type { EventLog } from "../src/events.ts";
+import type { GatewayClientRecord, UsageCeiling } from "../src/types.ts";
 import type { QuotaWindow } from "../src/quotas.ts";
 import { StateStore } from "../src/state.ts";
 import { tempDir } from "./support.ts";
@@ -635,4 +636,320 @@ test("an explicit refresh records CLI model rows and keeps them when the next re
   const second = await evidence.refresh("a");
   assert.deepEqual(second.cliModels, kept);
   assert.equal(second.cliModelsAt, first.cliModelsAt);
+});
+
+const COLD: QuotaWindow = { bucket: "five_hour", windowMinutes: 300, usedPercent: 0, remainingPercent: 100, resetsAt: null };
+type SizedInputs = SelectionOptions & { plan?: number; provider?: "claude" | "codex"; reservations?: number; burn?: Record<string, number>; ceiling?: UsageCeiling };
+const sized = (sessionSize?: SessionSize) => sessionSize ? { sessionSize } : {};
+function sizedFixture(now: number) {
+  const { short, weekly, observed } = paceFixture(now);
+  const cold = (): QuotaWindow => ({ ...COLD });
+  const evidence = (windows: QuotaWindow[], { plan, provider = "claude", reservations = 0, burn = {}, ceiling, ...options }: SizedInputs = {}) => {
+    const o = observed(windows, provider);
+    if (plan !== undefined) o.quota!.planCapacityUnits = plan;
+    return selectionEvidence(provider, withCeiling(o, ceiling), "claude-sonnet-fixture", reservations, now, burnWithCeiling(burn, ceiling),
+      { ...options, ...(ceiling?.shortPercent ? { shortCeilingPercent: ceiling.shortPercent } : {}) });
+  };
+  const rank = (policy: PoolPolicy, accounts: Record<string, SelectionEvidence>) =>
+    rankCandidates(policy, Object.entries(accounts).map(([accountId, evidence]) => ({ accountId, evidence }))).map(c => c.accountId);
+  return { short, weekly, cold, evidence, rank };
+}
+
+test("Warm weekly pace starts cold short windows before warm accounts behind pace, then falls back to Weekly pace", () => {
+  const now = Date.now(), { short, weekly, cold, evidence, rank } = sizedFixture(now);
+  assert.equal(policyVersion("weekly-pace-warm"), 1);
+  assert.equal(policyVersion("weekly-pace"), 3, "Weekly pace keeps its version");
+  // Half the week has elapsed, so pace is 50 − percent used.
+  const coldAhead = [cold(), weekly(60, 84 * HOUR)], warmBehind = [short(90), weekly(10, 84 * HOUR)];
+  const e = { coldAhead: evidence(coldAhead), warmBehind: evidence(warmBehind) };
+  assert.deepEqual([e.coldAhead.shortUnstarted, e.coldAhead.recentStarts, e.coldAhead.headroomPercent], [true, 0, 40]);
+  assert.deepEqual(rank("weekly-pace", e), ["warmBehind", "coldAhead"], "Weekly pace harvests the account behind pace");
+  assert.deepEqual(rank("weekly-pace-warm", e), ["coldAhead", "warmBehind"], "Warm weekly pace starts the idle five-hour timer first");
+  assert.equal(selectionReason("weekly-pace-warm", e.coldAhead), "Warm weekly pace: short window not started; this session starts its timer (headroom 40%)");
+
+  const idleWeek = evidence([short(90), weekly(0, null)]);
+  assert.deepEqual(rank("weekly-pace-warm", { ...e, idleWeek }), ["idleWeek", "coldAhead", "warmBehind"], "an unstarted weekly timer outranks an unstarted short one");
+  assert.equal(selectionReason("weekly-pace-warm", idleWeek), "Warm weekly pace: weekly window not started; this session starts its timer");
+
+  const started = evidence(coldAhead, { recentStarts: 1 });
+  assert.deepEqual(rank("weekly-pace-warm", { coldAhead: started, warmBehind: e.warmBehind }), ["warmBehind", "coldAhead"], "a start since the last observation already started that timer");
+  assert.deepEqual(rank("weekly-pace-warm", { idleWeek: evidence([short(90), weekly(0, null)], { recentStarts: 2 }), coldAhead: e.coldAhead }), ["coldAhead", "idleWeek"]);
+  assert.doesNotMatch(selectionReason("weekly-pace-warm", started), /not started/);
+
+  const nearlySpent = [cold(), weekly(75, 84 * HOUR)];
+  assert.equal(evidence(nearlySpent).headroomPercent, 25);
+  assert.deepEqual(rank("weekly-pace-warm", { nearlySpent: evidence(nearlySpent), warmBehind: e.warmBehind }), ["warmBehind", "nearlySpent"], "a nearly spent week is not warmed");
+  assert.deepEqual(rank("weekly-pace-warm", { nearlySpent: evidence(nearlySpent, { sessionSize: "small" }), warmBehind: evidence(warmBehind, { sessionSize: "small" }) }),
+    ["nearlySpent", "warmBehind"], "a small session's 15% floor admits it");
+
+  assert.deepEqual(rank("weekly-pace-warm", { coldAhead: e.coldAhead, coldBehind: evidence([cold(), weekly(20, 84 * HOUR)]) }), ["coldBehind", "coldAhead"], "among cold accounts, furthest behind pace first");
+  assert.deepEqual(rank("weekly-pace-warm", { x: e.coldAhead, y: evidence(coldAhead) }), ["x", "y"], "ties keep cursor order");
+
+  const fallback = { owner: evidence([short(90), weekly(70, 84 * HOUR)]), far: evidence([short(90), weekly(5, 84 * HOUR)], { reservations: 1 }),
+    near: evidence([short(90), weekly(15, 84 * HOUR)]), tight: evidence([short(20), weekly(10, 84 * HOUR)]), started };
+  assert.deepEqual(rank("weekly-pace-warm", fallback), ["near", "far", "started", "owner", "tight"]);
+  assert.deepEqual(rank("weekly-pace-warm", fallback), rank("weekly-pace", fallback), "with nothing to warm, Weekly pace version 3 decides");
+  assert.equal(selectionReason("weekly-pace-warm", fallback.near), "Warm weekly pace: 35 points behind weekly pace; short-window headroom 90%; among accounts behind weekly pace, fewest startup reservations");
+  assert.match(selectionReason("weekly-pace-warm", fallback.tight), /^Warm weekly pace: every candidate is under the 30% short-window reserve/);
+});
+
+test("session sizes measure Claude plan capacity units, scaled by short ceilings, and otherwise a percentage reserve", () => {
+  const now = Date.now(), { short, weekly, cold, evidence } = sizedFixture(now), week = weekly(40, 84 * HOUR);
+  const fit = (windows: QuotaWindow[], sessionSize: SessionSize, inputs: SizedInputs = {}) => {
+    const e = evidence(windows, { ...inputs, sessionSize });
+    return [e.shortPlanCapacityUnits, e.shortProjectedCapacityUnits, e.sessionSizeFit];
+  };
+  const pro = { plan: 0.05 }, max5 = { plan: 0.25 }, max20 = { plan: 1 };
+  assert.deepEqual(fit([cold(), week], "small", pro), [0.05, 0.05, "fits"]);
+  assert.deepEqual(fit([cold(), week], "standard", pro), [0.05, 0.05, "fits"]);
+  assert.deepEqual(fit([cold(), week], "large", pro), [0.05, 0.05, "tight"], "a cold Pro window is still too small for a large session");
+  assert.equal(evidence([cold(), week], { ...pro, sessionSize: "large" }).effectiveShortReservePercent, 50);
+  // Thresholds are inclusive and exact: 0.05 × 20% is 0.01, not 0.010000000000000002.
+  assert.deepEqual(fit([short(20), week], "small", pro), [0.05, 0.01, "fits"]);
+  assert.deepEqual(fit([short(19), week], "small", pro), [0.05, 0.0095, "tight"]);
+  assert.deepEqual(fit([short(16), week], "standard", max5), [0.25, 0.04, "fits"]);
+  assert.deepEqual(fit([short(15), week], "standard", max5), [0.25, 0.0375, "tight"]);
+  assert.deepEqual(fit([short(12), week], "large", max20), [1, 0.12, "fits"]);
+  assert.deepEqual(fit([short(11), week], "large", max20), [1, 0.11, "tight"]);
+  const roomy = evidence([short(45), week], { ...max20, sessionSize: "large" });
+  assert.deepEqual([roomy.shortProjectedCapacityUnits, roomy.sessionSizeFit], [0.45, "fits"], "45% of a 20x window fits a large session though under its 50% reserve");
+  assert.equal(selectionReason("weekly-pace", roomy), "Weekly pace: 10 points behind weekly pace; short-window headroom 45%; among accounts behind weekly pace, fewest startup reservations; large session (fits, 0.45 short units)");
+
+  // A 10% short ceiling leaves a 20x account 0.1 units; 2% used is 20% of that share.
+  assert.deepEqual(fit([short(98), week], "large", { ...max20, ceiling: { shortPercent: 10 } }), [0.1, 0.08, "tight"]);
+  assert.deepEqual(fit([short(98), week], "standard", { ...max20, ceiling: { shortPercent: 10 } }), [0.1, 0.08, "fits"]);
+  assert.deepEqual(fit([short(80), week], "large", { ...max5, ceiling: { shortPercent: 50, weeklyPercent: 90 } }), [0.125, 0.075, "tight"]);
+  assert.deepEqual(fit([short(98), week], "large", { ...max20, ceiling: { weeklyPercent: 50 } }), [1, 0.98, "fits"], "a weekly-only ceiling leaves short capacity whole");
+  assert.deepEqual(fit([short(50), week], "large", { ...max20, burn: { five_hour: 40 } }), [1, 0.1, "tight"], "projected burn counts: 50% less an hour at 40 points/hour");
+
+  assert.deepEqual(fit([short(60), week], "large"), [undefined, undefined, "unknown"], "an unknown Claude plan keeps the size's percentage reserve");
+  assert.deepEqual(fit([short(40), week], "large"), [undefined, undefined, "tight"]);
+  assert.deepEqual(fit([short(40), week], "standard"), [undefined, undefined, "unknown"]);
+  assert.deepEqual(fit([short(10), week], "small"), [undefined, undefined, "tight"]);
+  const codex = (remaining: number) => [{ ...short(remaining), bucket: "codex:secondary" }, { ...week, bucket: "codex:primary" }];
+  assert.deepEqual(fit(codex(60), "large", { ...max20, provider: "codex" }), [undefined, undefined, "unknown"], "Codex plan units are not calibrated for sizing");
+  assert.deepEqual(fit(codex(40), "large", { ...max20, provider: "codex" }), [undefined, undefined, "tight"]);
+  assert.deepEqual(fit([week], "large", max20), [1, undefined, "unknown"], "no short window: nothing to measure");
+
+  const plain = evidence([short(45), week], max20);
+  for (const key of ["sessionSize", "sessionSizeFit", "effectiveShortReservePercent", "shortPlanCapacityUnits", "shortProjectedCapacityUnits"]) assert.equal(key in plain, false, key);
+  assert.equal(plain.recentStarts, 0);
+  assert.doesNotMatch(selectionReason("weekly-pace", plain), /session/);
+});
+
+test("session sizes rank fitting accounts first and steer plan sizes without refusing anyone", () => {
+  const now = Date.now(), { short, weekly, cold, evidence, rank } = sizedFixture(now), week = (used = 40) => weekly(used, 84 * HOUR);
+  const proColdVsMax5 = (sessionSize?: SessionSize) => ({ pro: evidence([cold(), week()], { plan: 0.05, ...sized(sessionSize) }), max5: evidence([short(60), week()], { plan: 0.25, ...sized(sessionSize) }) });
+  assert.deepEqual(rank("weekly-pace-warm", proColdVsMax5()), ["pro", "max5"], "unsized, a cold Pro window is warmed");
+  assert.deepEqual(rank("weekly-pace-warm", proColdVsMax5("large")), ["max5", "pro"], "a large session avoids Pro even when cold");
+  assert.deepEqual(rank("weekly-pace", proColdVsMax5("large")), ["max5", "pro"]);
+  assert.deepEqual(rank("round-robin", proColdVsMax5("large")), ["max5", "pro"], "fit applies to every automatic policy");
+
+  const coldPair = (sessionSize?: SessionSize) => ({ max20: evidence([cold(), week()], { plan: 1, ...sized(sessionSize) }), pro: evidence([cold(), week()], { plan: 0.05, ...sized(sessionSize) }) });
+  assert.deepEqual(rank("weekly-pace-warm", coldPair()), ["max20", "pro"]);
+  assert.deepEqual(rank("weekly-pace-warm", coldPair("small")), ["pro", "max20"], "a small session takes the smallest cold plan");
+  assert.deepEqual(rank("weekly-pace-warm", coldPair("large")), ["max20", "pro"]);
+  const inBand = (sessionSize?: SessionSize) => ({ max20: evidence([short(90), week(40)], { plan: 1, ...sized(sessionSize) }), pro: evidence([short(90), week(42)], { plan: 0.05, ...sized(sessionSize) }) });
+  assert.deepEqual(rank("weekly-pace", inBand()), ["max20", "pro"]);
+  assert.deepEqual(rank("weekly-pace", inBand("small")), ["pro", "max20"], "within the pace band a small session takes the smaller plan");
+  assert.deepEqual(rank("weekly-pace", inBand("standard")), ["max20", "pro"], "standard has no plan preference");
+  const gap = { max20: evidence([short(90), week(10)], { plan: 1, sessionSize: "small" }), pro: evidence([short(90), week(40)], { plan: 0.05, sessionSize: "small" }) };
+  assert.deepEqual(rank("weekly-pace", gap), ["max20", "pro"], "plan preference does not override a pace gap");
+  const unknownPlan = (sessionSize?: SessionSize) => ({ unknown: evidence([short(90), week(30)], sized(sessionSize)), max20: evidence([short(90), week(30)], { plan: 1, ...sized(sessionSize) }) });
+  assert.deepEqual(rank("weekly-pace", unknownPlan("large")), ["max20", "unknown"], "a known large plan ranks ahead of an unknown one");
+  assert.deepEqual(rank("weekly-pace", unknownPlan("small")), ["max20", "unknown"], "known plans come first for small sessions too");
+
+  const halfFull = (sessionSize?: SessionSize) => ({ unknown: evidence([short(80), week(10)], sized(sessionSize)), max20: evidence([short(45), week(40)], { plan: 1, ...sized(sessionSize) }) });
+  assert.deepEqual(rank("weekly-pace", halfFull()), ["unknown", "max20"], "unsized, pace decides");
+  assert.deepEqual(rank("weekly-pace", halfFull("large")), ["max20", "unknown"], "a known fit outranks an unknown plan that keeps the reserve");
+
+  const codex = (remaining: number) => evidence([{ ...short(remaining), bucket: "codex:secondary" }, { ...week(10), bucket: "codex:primary" }], { provider: "codex", plan: 1, sessionSize: "large" });
+  assert.deepEqual(rank("weekly-pace", { low: codex(40), high: codex(60) }), ["high", "low"], "Codex falls back to the 50% reserve");
+
+  const tight = { unknown: evidence([short(40), week(30)], { sessionSize: "large" }), pro: evidence([short(100), week(35)], { plan: 0.05, sessionSize: "large" }), max5: evidence([short(30), week(45)], { plan: 0.25, sessionSize: "large" }) };
+  assert.deepEqual(rank("weekly-pace", tight), ["max5", "pro", "unknown"], "nothing fits: the most known capacity units, then unknown plans; none refused");
+  assert.deepEqual(rank("weekly-pace-warm", tight), ["max5", "pro", "unknown"]);
+  assert.equal(selectionReason("weekly-pace", tight.max5), "Weekly pace: every candidate is under the large capacity target (this one has 0.075 short units; 30%); no candidate is behind weekly pace, so among all with fewest startup reservations; large session (tight, 0.075 short units)");
+  assert.equal(selectionReason("weekly-pace", tight.unknown), "Weekly pace: every candidate is under the 50% short-window reserve; this one has the most (40%); no candidate is behind weekly pace, so among all with fewest startup reservations; large session (tight)");
+  assert.match(selectionReason("most-remaining", tight.max5), /^Most remaining: .*; large session \(tight, 0.075 short units\)$/);
+});
+
+test("ranking with mixed known and unknown plans is a total order independent of input order", () => {
+  const now = Date.now(), { short, weekly, cold, evidence } = sizedFixture(now), week = (used: number) => weekly(used, 84 * HOUR);
+  const accounts: Record<string, SelectionEvidence> = {
+    max20: evidence([short(45), week(40)], { plan: 1, sessionSize: "large" }),
+    unknown: evidence([short(70), week(30)], { sessionSize: "large" }),
+    pro: evidence([short(100), week(20)], { plan: 0.05, sessionSize: "large" }),
+    unknownTight: evidence([short(35), week(10)], { sessionSize: "large" }),
+    max5: evidence([short(80), week(45)], { plan: 0.25, sessionSize: "large" }),
+    max5Cold: evidence([cold(), week(25)], { plan: 0.25, sessionSize: "large" }),
+  };
+  const permutations = <T>(items: T[]): T[][] => items.length <= 1 ? [items] : items.flatMap((item, i) => permutations([...items.slice(0, i), ...items.slice(i + 1)]).map(rest => [item, ...rest]));
+  const expected: Partial<Record<PoolPolicy, string[]>> = {
+    "weekly-pace": ["max5Cold", "max20", "max5", "unknown", "pro", "unknownTight"],
+    "weekly-pace-warm": ["max5Cold", "max20", "max5", "unknown", "pro", "unknownTight"],
+  };
+  for (const [policy, order] of Object.entries(expected) as [PoolPolicy, string[]][]) {
+    for (const ids of permutations(Object.keys(accounts))) {
+      assert.deepEqual(rankCandidates(policy, ids.map(accountId => ({ accountId, evidence: accounts[accountId]! }))).map(c => c.accountId), order, `${policy}: ${ids.join(",")}`);
+    }
+  }
+
+  // Regression: when every candidate is tight for a large session, a warm 5x with more units
+  // beats both a cold-5h Pro and an unstarted-week Pro under both pace policies.
+  const tightWarm5x = evidence([short(40), week(40)], { plan: 0.25, sessionSize: "large" }); // 0.10 units
+  const tightCold5hPro = evidence([cold(), week(40)], { plan: 0.05, sessionSize: "large" }); // 0.05 units
+  const tightColdWeekPro = evidence([cold(), weekly(0, null)], { plan: 0.05, sessionSize: "large" }); // 0.05 units
+  for (const policy of ["weekly-pace", "weekly-pace-warm"] as const) {
+    const ranked = rankCandidates(policy, [
+      { accountId: "coldWeekPro", evidence: tightColdWeekPro },
+      { accountId: "cold5hPro", evidence: tightCold5hPro },
+      { accountId: "warm5x", evidence: tightWarm5x },
+    ]);
+    assert.equal(ranked[0]!.accountId, "warm5x", `${policy}: tight warm 5x beats cold tight Pro`);
+    assert.match(selectionReason(policy, ranked[0]!.evidence), /every candidate is under the large capacity target/);
+  }
+
+  // Regression: a lower-tier unknown account far behind pace must not poison the pace-band leader
+  // for higher-tier fitting accounts.
+  const max20Fit = evidence([short(90), week(40)], { plan: 1, sessionSize: "small" }); // pace +10, fits
+  const proFit = evidence([short(90), week(42)], { plan: 0.05, sessionSize: "small" }); // pace +8, fits (within 5 of +10)
+  const unknownBehind = evidence([short(90), week(10)], { sessionSize: "small" }); // pace +40, unknown (fitRank 1)
+  for (const policy of ["weekly-pace", "weekly-pace-warm"] as const) {
+    const ranked = rankCandidates(policy, [
+      { accountId: "max20", evidence: max20Fit },
+      { accountId: "pro", evidence: proFit },
+      { accountId: "unknown", evidence: unknownBehind },
+    ]);
+    assert.deepEqual(ranked.map(c => c.accountId), ["pro", "max20", "unknown"], `${policy}: unknown candidate does not disable pace-band planAffinity among fitting candidates`);
+  }
+});
+
+test("pool prepare records a session size, keeps it in the retry identity and still selects when nothing fits", async () => {
+  const f = fixture(), now = Date.now(), { short, weekly } = paceFixture(now), events: Record<string, any>[] = [];
+  f.registry.events = { write: (type: string, data: Record<string, unknown>) => { if (type === "binding") events.push(data); } } as unknown as EventLog;
+  const plans: Record<string, { plan: number; windows: QuotaWindow[] }> = { a: { plan: 0.05, windows: [COLD, weekly(40, 84 * HOUR)] }, b: { plan: 0.25, windows: [short(60), weekly(40, 84 * HOUR)] } };
+  const read = (accountId: string) => ({ accountId, provider: "claude" as const, status: "ok" as const, observedAt: new Date().toISOString(), planCapacityUnits: plans[accountId]!.plan, windows: plans[accountId]!.windows });
+  const evidence = new PoolEvidence(async () => [{ id: "claude-sonnet-fixture", name: "Fixture" }], async accountId => read(accountId));
+  f.registry.savePool({ ...f.pool, revision: 1, policy: "weekly-pace-warm" });
+  const signal = new AbortController().signal;
+
+  const large = { ...f.allocation(), sessionSize: "large" };
+  const selected = await f.registry.preparePoolWithRefresh(f.integration, large, evidence, signal) as any;
+  assert.deepEqual([selected.accountId, selected.sessionSize, selected.policy, selected.policyVersion], ["b", "large", "weekly-pace-warm", 1]);
+  assert.deepEqual([selected.selectionEvidence.shortPlanCapacityUnits, selected.selectionEvidence.shortProjectedCapacityUnits, selected.selectionEvidence.sessionSizeFit], [0.25, 0.15, "fits"]);
+  assert.equal(selected.reason, "Warm weekly pace: 10 points behind weekly pace; short-window headroom 60%; among accounts behind weekly pace, fewest startup reservations; large session (fits, 0.15 short units)");
+  assert.deepEqual(f.registry.preparePool(f.integration, large, evidence), selected, "a retry returns the same pin");
+  for (const sessionSize of ["small", "standard", undefined]) assert.throws(() => f.registry.preparePool(f.integration, { ...large, sessionSize }, evidence), /conflicts/, String(sessionSize));
+  assert.throws(() => f.registry.preparePool(f.integration, { ...f.allocation(), sessionSize: "huge" }, evidence), /invalid session size/);
+  assert.throws(() => f.registry.preparePool(f.integration, { ...f.allocation(), sessionSize: null }, evidence), /invalid session size/);
+  f.registry.transition(f.integration, large.id, "commit", evidence);
+  assert.equal((f.registry.transition(f.integration, large.id, "inspect") as any).sessionSize, "large");
+  const restarted = new ControlRegistry(f.store);
+  assert.deepEqual(restarted.preparePool(f.integration, large, evidence), { ...selected, state: "committed" }, "the size survives a restart");
+
+  const plain = f.registry.preparePool(f.integration, f.allocation(), evidence) as any;
+  assert.equal(plain.accountId, "a", "unsized, the cold Pro window is warmed");
+  assert.equal("sessionSize" in plain, false);
+  assert.equal("sessionSizeFit" in plain.selectionEvidence, false);
+  assert.equal(plain.reason, "Warm weekly pace: short window not started; this session starts its timer (headroom 60%)");
+
+  const view = f.registry.overview(f.integration, evidence, { poolId: f.pool.id, model: "claude-sonnet-fixture", sessionSize: "standard" }) as any;
+  assert.deepEqual(view.selection.decisions.map((d: any) => [d.accountId, d.evidence.sessionSize, d.evidence.sessionSizeFit, d.evidence.shortProjectedCapacityUnits]), [["a", "standard", "fits", 0.05], ["b", "standard", "fits", 0.15]]);
+  assert.throws(() => f.registry.overview(f.integration, evidence, { poolId: f.pool.id, model: "claude-sonnet-fixture", sessionSize: "" }), /invalid session size/);
+  assert.throws(() => f.registry.overview(f.integration, evidence, { sessionSize: "XL" }), /invalid session size/);
+
+  plans.b!.windows = [short(40), weekly(70, 84 * HOUR)];
+  plans.a!.windows = [short(100), weekly(70, 84 * HOUR)];
+  const tightEvidence = new PoolEvidence(async () => [{ id: "claude-sonnet-fixture", name: "Fixture" }], async accountId => read(accountId));
+  await Promise.all([tightEvidence.refresh("a"), tightEvidence.refresh("b")]);
+  const squeezed = f.registry.preparePool(f.integration, { ...f.allocation(), policy: "weekly-pace", sessionSize: "large" }, tightEvidence) as any;
+  assert.deepEqual([squeezed.accountId, squeezed.selectionEvidence.sessionSizeFit], ["b", "tight"], "nothing fits, yet the best eligible account is chosen");
+  assert.match(squeezed.reason, /^Weekly pace: every candidate is under the large capacity target \(this one has 0.1 short units; 40%\)/);
+
+  assert.throws(() => f.registry.preparePool(f.integration, { ...f.allocation(), model: "absent", sessionSize: "small" }, evidence), /no eligible/);
+  const binding = events.map(e => [e.action, e.sessionSize ?? null]);
+  assert.deepEqual(binding, [["prepare", "large"], ["commit", "large"], ["prepare", null], ["prepare", "large"], ["refuse", "small"]]);
+  assert.deepEqual(events[0]!.candidates.map((c: any) => [c.accountId, c.rank, c.sessionSizeFit, c.shortProjectedCapacityUnits, c.recentStarts]), [["a", 1, "tight", 0.05, 0], ["b", 0, "fits", 0.15, 0]]);
+  assert.equal(events[0]!.selectionEvidence.sessionSize, "large");
+  assert.equal("sessionSize" in events[2]!.selectionEvidence, false);
+});
+
+test("Warm weekly pace counts recent starts across pools so sequential launches do not stack on one cold account", async t => {
+  let now = Date.now(); t.mock.method(Date, "now", () => now);
+  const f = fixture(), { short, weekly } = paceFixture(now), model = "claude-sonnet-fixture";
+  // Half the week has elapsed, so pace is 50 − percent used: a and b are cold and ahead, c is warm and behind.
+  const windows: Record<string, QuotaWindow[]> = { a: [COLD, weekly(60, 84 * HOUR)], b: [COLD, weekly(65, 84 * HOUR)], c: [short(90), weekly(10, 84 * HOUR)] };
+  const evidence = new PoolEvidence(async () => [{ id: model, name: "Fixture" }], async accountId => ({ accountId, provider: "claude", status: "ok", observedAt: new Date(now).toISOString(), windows: windows[accountId]! }));
+  f.registry.savePool({ ...f.pool, revision: 1, policy: "weekly-pace-warm", accountIds: ["a", "b", "c"] });
+  const other = f.registry.savePool({ id: randomUUID(), name: "Other", provider: "claude", accountIds: ["a", "c"], policy: "manual", revision: 0 }) as { id: string };
+  f.registry.grant({ id: f.integration.id, revision: 2, poolIds: [f.pool.id, other.id] });
+  const refreshAll = () => Promise.all(["a", "b", "c"].map(id => evidence.refresh(id)));
+  await refreshAll();
+  now += 1000;
+  const starts = () => (f.registry.overview(f.integration, evidence, { poolId: f.pool.id, model }) as any).selection.decisions.map((d: any) => [d.accountId, d.evidence.reservations, d.evidence.recentStarts]);
+  const launch = () => { const body = f.allocation(), pin = f.registry.preparePool(f.integration, body, evidence) as any; f.registry.transition(f.integration, body.id, "commit", evidence); now += 1000; return pin; };
+
+  const elsewhere = { ...f.allocation(), poolId: other.id, policy: "manual", accountId: "a" };
+  f.registry.preparePool(f.integration, elsewhere, evidence);
+  assert.deepEqual(starts(), [["a", 0, 1], ["b", 0, 0], ["c", 0, 0]], "a start in another pool counts; reservations are per pool");
+  assert.equal(launch().accountId, "b", "a was just started elsewhere");
+  f.registry.transition(f.integration, elsewhere.id, "cancel");
+  const second = launch(), third = launch();
+  assert.equal(second.accountId, "a", "a cancelled start does not count");
+  assert.equal(third.accountId, "c", "both cold accounts now have a start their quota does not show yet");
+  assert.match(third.reason, /^Warm weekly pace: 40 points behind weekly pace/);
+  assert.deepEqual(starts(), [["a", 0, 1], ["b", 0, 1], ["c", 0, 1]], "committed starts count though they no longer reserve");
+
+  const client = { id: "gateway-client", name: "Gateway" } as GatewayClientRecord;
+  await f.registry.sessionAccount(client, "claude", f.pool.id, "s1", () => model, evidence);
+  assert.deepEqual(starts().map((s: any[]) => s[2]), [1, 1, 2], "a gateway session pin counts too");
+
+  now += 2000; await refreshAll(); now += 1;
+  assert.deepEqual(starts().map((s: any[]) => s[2]), [0, 0, 0], "a newer quota observation supersedes earlier starts");
+  assert.equal(launch().accountId, "a");
+  now += 5 * 60_000;
+  assert.deepEqual(starts().map((s: any[]) => s[2]), [0, 0, 0], "starts expire with the prepare window");
+});
+
+test("a sized Claude admission probes once for the plan capacity that inference headers lack", async t => {
+  let now = Date.now(); t.mock.method(Date, "now", () => now);
+  const model = "claude-sonnet-fixture", reads: string[] = [];
+  let plan: number | undefined = 1;
+  const evidence = new PoolEvidence(async () => [{ id: model, name: "Fixture" }], async accountId => {
+    reads.push(accountId);
+    return { accountId, provider: "claude", status: "ok", observedAt: new Date(now).toISOString(), ...(plan === undefined ? {} : { planCapacityUnits: plan }),
+      windows: [{ bucket: "five_hour", windowMinutes: 300, usedPercent: 30, remainingPercent: 70, resetsAt: new Date(now + HOUR).toISOString() }] };
+  });
+  const reset = () => Math.floor((now + HOUR) / 1000);
+  const headers = () => ({ "anthropic-ratelimit-unified-5h-utilization": "0.3", "anthropic-ratelimit-unified-5h-reset": String(reset()),
+    "anthropic-ratelimit-unified-7d-utilization": "0.5", "anthropic-ratelimit-unified-7d-reset": String(reset() + 86_400) });
+  const inference = (id: string) => { evidence.setCatalog(id, [{ id: model, name: "Fixture" }]); evidence.observe(id, "claude", headers(), now); };
+  const signal = new AbortController().signal;
+
+  // After a restart only response headers have been seen.
+  const f = fixture();
+  inference("a"); inference("b");
+  assert.equal(evidence.needsRefresh("claude", model, "a"), false, "unsized admission is unchanged");
+  assert.equal(evidence.needsRefresh("claude", model, "a", now, undefined, "large"), true);
+  assert.equal(evidence.needsRefresh("codex", model, "a", now, undefined, "large"), false, "only Claude's capacity is calibrated");
+  await f.registry.preparePoolWithRefresh(f.integration, f.allocation(), evidence, signal);
+  assert.equal(reads.length, 0, "an unsized prepare does not probe");
+  const pin = await f.registry.preparePoolWithRefresh(f.integration, { ...f.allocation(), sessionSize: "large" }, evidence, signal) as any;
+  assert.deepEqual(reads.sort(), ["a", "b"], "a sized prepare probes each member once");
+  assert.deepEqual([pin.selectionEvidence.shortPlanCapacityUnits, pin.selectionEvidence.sessionSizeFit], [1, "fits"]);
+  now += 1500; inference("a");
+  assert.equal(evidence.get("a").quota?.source, "inference");
+  assert.equal(evidence.needsRefresh("claude", model, "a", now, undefined, "large"), false, "later headers keep the probed plan");
+
+  plan = undefined; reads.length = 0;
+  const c = new PoolEvidence(async () => [{ id: model, name: "Fixture" }], async accountId => { reads.push(accountId); return { accountId, provider: "claude", status: "ok", observedAt: new Date(now).toISOString(), windows: [] }; });
+  c.setCatalog("x", [{ id: model, name: "Fixture" }]); c.observe("x", "claude", headers(), now);
+  await c.refreshAdmission(["x"], "claude", model, signal, () => true, undefined, "large");
+  assert.deepEqual(reads, ["x"]);
+  now += 1500; c.observe("x", "claude", headers(), now);
+  assert.equal(c.needsRefresh("claude", model, "x", now, undefined, "large"), false, "a probe that cannot name the plan is not repeated at once");
+  now += 5 * 60_000; c.setCatalog("x", [{ id: model, name: "Fixture" }]); c.observe("x", "claude", headers(), now);
+  assert.equal(c.needsRefresh("claude", model, "x", now), false);
+  assert.equal(c.needsRefresh("claude", model, "x", now, undefined, "large"), true, "it is retried after five minutes");
 });

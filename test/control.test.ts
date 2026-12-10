@@ -258,7 +258,7 @@ test("HTTP automatic admission refreshes cold evidence once and needs no client 
   const body = { id: randomUUID(), poolId, model: "synthetic-model", provider: "claude", tokenHash: hashGatewayToken(generateGatewayToken()) };
   const overview = await request(socket, "/v1/overview", token, {});
   assert.ok(overview.value.supportedPolicies.includes("most-remaining"));
-  assert.deepEqual(overview.value.policies.map((p: { label: string }) => p.label), ["Manual", "Round robin", "Most remaining", "Weekly pace"]);
+  assert.deepEqual(overview.value.policies.map((p: { label: string }) => p.label), ["Manual", "Round robin", "Most remaining", "Weekly pace", "Warm weekly pace"]);
   assert.equal(upstream.requests.length, 0, "overview is passive");
   const admitted = await request(socket, "/v1/pools/prepare", token, body);
   assert.equal(admitted.status, 200);
@@ -306,6 +306,8 @@ test("session discovery reads only granted provider catalogs, coalesces and proj
   const { capabilities } = (await request(socket, "/v1/info")).value;
   assert.ok(capabilities.includes("catalog-cli-models-v1"));
   assert.ok(capabilities.includes("gateway-token-header-v1"));
+  assert.ok(capabilities.includes("weekly-pace-warm-v1"));
+  assert.ok(capabilities.includes("session-size-v1"));
   await request(socket, "/v1/selection", token, { provider: "codex" });
   assert.equal(reads, 1);
   assert.equal((await request(socket, "/v1/selection", token, { provider: "unknown" })).status, 400);
