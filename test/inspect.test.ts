@@ -1,0 +1,68 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import { clientSessionId } from "../src/events.ts";
+import { FULL_JSON_INSPECT_MAX_BYTES, inspectFramedMetadata, inspectRequestMetadata, turnMetadataModel, turnMetadataSessionId } from "../src/inspect.ts";
+
+describe("bounded request metadata inspection", () => {
+  test("extracts model and cyber access from small JSON bodies", () => {
+    const body = Buffer.from(JSON.stringify({ model: "gpt-6.2-sol", access_programs: { cyber: "daybreak_blue" }, input: [] }), "utf8");
+    assert.ok(body.length <= FULL_JSON_INSPECT_MAX_BYTES);
+    assert.deepEqual(inspectRequestMetadata(body), {
+      model: "gpt-6.2-sol",
+      cyberAccess: { model: "gpt-6.2-sol", program: "daybreak_blue" },
+    });
+    assert.deepEqual(inspectRequestMetadata(Buffer.from('{"model":"bad\nmodel"}')), {});
+    assert.deepEqual(inspectRequestMetadata(Buffer.from('{"model":"m","access_programs":{"cyber":"unknown"}}')), { model: "m" });
+    assert.deepEqual(inspectRequestMetadata(Buffer.from("not json")), {});
+  });
+
+  test("scans large JSON buffers without full string allocation and ignores nested decoys", () => {
+    const decoyText = 'quoted \\"model\\":\\"decoy\\" and {"model":"nested","access_programs":{"cyber":"daybreak_red"}}';
+    const largeBlob = "A".repeat(FULL_JSON_INSPECT_MAX_BYTES + 200_000);
+    // Real keys placed AFTER a >450 KiB nested input array containing decoys and escaped quotes.
+    const body = Buffer.from(JSON.stringify({
+      input: [
+        { type: "message", role: "user", content: [{ type: "input_text", text: decoyText }] },
+        { type: "message", role: "user", content: [{ type: "input_image", image_url: `data:image/png;base64,${largeBlob}` }] },
+      ],
+      tools: [{ name: "t", description: 'has \\\\" escaped backslash before quote' }],
+      model: "gpt-6.2-sol",
+      access_programs: { cyber: "standard" },
+    }), "utf8");
+    assert.ok(body.length > FULL_JSON_INSPECT_MAX_BYTES);
+    assert.deepEqual(inspectRequestMetadata(body), {
+      model: "gpt-6.2-sol",
+      cyberAccess: { model: "gpt-6.2-sol", program: "standard" },
+    });
+
+    // Only decoys present -> nothing leaks out of nested messages.
+    const decoyOnly = Buffer.from(JSON.stringify({
+      input: [{ text: decoyText }, { blob: largeBlob }],
+    }), "utf8");
+    assert.deepEqual(inspectRequestMetadata(decoyOnly), {});
+  });
+
+  test("extracts framed metadata from complete and head/tail split payloads", () => {
+    assert.deepEqual(
+      inspectFramedMetadata(JSON.stringify({ type: "response.create", model: "gpt-5.3-codex", access_programs: { cyber: "daybreak_red" } }), ""),
+      { type: "response.create", model: "gpt-5.3-codex", cyberAccess: { model: "gpt-5.3-codex", program: "daybreak_red" } },
+    );
+    assert.deepEqual(
+      inspectFramedMetadata('{"type":"response.create","model":"gpt-6.2-sol","input":[{"image":"AAAA', 'ZZZZ"}],"access_programs":{"cyber":"daybreak_blue"}}'),
+      { type: "response.create", model: "gpt-6.2-sol", cyberAccess: { model: "gpt-6.2-sol", program: "daybreak_blue" } },
+    );
+  });
+
+  test("extracts Codex session id and model from headers including hyphenated session-id and x-codex-turn-metadata", () => {
+    const sid = "01a266a4-7908-7412-9b11-7c5558f73d0f";
+    assert.equal(clientSessionId("codex", { session_id: sid }, Buffer.alloc(0)), sid);
+    assert.equal(clientSessionId("codex", { "session-id": sid }, Buffer.alloc(0)), sid);
+    const metaHeader = JSON.stringify({ session_id: sid, model: "gpt-6.2-sol" });
+    assert.equal(clientSessionId("codex", { "x-codex-turn-metadata": metaHeader }, Buffer.alloc(0)), sid);
+    assert.equal(turnMetadataSessionId({ "x-codex-turn-metadata": metaHeader }), sid);
+    assert.equal(turnMetadataModel({ "x-codex-turn-metadata": metaHeader }), "gpt-6.2-sol");
+    // Oversized or malformed turn metadata headers are ignored cleanly.
+    assert.equal(turnMetadataModel({ "x-codex-turn-metadata": "x".repeat(9000) }), undefined);
+    assert.equal(turnMetadataModel({ "x-codex-turn-metadata": "not-json" }), undefined);
+  });
+});

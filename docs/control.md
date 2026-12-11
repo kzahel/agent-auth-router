@@ -79,9 +79,19 @@ is `BindingTransport` in `src/contract.ts`. A committed Codex binding returns:
   "kind": "http-gateway-v1",
   "basePath": "/codex",
   "authMethods": ["bearer"],
-  "modelCatalogPath": "/codex/models"
+  "modelCatalogPath": "/codex/models",
+  "supportsWebsockets": true
 }
 ```
+
+With capability `codex-websocket-v1`, a Codex binding transport also sets
+additive `supportsWebsockets: true`. Integrations that understand the field can
+configure Codex with `supports_websockets = true` so multi-turn sessions send
+incremental `response.create` frames over `GET /codex/responses` instead of
+re-uploading full conversation and image history over stateless HTTP POST.
+Older integrations ignore the additive field and keep using HTTP streaming.
+Claude and Antigravity bindings omit `supportsWebsockets` and continue refusing
+WebSocket upgrades with `501`.
 
 Paths are rooted at the `inferenceOrigin` from `/v1/info`, so the same
 description serves the loopback listener and a hosted origin. Their first

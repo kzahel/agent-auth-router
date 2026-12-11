@@ -1166,7 +1166,7 @@ for (const provider of ["codex", "claude"]) {
     assert.ok(reply("/v1/info").capabilities.includes("binding-transport-v1"));
     assert.deepEqual(reply("/v1/bindings/commit").transport, provider === "claude"
       ? { kind: "http-gateway-v1", basePath: "/claude/described", authMethods: ["bearer", "aar-gateway-header"], modelCatalogPath: "/claude/described/v1/models" }
-      : { kind: "http-gateway-v1", basePath: "/codex/described", authMethods: ["bearer"], modelCatalogPath: "/codex/described/models" },
+      : { kind: "http-gateway-v1", basePath: "/codex/described", authMethods: ["bearer"], modelCatalogPath: "/codex/described/models", supportsWebsockets: true },
       "The router's own description, moved onto the relay's route");
     assert.deepEqual(
       [spawns()[1].baseUrl, spawns()[1].modelCatalogUrl, spawns()[1].tokenHash],

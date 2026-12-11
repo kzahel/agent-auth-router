@@ -37,10 +37,10 @@ restart is handled by checking stored expiry on the next request.
 | Client base URL | Method and path | Upstream |
 | --- | --- | --- |
 | `http://127.0.0.1:8417/claude` | `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /v1/models` | `https://api.anthropic.com`, same path |
-| `http://127.0.0.1:8417/codex` | `POST /responses`, `POST /responses/compact`, `GET /models` | `https://chatgpt.com/backend-api/codex/...` |
+| `http://127.0.0.1:8417/codex` | `POST /responses`, `GET /responses` (WebSocket upgrade), `POST /responses/compact`, `GET /models` | `https://chatgpt.com/backend-api/codex/...` |
 
-Everything else is 404/405. Absolute-form request targets, upstream 3xx
-responses and WebSocket upgrades are refused. The router adds
+Everything else is 404/405 (and non-WebSocket upgrades are 501). Absolute-form
+request targets and upstream 3xx responses are refused. The router adds
 `anthropic-beta: oauth-2025-04-20` for Claude and `chatgpt-account-id` for
 Codex. The Codex model-catalog and response paths worked in the live smoke
 tests below. Claude model listing and Messages streaming also worked.
@@ -447,12 +447,18 @@ All automated cases use fixtures:
 - Durable real Codex renewal has not succeeded. The original helper and a
   direct app-server diagnostic both failed to renew an enrolled profile.
 - Codex has completed one real HTTP streamed turn. Multi-turn continuation,
-  compaction, comprehensive header requirements and live WebSocket fallback
-  remain unverified. WebSocket forwarding is refused; fallback was exercised
-  with a real client against synthetic upstreams only. Claude Code has also
-  completed one real streamed turn using the OAuth beta flag. Multi-turn,
-  tool-call forwarding, token counting and comprehensive Claude features
-  remain unverified.
+  compaction, comprehensive header requirements and live upstream WebSocket
+  proxying remain unverified against `chatgpt.com`. Codex `/codex/responses`
+  WebSocket proxying (`src/ws-proxy.ts`, capability `codex-websocket-v1`,
+  `supportsWebsockets: true`) is implemented without external dependencies and
+  verified with synthetic tests and with real Codex CLI 0.175.0 against a local
+  fake WebSocket upstream (multi-turn incremental `previous_response_id` turns
+  avoiding image re-uploads, credential substitution, per-turn usage metering
+  and clean teardown). Non-Codex routes continue refusing WebSocket upgrades
+  with `501`. Live `wss://chatgpt.com/backend-api/codex/responses` proxying is
+  not yet verified. Claude Code has also completed one real streamed turn using
+  the OAuth beta flag. Multi-turn, tool-call forwarding, token counting and
+  comprehensive Claude features remain unverified.
 - Body bytes, header bytes, request time, active requests, upstream header
   wait and stream idle time are bounded. Slow-reader, TLS-failure,
   repeated-429 inference and shutdown-during-stream cases are untested. The

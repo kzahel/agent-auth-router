@@ -12,6 +12,8 @@ export interface Route {
   /** Path below the provider prefix, matched exactly (query excluded). */
   path: string;
   upstreamPath: string;
+  /** True when GET WebSocket upgrades are proxied on this route. */
+  websocket?: boolean;
 }
 
 export interface ProviderAdapter {
@@ -55,12 +57,12 @@ const codex: ProviderAdapter = {
   provider: "codex",
   defaultOrigin: "https://chatgpt.com",
   routes: [
-    { method: "POST", path: "/responses", upstreamPath: "/backend-api/codex/responses" },
+    { method: "POST", path: "/responses", upstreamPath: "/backend-api/codex/responses", websocket: true },
     { method: "POST", path: "/responses/compact", upstreamPath: "/backend-api/codex/responses/compact" },
     { method: "GET", path: "/models", upstreamPath: "/backend-api/codex/models" },
   ],
   forwardHeader: (name) =>
-    ["content-type", "content-encoding", "accept", "user-agent", "originator", "version", "session_id", "conversation_id", "openai-beta"].includes(
+    ["content-type", "content-encoding", "accept", "user-agent", "originator", "version", "session_id", "session-id", "thread-id", "conversation_id", "x-client-request-id", "openai-beta"].includes(
       name,
     ) || name.startsWith("x-codex-"),
   upstreamHeaders(credential) {
@@ -122,7 +124,14 @@ const TRANSPORT_AUTH: Record<Provider, BindingTransport["authMethods"]> = {
 export function bindingTransport(provider: Provider): BindingTransport {
   const basePath = `/${provider}`;
   const catalog = ADAPTERS[provider].routes.find((route) => route.method === "GET" && route.path.endsWith("/models"));
-  return { kind: "http-gateway-v1", basePath, authMethods: [...TRANSPORT_AUTH[provider]], ...(catalog ? { modelCatalogPath: basePath + catalog.path } : {}) };
+  const websocket = ADAPTERS[provider].routes.some((route) => route.websocket === true);
+  return {
+    kind: "http-gateway-v1",
+    basePath,
+    authMethods: [...TRANSPORT_AUTH[provider]],
+    ...(catalog ? { modelCatalogPath: basePath + catalog.path } : {}),
+    ...(websocket ? { supportsWebsockets: true } : {}),
+  };
 }
 
 /** Response headers never relayed to clients. */

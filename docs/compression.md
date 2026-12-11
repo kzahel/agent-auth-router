@@ -42,6 +42,21 @@ in 17 ms: text compressed 3.7× and lines carrying base64 screenshots 1.4×,
 and images were 78% of that session's bytes. Text-heavy sessions should
 shrink 3–4×.
 
+On a synthetic 36.55 MiB image-heavy Codex Responses payload (~34.55 MiB
+base64 PNGs plus ~2 MiB JSON text, measured on Node v25.8.2):
+
+| Encoding | Output size | Ratio | Time |
+| --- | --- | --- | --- |
+| zstd level 1 | 25.94 MiB | 1.41× (-29.0%) | ~41 ms |
+| zstd level 3 (router default) | 25.93 MiB | 1.41× (-29.1%) | ~45 ms |
+| gzip level 1 | 26.77 MiB | 1.37× (-26.8%) | ~750 ms |
+| gzip default (level 6) | 26.19 MiB | 1.40× (-28.4%) | ~940 ms |
+
+Base64-encoded PNG data already carries deflate-compressed image streams, so
+compression gains come mainly from shrinking base64's 6-bit-per-byte encoding
+overhead (~25%) plus JSON text (~3–4×). At ~45 ms for 36.5 MiB, zstd level 3
+is roughly 20× faster than gzip.
+
 ## Behavior
 
 - **Passthrough (default).** Request bodies go upstream exactly as received.
@@ -49,11 +64,17 @@ shrink 3–4×.
   compresses its own body (Codex CLI signed in with ChatGPT) works through
   the router. Before 2026-10-15 the router dropped that header, which would
   have sent compressed bytes as if they were JSON.
-- **Metadata from compressed bodies.** The router reads the model and the
-  client's session id from the body. For a compressed body it decodes a copy
-  (gzip, deflate, br, zstd) no larger than the request body limit
-  (`limits.maxBodyBytes`), so a small body cannot expand without bound; an
-  unreadable body is still forwarded, without that metadata.
+- **Body limit and bounded metadata inspection.** `DEFAULT_LIMITS.maxBodyBytes`
+  defaults to 128 MiB (raised from 32 MiB so multi-image HTTP turns do not
+  hit 413 prematurely; configurable via `limits.maxBodyBytes`). For bodies
+  above 256 KiB the router scans only top-level JSON keys directly on the
+  request `Buffer` (skipping string literals and nested arrays/objects in
+  place) instead of decoding the entire body into a JS string and running
+  `JSON.parse`. For a client-compressed body, metadata decoding is bounded by
+  `min(limits.maxBodyBytes, 64 MiB)` and skipped when no body metadata is
+  needed; an unreadable body is still forwarded without that metadata.
+  Authenticated 413 rejections against a known account are recorded in metrics
+  and `history.db` without contacting the upstream.
 - **Router compression (opt-in).** Settings → "Requests to providers":
   Claude gzip or Codex zstd instead of "Pass through", stored in
   `settings.json` in the state directory and applied from the next request. The router compresses bodies of

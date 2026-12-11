@@ -860,7 +860,7 @@ export async function startControl(store: StateStore, origin: string, coordinato
   let active = 0, publicActive = 0;
   let stopping = false;
   let closing: Promise<void> | undefined;
-  const capabilities = ["manual-bindings", "account-catalogs", "account-quotas", "pools-v1", "router-owned-pools-v1", "most-remaining-v1", "weekly-pace-v1", "admission-refresh-v1", "quota-inference-headers-v1", "catalog-cli-models-v1", "service-tiers-v1", "credits-v1", "gateway-token-header-v1", "antigravity-control-v1", "binding-transport-v1", "weekly-pace-warm-v1", "session-size-v1"];
+  const capabilities = ["manual-bindings", "account-catalogs", "account-quotas", "pools-v1", "router-owned-pools-v1", "most-remaining-v1", "weekly-pace-v1", "admission-refresh-v1", "quota-inference-headers-v1", "catalog-cli-models-v1", "service-tiers-v1", "credits-v1", "gateway-token-header-v1", "antigravity-control-v1", "binding-transport-v1", "weekly-pace-warm-v1", "session-size-v1", "codex-websocket-v1"];
   /**
    * One handler for both transports. The owner-only socket also carries owner
    * administration and trusted pairing; the public listener (behind a TLS

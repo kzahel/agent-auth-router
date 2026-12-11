@@ -1,17 +1,19 @@
 import { randomUUID } from "node:crypto";
 import http, { type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from "node:http";
 import https from "node:https";
-import { pipeline } from "node:stream";
+import { pipeline, type Duplex } from "node:stream";
 import { authorize } from "./gateway-auth.ts";
 import { CredentialUnavailable, ProviderTurnedOff, type CredentialCoordinator } from "./coordinator.ts";
 import { clientSessionId } from "./events.ts";
 import { ANTIGRAVITY_BINDING_SESSION_PREFIX } from "./history.ts";
+import { inspectRequestMetadata, MAX_INSPECT_DECODE_BYTES, type RequestMetadata } from "./inspect.ts";
 import { errorText, log } from "./log.ts";
 import type { RequestHandle, RequestStart } from "./metrics.ts";
 import { compressForUpstream, contentEncoding, decodeForInspection, type RequestCompression } from "./compression.ts";
 import { tapsUsage, UsageTap } from "./usage.ts";
 import { ADAPTERS, ANTIGRAVITY_INFERENCE_ROUTE, parseUpstreamOrigin, relayableResponseHeaders, type ProviderAdapter, type Route } from "./providers.ts";
 import { DEFAULT_LIMITS, isProvider, providerDisabledMessage, type GatewayClientRecord, type Limits, type Provider, type RouterConfig, type UpstreamCredential } from "./types.ts";
+import { handleInferenceUpgrade } from "./ws-proxy.ts";
 
 export interface RouterDeps {
   config: RouterConfig;
@@ -38,6 +40,8 @@ export interface RouterServer {
   activeRequests(): number;
   /** The inference request handler, also mounted by the public listener. */
   handleRequest: http.RequestListener;
+  /** The inference WebSocket upgrade handler, also mounted by the public listener. */
+  handleUpgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
   limits: Limits;
 }
 
@@ -123,10 +127,28 @@ export function createRouter(deps: RouterDeps): RouterServer {
   server.headersTimeout = Math.min(limits.clientRequestTimeoutMs, 60_000);
   server.requestTimeout = limits.clientRequestTimeoutMs;
 
-  // WebSocket and other upgrades are not assessed yet; refuse them explicitly.
-  server.on("upgrade", (_req, socket) => {
-    socket.end("HTTP/1.1 501 Not Implemented\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
-  });
+  const handleUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    handleInferenceUpgrade({
+      limits,
+      origins,
+      clients: deps.clients,
+      coordinators: deps.coordinators,
+      onProviderResponse: deps.onProviderResponse,
+      onCyberAccessResponse: deps.onCyberAccessResponse,
+      observer: deps.observer,
+      describeClient: deps.describeClient,
+      providerEnabled: deps.providerEnabled,
+      sessionAccount: deps.sessionAccount,
+      errorBody,
+      enterActive: () => {
+        if (active >= limits.maxActiveRequests) return false;
+        active++;
+        return true;
+      },
+      leaveActive: () => { active--; },
+    }, req, socket, head);
+  };
+  server.on("upgrade", handleUpgrade);
 
   async function handle(req: IncomingMessage, res: ServerResponse, meta: Record<string, string | number | undefined>, tracking: { handle?: RequestHandle }) {
     const rawUrl = req.url ?? "";
@@ -156,22 +178,33 @@ export function createRouter(deps: RouterDeps): RouterServer {
     let body: Buffer | undefined;
     // A client-compressed body is forwarded as sent; metadata comes from a bounded decoded copy.
     const clientEncoding = contentEncoding(req.headers);
+    const decodeMax = Math.min(limits.maxBodyBytes, MAX_INSPECT_DECODE_BYTES);
     let inspected: Buffer | undefined;
+    let inspectedReady = false;
+    let bodyMetaCache: RequestMetadata | undefined;
     const readRequest = async () => {
-      const read = await readBody(req, limits.maxBodyBytes);
-      inspected = clientEncoding ? await decodeForInspection(read, clientEncoding, limits.maxBodyBytes) ?? Buffer.alloc(0) : read;
-      return read;
+      if (body !== undefined) return body;
+      body = await readBody(req, limits.maxBodyBytes);
+      return body;
     };
+    const getInspected = async (): Promise<Buffer> => {
+      if (!inspectedReady) {
+        inspectedReady = true;
+        const read = await readRequest();
+        inspected = clientEncoding ? await decodeForInspection(read, clientEncoding, decodeMax) ?? Buffer.alloc(0) : read;
+      }
+      return inspected!;
+    };
+    const bodyMetadata = (): RequestMetadata => (bodyMetaCache ??= inspectRequestMetadata(inspected!));
     let accountId: string;
     if (decision.poolId === undefined) accountId = decision.accountId;
     else {
       const poolId = decision.poolId;
-      body = await readRequest();
-      const read = inspected!;
+      const read = await getInspected();
       meta.poolId = poolId;
       assertEnabled();
       if (!deps.sessionAccount) throw new HttpError(503, "gateway pools are unavailable");
-      accountId = await deps.sessionAccount({ client: decision.client, provider, poolId, sessionId: clientSessionId(provider, req.headers, read), model: () => requestModel(read) })
+      accountId = await deps.sessionAccount({ client: decision.client, provider, poolId, sessionId: clientSessionId(provider, req.headers, read), model: () => bodyMetadata().model })
         .catch((error: unknown) => { assertEnabled(); throw new HttpError(statusOf(error) === 403 ? 403 : 503, error instanceof Error ? error.message : "pool selection failed"); });
     }
     meta.account = accountId;
@@ -180,8 +213,29 @@ export function createRouter(deps: RouterDeps): RouterServer {
       throw new HttpError(503, "assigned upstream account is not available");
     }
 
-    body ??= await readRequest();
-    const cyberAccess = provider === "codex" && route.path === "/responses" ? requestCyberAccess(inspected!) : undefined;
+    try {
+      body = await readRequest();
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 413 && deps.observer && !tracking.handle) {
+        try {
+          const described = deps.describeClient?.(decision.client) ?? { name: decision.client.name };
+          tracking.handle = deps.observer.begin({
+            provider, route: route.path, accountId, client: described.name,
+            poolId: described.poolId ?? decision.poolId, bindingId: described.bindingId,
+            requestId: String(meta.requestId), sessionId: clientSessionId(provider, req.headers, Buffer.alloc(0)), tapped: false,
+          });
+          const declared = Number(req.headers["content-length"] ?? 0);
+          if (Number.isFinite(declared) && declared > 0) tracking.handle.bytesUp(declared);
+        } catch (obsError) { log("metrics.error", { error: errorText(obsError) }); }
+      }
+      throw error;
+    }
+    const antigravityInference = provider === "antigravity" && route.path === ANTIGRAVITY_INFERENCE_ROUTE;
+    const needsBodyInspection =
+      (provider === "codex" && route.path === "/responses") ||
+      (deps.observer !== undefined && (antigravityInference || (provider === "claude" && !req.headers["x-claude-code-session-id"])));
+    if (needsBodyInspection) await getInspected();
+    const cyberAccess = provider === "codex" && route.path === "/responses" ? bodyMetadata().cyberAccess : undefined;
     const outgoing = await compressForUpstream(body, deps.requestCompression?.(provider) ?? "off", clientEncoding);
     let clientClosed = false;
     res.once("close", () => {
@@ -191,13 +245,12 @@ export function createRouter(deps: RouterDeps): RouterServer {
     if (deps.observer) {
       const described = deps.describeClient?.(decision.client) ?? { name: decision.client.name };
       try {
-        const antigravityInference = provider === "antigravity" && route.path === ANTIGRAVITY_INFERENCE_ROUTE;
         const sessionId = antigravityInference && described.bindingId
           ? ANTIGRAVITY_BINDING_SESSION_PREFIX + described.bindingId
-          : clientSessionId(provider, req.headers, inspected!);
+          : clientSessionId(provider, req.headers, inspected ?? Buffer.alloc(0));
         tracking.handle = deps.observer.begin({ provider, route: route.path, accountId, client: described.name, poolId: described.poolId ?? decision.poolId, bindingId: described.bindingId,
           requestId: String(meta.requestId), sessionId, tapped: tapsUsage(provider, route.path) });
-        const model = antigravityInference ? requestModel(inspected!) : undefined;
+        const model = antigravityInference ? bodyMetadata().model : undefined;
         if (model) tracking.handle.model(model);
         tracking.handle.bytesUp(body.length);
       } catch (error) { log("metrics.error", { error: errorText(error) }); }
@@ -377,7 +430,7 @@ export function createRouter(deps: RouterDeps): RouterServer {
     });
   }
 
-  return { server, activeRequests: () => active, handleRequest, limits };
+  return { server, activeRequests: () => active, handleRequest, handleUpgrade, limits };
 }
 
 function observe(upstreamRes: IncomingMessage, observed: RequestHandle, provider: Provider, route: string, status: number): void {
@@ -396,27 +449,6 @@ function observe(upstreamRes: IncomingMessage, observed: RequestHandle, provider
   };
   upstreamRes.on("data", (chunk: Buffer) => safely(() => { observed.bytesDown(chunk.length); tap?.push(chunk); }));
   upstreamRes.on("end", () => safely(() => tap?.end()));
-}
-
-function requestModel(body: Buffer): string | undefined {
-  try {
-    const model = (JSON.parse(body.toString("utf8")) as { model?: unknown }).model;
-    return typeof model === "string" && model.length > 0 && model.length <= 200 && !/[\x00-\x1f\x7f]/.test(model) ? model : undefined;
-  } catch { return undefined; }
-}
-
-/** Only allowlisted request metadata leaves the body inspection boundary. */
-function requestCyberAccess(body: Buffer): { model: string; program: string } | undefined {
-  try {
-    const value = JSON.parse(body.toString("utf8"));
-    const model: unknown = value?.model;
-    const program: unknown = value?.access_programs?.cyber;
-    if (typeof model === "string" && model.length > 0 && model.length <= 200 &&
-        typeof program === "string" && ["standard", "daybreak_blue", "daybreak_red"].includes(program)) {
-      return { model, program };
-    }
-  } catch { /* Uninspectable requests still relay unchanged. */ }
-  return undefined;
 }
 
 function statusOf(error: unknown): number | undefined {

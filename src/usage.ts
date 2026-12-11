@@ -216,6 +216,7 @@ export class UsageTap {
   private overflow = false;
   private dataLines = 0;
   private done = false;
+  private lastEventType: string | undefined;
   constructor(provider: Provider, contentType: string | undefined, sink: UsageSink) {
     this.provider = provider;
     this.sink = sink;
@@ -238,6 +239,19 @@ export class UsageTap {
     if (this.sse) { if (rest) this.feedLine(rest, false); if (this.line) this.feedLine("", true); this.dispatch(); }
     else { this.append(rest); this.dispatch(); }
     this.done = true;
+  }
+  /**
+   * Dispatches one completed JSON message (such as a single WebSocket text
+   * frame) without closing the accumulator, returning the parsed event `type`
+   * when present.
+   */
+  flushEvent(): string | undefined {
+    if (this.done) return undefined;
+    const rest = this.decoder.end();
+    if (rest) this.append(rest);
+    this.lastEventType = undefined;
+    this.dispatch();
+    return this.lastEventType;
   }
   /** Lines can be huge; only the data field accumulates, under the event bound. */
   private lineIsData: boolean | undefined;
@@ -312,6 +326,7 @@ export class UsageTap {
       return;
     }
     const type = head.match(/"type"\s*:\s*"([a-z_.]+)"/)?.[1];
+    this.lastEventType = type;
     const usage = usageFromTail(tail);
     if (this.provider === "claude") {
       this.attributes(claudeAttributes(usage));
@@ -329,6 +344,7 @@ export class UsageTap {
       return;
     }
     const type = str(event.type);
+    this.lastEventType = type;
     if (this.provider === "claude") {
       if (type === "message_start") {
         const message = obj(event.message);

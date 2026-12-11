@@ -14,6 +14,7 @@ export const CONTROL_PREFIX = "/control";
 
 export interface PublicSurfaces {
   inference: RequestListener;
+  inferenceUpgrade?: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
   control: (req: IncomingMessage, res: ServerResponse) => void;
   dashboard?: {
     request: (req: IncomingMessage, res: ServerResponse) => void;
@@ -80,7 +81,13 @@ export async function startPublic(options: { origin: string; port: number; surfa
   server.on("upgrade", (req, socket, head) => {
     const refuse = (status: number, reason: string) => socket.end(`HTTP/1.1 ${status} ${reason}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
     if (req.headers.host?.toLowerCase() !== host) return refuse(421, "Misdirected Request");
-    if (!options.surfaces.dashboard || surface(req.url ?? "") !== "dashboard") return refuse(501, "Not Implemented");
+    const kind = surface(req.url ?? "");
+    if (kind === "inference" && options.surfaces.inferenceUpgrade) {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+      return options.surfaces.inferenceUpgrade(req, socket, head);
+    }
+    if (!options.surfaces.dashboard || kind !== "dashboard") return refuse(501, "Not Implemented");
     sockets.add(socket);
     socket.once("close", () => sockets.delete(socket));
     options.surfaces.dashboard.upgrade(req, socket, head);

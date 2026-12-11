@@ -55,6 +55,8 @@ export interface BindingTransport {
   basePath: string;
   authMethods: ("bearer" | "aar-gateway-header")[];
   modelCatalogPath?: string;
+  /** True when the router proxies WebSocket upgrades on this provider's inference route (capability `codex-websocket-v1`). */
+  supportsWebsockets?: boolean;
 }
 
 export const EFFORT_LEVELS: readonly string[] = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];

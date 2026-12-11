@@ -244,19 +244,21 @@ describe("credential substitution", () => {
     assert.equal(upstream.requests.length, 0);
   });
 
-  test("websocket upgrades are explicitly refused", async () => {
+  test("websocket upgrades are explicitly refused on non-websocket routes and validated on codex", async () => {
     captureLogs();
     const upstream = await mockUpstream((_req, res) => res.end("{}"));
     const h = await harness(upstream);
-    const status = await new Promise<number | undefined>((resolve) => {
-      const req = http.request(`${h.origin}/codex/responses`, {
+    const upgradeStatus = (path: string) => new Promise<number | undefined>((resolve) => {
+      const req = http.request(`${h.origin}${path}`, {
         headers: { connection: "Upgrade", upgrade: "websocket", authorization: `Bearer ${h.token}` },
       });
-      req.on("response", (res) => resolve(res.statusCode));
+      req.on("response", (res) => { res.resume(); resolve(res.statusCode); });
       req.on("upgrade", () => resolve(101));
       req.end();
     });
-    assert.equal(status, 501);
+    assert.equal(await upgradeStatus("/claude/v1/messages"), 501);
+    assert.equal(await upgradeStatus("/codex/models"), 501);
+    assert.equal(await upgradeStatus("/codex/responses"), 400, "missing sec-websocket-key/version");
     assert.equal(upstream.requests.length, 0);
   });
 });

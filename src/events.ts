@@ -5,6 +5,7 @@
 
 import { appendFileSync, lstatSync, mkdirSync, readdirSync, unlinkSync } from "node:fs";
 import { DEFAULT_RETENTION_DAYS } from "./history.ts";
+import { turnMetadataSessionId } from "./inspect.ts";
 import { join } from "node:path";
 import { errorText, log } from "./log.ts";
 import { ensurePrivateDir } from "./state.ts";
@@ -101,16 +102,17 @@ const NEEDLE = Buffer.from('"user_id"');
 /**
  * The client's own session identifier, so a request can be pinned to an
  * account and later joined to the CLI's rollout and Yep Anywhere metadata.
- * Codex sends a session_id header. Claude Code 2.1.291 sends
+ * Codex sends session-id (0.159+) or session_id, or embeds session_id in
+ * x-codex-turn-metadata. Claude Code 2.1.291 sends
  * x-claude-code-session-id and embeds the same id in metadata.user_id, a JSON
  * string; older versions used `user_<hex>_account_<uuid>_session_<uuid>`
  * (docs/prototype.md). Only the id leaves this function, never the body.
  */
 export function clientSessionId(provider: Provider, headers: Record<string, string | string[] | undefined>, body: Buffer): string | undefined {
   if (provider === "antigravity") return undefined;
-  const header = provider === "codex" ? headers.session_id : headers["x-claude-code-session-id"];
+  const header = provider === "codex" ? (headers.session_id ?? headers["session-id"]) : headers["x-claude-code-session-id"];
   if (typeof header === "string" && SESSION_ID.test(header)) return header;
-  if (provider === "codex") return undefined;
+  if (provider === "codex") return turnMetadataSessionId(headers);
   const at = body.indexOf(NEEDLE);
   if (at < 0) return undefined;
   const window = body.subarray(at, at + 512).toString("latin1");

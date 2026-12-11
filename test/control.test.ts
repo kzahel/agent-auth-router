@@ -89,6 +89,7 @@ test("private control socket routes catalogs before allocation and revokes infer
   assert.equal((await request(socket, "/v1/bindings/prepare", token, { ...allocation, model: "absent" })).status, 409);
   // From here the client reaches inference only through what the binding describes.
   assert.ok(info.value.capabilities.includes("binding-transport-v1"));
+  assert.ok(info.value.capabilities.includes("codex-websocket-v1"));
   const prepared = await request(socket, "/v1/bindings/prepare", token, allocation);
   assert.equal(prepared.status, 200);
   const transport = prepared.value.transport;
@@ -143,7 +144,7 @@ test("the Codex control catalog requests models for a current client", { skip: p
   const gateway = generateGatewayToken(), binding = randomUUID();
   await request(socket, "/v1/bindings/prepare", token, { id: binding, accountId: "fixture", provider: "codex", model: "gpt-6.2-sol", tokenHash: hashGatewayToken(gateway) });
   const { transport } = (await request(socket, "/v1/bindings/commit", token, { id: binding })).value;
-  assert.deepEqual(transport, { kind: "http-gateway-v1", basePath: "/codex", authMethods: ["bearer"], modelCatalogPath: "/codex/models" });
+  assert.deepEqual(transport, { kind: "http-gateway-v1", basePath: "/codex", authMethods: ["bearer"], modelCatalogPath: "/codex/models", supportsWebsockets: true });
   const listed = await fetch(router.origin + transport.modelCatalogPath + "?client_version=0.169.0", { headers: { authorization: `Bearer ${gateway}` } });
   assert.equal(listed.status, 200);
   assert.equal(upstream.requests.at(-1)?.url, "/backend-api/codex/models?client_version=0.169.0");

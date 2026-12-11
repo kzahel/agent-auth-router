@@ -122,8 +122,8 @@ export async function startRouter(store: StateStore, quotaOptions: QuotaReadOpti
         ...(rejectionMeta ? { meta: rejectionMeta } : {}),
       });
     }
-    // Every successful proxied turn is quota evidence; rejections keep their cooldown path.
-    if (provider && headers && status >= 200 && status < 300) control.evidence.observe(accountId, provider, headers, Date.now(), requestId);
+    // Every successful proxied turn (or upgraded WebSocket handshake) is quota evidence; rejections keep their cooldown path.
+    if (provider && headers && (status === 101 || (status >= 200 && status < 300))) control.evidence.observe(accountId, provider, headers, Date.now(), requestId);
   } });
 
   await new Promise<void>((resolve, reject) => {
@@ -150,7 +150,7 @@ export async function startRouter(store: StateStore, quotaOptions: QuotaReadOpti
       }
       if (lifecycle.public && publicOrigin) {
         publicListener = await startPublic({ origin: publicOrigin, port: lifecycle.public.port, maxHeaderBytes: router.limits.maxHeaderBytes, requestTimeoutMs: router.limits.clientRequestTimeoutMs,
-          surfaces: { inference: router.handleRequest, control: control.publicHandler(publicOrigin), ...(dashboard?.public ? { dashboard: dashboard.public } : {}) } });
+          surfaces: { inference: router.handleRequest, inferenceUpgrade: router.handleUpgrade, control: control.publicHandler(publicOrigin), ...(dashboard?.public ? { dashboard: dashboard.public } : {}) } });
         control.owner.extensions.publicOrigin = publicOrigin;
         log("public.listening", { origin: publicOrigin, port: publicListener.port });
       }

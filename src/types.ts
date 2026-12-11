@@ -144,7 +144,7 @@ export interface Limits {
 }
 
 export const DEFAULT_LIMITS: Limits = {
-  maxBodyBytes: 32 * 1024 * 1024,
+  maxBodyBytes: 128 * 1024 * 1024,
   maxHeaderBytes: 32 * 1024,
   maxActiveRequests: 64,
   upstreamHeadersTimeoutMs: 120_000,
