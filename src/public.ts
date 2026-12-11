@@ -15,6 +15,12 @@ export const CONTROL_PREFIX = "/control";
 export interface PublicSurfaces {
   inference: RequestListener;
   inferenceUpgrade?: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
+  /**
+   * Gracefully drains the inference upgrades `inferenceUpgrade` accepted (the
+   * router's `drainUpgrades`). `close()` awaits it; without it, `close()` destroys
+   * those sockets so it cannot hang on idle WebSockets.
+   */
+  drainInferenceUpgrades?: () => Promise<void>;
   control: (req: IncomingMessage, res: ServerResponse) => void;
   dashboard?: {
     request: (req: IncomingMessage, res: ServerResponse) => void;
@@ -57,7 +63,12 @@ function surface(path: string): "inference" | "control" | "dashboard" {
 export async function startPublic(options: { origin: string; port: number; surfaces: PublicSurfaces; maxHeaderBytes: number; requestTimeoutMs: number }): Promise<PublicListener> {
   const origin = parsePublicOrigin(options.origin);
   const host = origin.host.toLowerCase();
+  const PUBLIC_REFUSAL_GRACE_MS = 2_000;
+  /** Dashboard upgrade sockets, destroyed on close. */
   const sockets = new Set<Duplex>();
+  /** Inference upgrade sockets, drained by the router or destroyed on close. */
+  const inferenceSockets = new Set<Duplex>();
+  let closing = false;
   const deny = (res: ServerResponse, status: number, error: string) => {
     res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
     res.end(JSON.stringify({ error }));
@@ -79,12 +90,20 @@ export async function startPublic(options: { origin: string; port: number; surfa
   server.headersTimeout = Math.min(options.requestTimeoutMs, 60_000);
   server.requestTimeout = options.requestTimeoutMs;
   server.on("upgrade", (req, socket, head) => {
-    const refuse = (status: number, reason: string) => socket.end(`HTTP/1.1 ${status} ${reason}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
+    const refuse = (status: number, reason: string, extra = "") => {
+      // Bounded even if the client never reads the reply or never closes its side.
+      const timer = setTimeout(() => socket.destroy(), PUBLIC_REFUSAL_GRACE_MS);
+      timer.unref();
+      socket.once("close", () => clearTimeout(timer));
+      socket.end(`HTTP/1.1 ${status} ${reason}\r\nconnection: close\r\n${extra}content-length: 0\r\n\r\n`);
+    };
+    // An already-accepted connection cannot upgrade once close() has begun.
+    if (closing) return refuse(503, "Service Unavailable", "retry-after: 1\r\n");
     if (req.headers.host?.toLowerCase() !== host) return refuse(421, "Misdirected Request");
     const kind = surface(req.url ?? "");
     if (kind === "inference" && options.surfaces.inferenceUpgrade) {
-      // The router tracks inference upgrades itself: graceful close drains them with
-      // Close 1001 and forced close destroys them, so close() here leaves them alone.
+      inferenceSockets.add(socket);
+      socket.once("close", () => inferenceSockets.delete(socket));
       return options.surfaces.inferenceUpgrade(req, socket, head);
     }
     if (!options.surfaces.dashboard || kind !== "dashboard") return refuse(501, "Not Implemented");
@@ -102,10 +121,19 @@ export async function startPublic(options: { origin: string; port: number; surfa
     origin: origin.origin,
     port: (server.address() as AddressInfo).port,
     server,
-    close: () => new Promise<void>(resolve => {
+    close: () => {
+      // Refuse late upgrades before sweeping, so none slips in after the sweep.
+      closing = true;
       for (const socket of sockets) socket.destroy();
-      server.close(() => resolve());
-      server.closeIdleConnections();
-    }),
+      const drained = options.surfaces.drainInferenceUpgrades
+        ? options.surfaces.drainInferenceUpgrades()
+        : (() => { for (const socket of inferenceSockets) socket.destroy(); return Promise.resolve(); })();
+      // Upgraded sockets still count as server connections, so this also waits for the drain.
+      const stopped = new Promise<void>(resolve => {
+        server.close(() => resolve());
+        server.closeIdleConnections();
+      });
+      return Promise.all([drained, stopped]).then(() => undefined);
+    },
   };
 }

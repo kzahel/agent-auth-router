@@ -18,7 +18,7 @@ import { startRouter } from "../src/runtime.ts";
 import { createRouter, type RouterDeps } from "../src/server.ts";
 import { StateStore, writePrivateJson } from "../src/state.ts";
 import { DEFAULT_LIMITS, type AccountConfig, type GatewayClientRecord, type Limits } from "../src/types.ts";
-import { clampMaxMessageBytesHeader, WS_CLOSE_GOING_AWAY, wsAcceptKey } from "../src/ws-proxy.ts";
+import { armRefusalTeardown, clampMaxMessageBytesHeader, WS_CLOSE_GOING_AWAY, WS_CLOSE_TRY_AGAIN_LATER, wsAcceptKey } from "../src/ws-proxy.ts";
 import { captureLogs, fakeJwt, FIXTURES, listen, mockUpstream, tempDir, waitFor, writeCodexAuth } from "./support.ts";
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
@@ -63,7 +63,12 @@ class WsTestEndpoint {
   readonly messages: { opcode: number; payload: Buffer }[] = [];
   readonly controlFrames: RawFrame[] = [];
   closed = false;
+  /** The peer sent TCP FIN (half-close), even if this side is still open. */
+  ended = false;
   closeCode: number | undefined;
+  /** Answer a received Close with a Close, as a conforming peer does (off by default). */
+  autoReplyClose = false;
+  private sentClose = false;
   private waiters: (() => void)[] = [];
 
   constructor(socket: Duplex, head: Buffer, expectMasked: boolean, sendMasked: boolean) {
@@ -71,6 +76,7 @@ class WsTestEndpoint {
     this.expectMasked = expectMasked;
     this.sendMasked = sendMasked;
     socket.on("data", (chunk: Buffer) => { this.chunks.push(chunk); this.total += chunk.length; this.drain(); });
+    socket.on("end", () => { this.ended = true; this.notify(); });
     socket.on("close", () => { this.closed = true; this.notify(); });
     socket.on("error", () => { this.closed = true; this.notify(); });
     if (head.length) { this.chunks.push(head); this.total += head.length; this.drain(); }
@@ -108,6 +114,7 @@ class WsTestEndpoint {
   }
 
   sendClose(code = 1000, reason = ""): void {
+    this.sentClose = true;
     const r = Buffer.from(reason, "utf8");
     const p = Buffer.alloc(2 + r.length);
     p.writeUInt16BE(code, 0);
@@ -185,6 +192,7 @@ class WsTestEndpoint {
       if (opcode >= 0x8) {
         this.controlFrames.push({ fin, opcode, payload });
         if (opcode === 0x8 && payload.length >= 2) this.closeCode = payload.readUInt16BE(0);
+        if (opcode === 0x8 && this.autoReplyClose && !this.sentClose && !this.socket.destroyed && !this.socket.writableEnded) this.sendClose(this.closeCode ?? 1000);
         this.notify();
         continue;
       }
@@ -1564,7 +1572,7 @@ describe("Codex WebSocket proxy", () => {
   });
 });
 
-/** An upstream whose 101 can be held back, exposing each accepted endpoint in order. */
+/** An upstream whose 101 can be held back, exposing each accepted endpoint in order. Endpoints answer a Close. */
 async function gatedWsUpstream(extraHeaders: () => Record<string, string> = () => ({})) {
   const endpoints: WsTestEndpoint[] = [];
   const upgradeSockets: Duplex[] = [];
@@ -1572,7 +1580,12 @@ async function gatedWsUpstream(extraHeaders: () => Record<string, string> = () =
   let open!: () => void;
   const upstream = await mockWsUpstream((req, socket, head) => {
     upgradeSockets.push(socket);
-    void gate.then(() => { if (!socket.destroyed) endpoints.push(acceptUpstreamWs(req, socket, head, extraHeaders())); });
+    void gate.then(() => {
+      if (socket.destroyed) return;
+      const ws = acceptUpstreamWs(req, socket, head, extraHeaders());
+      ws.autoReplyClose = true;
+      endpoints.push(ws);
+    });
   });
   return {
     ...upstream,
@@ -1584,39 +1597,55 @@ async function gatedWsUpstream(extraHeaders: () => Record<string, string> = () =
   };
 }
 
-const completed = (id: string) => JSON.stringify({ type: "response.completed", response: { id, model: "gpt-6.2-sol", usage: { input_tokens: 5, output_tokens: 2 } } });
-const isGoingAway = (ws: WsTestEndpoint) => ws.controlFrames.some((f) => f.opcode === 0x8 && f.payload.length >= 2 && f.payload.readUInt16BE(0) === WS_CLOSE_GOING_AWAY);
+/** Connects a client endpoint that answers a Close like a conforming peer. */
+async function connectReplyingWs(origin: string, headers: Record<string, string>) {
+  const conn = await connectWs(origin, "/codex/responses", headers);
+  if (conn.ws) conn.ws.autoReplyClose = true;
+  return conn;
+}
 
-/** Opens a raw half-open-capable WebSocket client that never answers a Close and never ends its side. */
-function rawStragglerClient(origin: string, token: string): Promise<{ socket: ReturnType<typeof connect>; data: () => Buffer; ended: () => boolean }> {
+const create = (extra: Record<string, unknown> = {}) => JSON.stringify({ type: "response.create", model: "gpt-6.2-sol", ...extra });
+const completed = (id: string) => JSON.stringify({ type: "response.completed", response: { id, model: "gpt-6.2-sol", usage: { input_tokens: 5, output_tokens: 2 } } });
+const closeCodeOf = (ws: WsTestEndpoint, code: number) => ws.controlFrames.some((f) => f.opcode === 0x8 && f.payload.length >= 2 && f.payload.readUInt16BE(0) === code);
+const isGoingAway = (ws: WsTestEndpoint) => closeCodeOf(ws, WS_CLOSE_GOING_AWAY);
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const GOING_AWAY_FRAME = Buffer.from([0x88, 0x02, 0x03, 0xe9]);
+
+/** A raw WebSocket client that allows half-open TCP, so the test sees exactly when the router sends FIN. */
+function rawWsClient(origin: string, token: string): Promise<{ socket: ReturnType<typeof connect>; data: () => Buffer; endedAt: () => number | undefined; replyClose: () => void }> {
   const { port } = new URL(origin);
   const key = randomBytes(16).toString("base64");
   const chunks: Buffer[] = [];
-  let ended = false;
+  let endedAt: number | undefined;
   return new Promise((resolve, reject) => {
     const socket = connect({ port: Number(port), host: "127.0.0.1", allowHalfOpen: true }, () => {
       socket.write(`GET /codex/responses HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: ${key}\r\nauthorization: Bearer ${token}\r\n\r\n`);
     });
     socket.on("error", () => {});
-    // Half-open: the router's FIN arrives as "end"; this side never ends on its own.
-    socket.on("end", () => { ended = true; });
-    socket.on("close", () => { ended = true; });
+    socket.on("end", () => { endedAt ??= Date.now(); });
+    socket.on("close", () => { endedAt ??= Date.now(); });
+    let upgraded = false;
     socket.on("data", (chunk: Buffer) => {
       chunks.push(chunk);
+      if (upgraded) return;
       const text = Buffer.concat(chunks).toString("latin1");
-      if (text.includes("\r\n\r\n")) {
-        if (!text.startsWith("HTTP/1.1 101")) reject(new Error(`expected 101, got ${text.split("\r\n")[0]}`));
-        resolve({ socket, data: () => Buffer.concat(chunks), ended: () => ended });
-      }
+      if (!text.includes("\r\n\r\n")) return;
+      upgraded = true;
+      if (!text.startsWith("HTTP/1.1 101")) { reject(new Error(`expected 101, got ${text.split("\r\n")[0]}`)); return; }
+      const payload = Buffer.alloc(2);
+      payload.writeUInt16BE(WS_CLOSE_GOING_AWAY, 0);
+      resolve({ socket, data: () => Buffer.concat(chunks), endedAt: () => endedAt, replyClose: () => socket.write(encodeWsFrame(0x8, payload, true)) });
     });
   });
 }
 
 describe("WebSocket lifecycle: active accounting, graceful drain and 101 header clamping", () => {
-  test("activeRequests counts the handshake and each running turn, never an idle open WebSocket", async () => {
+  test("activeRequests counts the handshake and every in-flight turn, including overlapping ones, never an idle WebSocket", async () => {
     captureLogs();
     const upstream = await gatedWsUpstream();
-    const h = await codexHarness(upstream.origin);
+    const metrics = new Metrics();
+    closers.push(() => metrics.close());
+    const h = await codexHarness(upstream.origin, { observer: metrics });
     const auth = { authorization: `Bearer ${h.token}` };
 
     // Handshake: one active unit while the upstream 101 is pending.
@@ -1648,7 +1677,7 @@ describe("WebSocket lifecycle: active accounting, graceful drain and 101 header 
       JSON.stringify({ type: "response.incomplete", response: { id: "r_incomplete" } }),
       JSON.stringify({ type: "error", status: 400, error: { message: "bad request" } }),
     ]) {
-      client.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol" }));
+      client.sendText(create());
       await up.nextMessage(upIndex++);
       assert.equal(h.router.activeRequests(), 1, "response.create starts a running turn");
       up.sendText(JSON.stringify({ type: "response.created", response: { id: "r" } }));
@@ -1661,22 +1690,42 @@ describe("WebSocket lifecycle: active accounting, graceful drain and 101 header 
       await waitFor(() => h.router.activeRequests() === 0);
     }
 
-    // A second turn start supersedes the first without double counting; malformed JSON
-    // still starts a turn, and the upstream's error event ends it.
-    client.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol" }));
-    client.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol", turn: 2 }));
+    // Overlapping turns: B starts while A runs; A's terminal event leaves B counted.
+    client.sendText(create({ turn: "A" }));
+    client.sendText(create({ turn: "B" }));
+    await up.nextMessage(upIndex + 1);
+    upIndex += 2;
+    assert.equal(h.router.activeRequests(), 2, "each in-flight turn holds its own unit");
+    up.sendText(completed("r_A"));
+    await client.nextMessage(clientIndex++);
+    await sleep(20);
+    assert.equal(h.router.activeRequests(), 1, "turn B is still in flight after A completes");
+    up.sendText(completed("r_B"));
+    await client.nextMessage(clientIndex++);
+    await waitFor(() => h.router.activeRequests() === 0);
+    const [entryB, entryA] = metrics.recentRequests();
+    assert.equal(entryA!.status, 200, "turn A recorded by its own terminal event, not as superseded");
+    assert.equal(entryB!.status, 200);
+
+    // A late or out-of-turn terminal event never underflows the count.
+    up.sendText(completed("r_late"));
+    await client.nextMessage(clientIndex++);
+    await sleep(20);
+    assert.equal(h.router.activeRequests(), 0);
+
+    // Malformed JSON still starts a turn, and the upstream's error event ends it.
     client.sendText("{not json");
-    await up.nextMessage(upIndex + 2);
-    upIndex += 3;
-    assert.equal(h.router.activeRequests(), 1, "superseded turns are released, not stacked");
+    await up.nextMessage(upIndex++);
+    assert.equal(h.router.activeRequests(), 1);
     up.sendText(JSON.stringify({ type: "error", status: 400, error: { message: "invalid json" } }));
     await client.nextMessage(clientIndex++);
     await waitFor(() => h.router.activeRequests() === 0);
 
-    // Client disconnect mid-turn returns both the turn and the connection unit.
-    client.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol" }));
-    await up.nextMessage(upIndex++);
-    assert.equal(h.router.activeRequests(), 1);
+    // Client disconnect with two turns in flight returns every unit and the connection.
+    client.sendText(create({ turn: "C" }));
+    client.sendText(create({ turn: "D" }));
+    await up.nextMessage(upIndex + 1);
+    assert.equal(h.router.activeRequests(), 2);
     client.socket.destroy();
     await waitFor(() => h.router.activeRequests() === 0 && h.router.openWebSockets() === 0);
 
@@ -1685,7 +1734,7 @@ describe("WebSocket lifecycle: active accounting, graceful drain and 101 header 
     assert.equal(conn2.status, 101);
     await waitFor(() => upstream.endpoints.length === 2);
     const up2 = upstream.endpoints[1]!;
-    conn2.ws!.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol" }));
+    conn2.ws!.sendText(create());
     await up2.nextMessage(0);
     assert.equal(h.router.activeRequests(), 1);
     up2.socket.destroy();
@@ -1720,28 +1769,59 @@ describe("WebSocket lifecycle: active accounting, graceful drain and 101 header 
     await waitFor(() => h.router.openWebSockets() === 0);
   });
 
-  test("graceful drain sends Close 1001 to idle WebSockets, resolves promptly and refuses new upgrades with 503", async () => {
+  test("a turn start past maxActiveRequests closes with 1013 without reaching upstream, leaving HTTP capacity intact", async () => {
+    const logs = captureLogs();
+    const upstream = await gatedWsUpstream();
+    const h = await codexHarness(upstream.origin, { limits: { maxActiveRequests: 1 } });
+    const auth = { authorization: `Bearer ${h.token}` };
+    const a = await connectReplyingWs(h.origin, auth);
+    const b = await connectReplyingWs(h.origin, auth);
+    await waitFor(() => upstream.endpoints.length === 2);
+    const [upA, upB] = upstream.endpoints as [WsTestEndpoint, WsTestEndpoint];
+
+    a.ws!.sendText(create());
+    await upA.nextMessage(0);
+    assert.equal(h.router.activeRequests(), 1);
+
+    b.ws!.sendText(create());
+    await waitFor(() => b.ws!.closed);
+    assert.equal(b.ws!.closeCode, WS_CLOSE_TRY_AGAIN_LATER, "refused turn closes with 1013 Try Again Later");
+    await waitFor(() => isGoingAway(upB));
+    assert.equal(upB.messages.length, 0, "the refused turn never reached upstream");
+    assert.equal(h.router.activeRequests(), 1, "the refused turn took no unit");
+    assert.ok(logs.some((line) => line.includes("ws.close") && line.includes("active_request_limit")));
+
+    // The running turn is unaffected and gives its unit back.
+    upA.sendText(completed("r_a"));
+    await a.ws!.nextMessage(0);
+    await waitFor(() => h.router.activeRequests() === 0);
+    assert.equal(a.ws!.closed, false);
+    a.ws!.sendText(create());
+    await upA.nextMessage(1);
+    assert.equal(h.router.activeRequests(), 1, "capacity is available again once the turn ends");
+    a.ws!.socket.destroy();
+    await waitFor(() => h.router.activeRequests() === 0 && h.router.openWebSockets() === 0);
+  });
+
+  test("graceful drain sends Close 1001 to idle WebSockets, resolves promptly once peers answer and refuses new upgrades with 503", async () => {
     captureLogs();
     const upstream = await gatedWsUpstream();
     const h = await codexHarness(upstream.origin);
     const auth = { authorization: `Bearer ${h.token}` };
-    const conns = [await connectWs(h.origin, "/codex/responses", auth), await connectWs(h.origin, "/codex/responses", auth)];
+    const conns = [await connectReplyingWs(h.origin, auth), await connectReplyingWs(h.origin, auth)];
     await waitFor(() => upstream.endpoints.length === 2);
     assert.equal(h.router.openWebSockets(), 2);
 
     const t0 = Date.now();
     await h.router.drainUpgrades();
     const elapsed = Date.now() - t0;
-    assert.ok(elapsed < 1500, `idle drain should resolve promptly, took ${elapsed}ms`);
+    assert.ok(elapsed < 1_000, `idle drain should resolve promptly, took ${elapsed}ms`);
     for (const conn of conns) {
       await waitFor(() => conn.ws!.closed);
       // The test endpoints assert the mask bit: unmasked toward the client, masked toward upstream.
       assert.equal(conn.ws!.closeCode, WS_CLOSE_GOING_AWAY);
     }
-    for (const up of upstream.endpoints) {
-      await waitFor(() => isGoingAway(up));
-      assert.equal(up.closeCode, WS_CLOSE_GOING_AWAY);
-    }
+    for (const up of upstream.endpoints) assert.ok(isGoingAway(up));
     assert.equal(h.router.activeRequests(), 0);
     assert.equal(h.router.openWebSockets(), 0);
 
@@ -1750,86 +1830,135 @@ describe("WebSocket lifecycle: active accounting, graceful drain and 101 header 
     assert.equal(refused.headers["retry-after"], "1");
     assert.match(refused.body ?? "", /shutting down/);
     assert.equal(upstream.upgradeSockets.length, 2, "no upstream dial during drain");
-    // An empty drain resolves at once.
+    // Repeated and empty drains resolve at once.
     await h.router.drainUpgrades();
   });
 
-  test("graceful drain destroys a peer that never finishes the closing handshake within the close grace", async () => {
+  test("graceful drain completes the closing handshake before TCP FIN, and destroys a peer that never answers at the close grace", async () => {
     captureLogs();
     const upstream = await gatedWsUpstream();
     const h = await codexHarness(upstream.origin);
-    const raw = await rawStragglerClient(h.origin, h.token);
-    await waitFor(() => upstream.endpoints.length === 1);
+    const answering = await rawWsClient(h.origin, h.token);
+    const silent = await rawWsClient(h.origin, h.token);
+    await waitFor(() => upstream.endpoints.length === 2);
 
     const t0 = Date.now();
-    await h.router.drainUpgrades();
+    const drain = h.router.drainUpgrades();
+    await waitFor(() => answering.data().includes(GOING_AWAY_FRAME) && silent.data().includes(GOING_AWAY_FRAME));
+    await sleep(400);
+    assert.equal(answering.endedAt(), undefined, "no TCP FIN before the peer answers the Close");
+    assert.equal(silent.endedAt(), undefined);
+    // Upstream answered at once, so its side has finished; the client side is still open.
+    assert.equal(h.router.openWebSockets(), 2);
+
+    const replied = Date.now();
+    answering.replyClose();
+    await waitFor(() => answering.endedAt() !== undefined, 1_000);
+    assert.ok(answering.endedAt()! - replied < 500, "FIN follows the Close reply promptly");
+
+    await drain;
     const elapsed = Date.now() - t0;
-    assert.ok(elapsed >= 1_500 && elapsed < 4_000, `straggler should be cut off after the close grace, took ${elapsed}ms`);
-    const received = raw.data();
-    assert.ok(received.includes(Buffer.from([0x88, 0x02, 0x03, 0xe9])), "unmasked Close 1001 reached the client");
-    await waitFor(() => raw.ended());
-    raw.socket.destroy();
+    assert.ok(silent.endedAt() !== undefined);
+    assert.ok(silent.endedAt()! - t0 >= 1_500, `silent peer kept until the close grace, cut after ${silent.endedAt()! - t0}ms`);
+    assert.ok(elapsed < 4_000, `drain bounded by the close grace, took ${elapsed}ms`);
+    answering.socket.destroy();
+    silent.socket.destroy();
     assert.equal(h.router.openWebSockets(), 0);
   });
 
-  test("graceful drain lets a running turn finish, then closes 1001; a new turn start during drain closes at once", async () => {
+  test("graceful drain lets running turns finish, then closes 1001; a new turn start during drain closes at once", async () => {
     captureLogs();
     const upstream = await gatedWsUpstream();
     const h = await codexHarness(upstream.origin);
     const auth = { authorization: `Bearer ${h.token}` };
-    const busy = await connectWs(h.origin, "/codex/responses", auth);
-    const idle = await connectWs(h.origin, "/codex/responses", auth);
+    const busy = await connectReplyingWs(h.origin, auth);
+    const idle = await connectReplyingWs(h.origin, auth);
     await waitFor(() => upstream.endpoints.length === 2);
     const [upBusy, upIdle] = upstream.endpoints as [WsTestEndpoint, WsTestEndpoint];
 
-    busy.ws!.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol" }));
-    await upBusy.nextMessage(0);
-    assert.equal(h.router.activeRequests(), 1);
+    // Two overlapping turns on the busy connection.
+    busy.ws!.sendText(create({ turn: 1 }));
+    busy.ws!.sendText(create({ turn: 2 }));
+    await upBusy.nextMessage(1);
+    assert.equal(h.router.activeRequests(), 2);
 
     let drained = false;
     const drain = h.router.drainUpgrades().then(() => { drained = true; });
     await waitFor(() => idle.ws!.closed);
     assert.equal(idle.ws!.closeCode, WS_CLOSE_GOING_AWAY, "idle connection goes away at once");
-    await waitFor(() => isGoingAway(upIdle));
+    assert.ok(isGoingAway(upIdle));
 
-    // The busy turn keeps streaming and keeps the router active.
+    // The busy turns keep streaming and keep the router active.
     upBusy.sendText(JSON.stringify({ type: "response.output_text.delta", delta: "still streaming" }));
     await busy.ws!.nextMessage(0);
-    await new Promise((r) => setTimeout(r, 100));
+    upBusy.sendText(completed("r_1"));
+    await busy.ws!.nextMessage(1);
+    await sleep(100);
     assert.equal(drained, false);
-    assert.equal(busy.ws!.closed, false);
-    assert.equal(isGoingAway(busy.ws!), false);
+    assert.equal(isGoingAway(busy.ws!), false, "no Close while turn 2 still runs");
     assert.equal(h.router.activeRequests(), 1, "a running turn is in-flight work during drain");
     const refused = await connectWs(h.origin, "/codex/responses", auth);
     assert.equal(refused.status, 503, "new upgrades are refused during drain");
 
-    upBusy.sendText(completed("r_drain"));
-    const last = await busy.ws!.nextMessage(1);
+    upBusy.sendText(completed("r_2"));
+    const last = await busy.ws!.nextMessage(2);
     assert.equal(JSON.parse(last.payload.toString("utf8")).type, "response.completed", "terminal event is relayed before Close");
     await waitFor(() => busy.ws!.closed);
     assert.equal(busy.ws!.closeCode, WS_CLOSE_GOING_AWAY);
-    await waitFor(() => isGoingAway(upBusy));
+    assert.ok(isGoingAway(upBusy));
     await drain;
     assert.equal(h.router.activeRequests(), 0);
     assert.equal(h.router.openWebSockets(), 0);
 
-    // A client that starts another turn mid-drain is closed instead of forwarded.
-    const h2 = await codexHarness(upstream.origin);
-    const c2 = await connectWs(h2.origin, "/codex/responses", { authorization: `Bearer ${h2.token}` });
+    // A client that starts another turn while an earlier one is finishing is closed
+    // with 1001 at once; the new turn is not forwarded and the earlier one is cut.
+    const metrics = new Metrics();
+    closers.push(() => metrics.close());
+    const h2 = await codexHarness(upstream.origin, { observer: metrics });
+    const c2 = await connectReplyingWs(h2.origin, { authorization: `Bearer ${h2.token}` });
     await waitFor(() => upstream.endpoints.length === 3);
     const up2 = upstream.endpoints[2]!;
-    c2.ws!.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol" }));
+    c2.ws!.sendText(create());
     await up2.nextMessage(0);
     const drain2 = h2.router.drainUpgrades();
-    c2.ws!.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol", turn: 2 }));
+    c2.ws!.sendText(create({ turn: 2 }));
     await waitFor(() => c2.ws!.closed);
     assert.equal(c2.ws!.closeCode, WS_CLOSE_GOING_AWAY);
     await drain2;
     assert.equal(up2.messages.length, 1, "turn started during drain never reached upstream");
     assert.equal(h2.router.activeRequests(), 0);
+    assert.equal(metrics.recentRequests()[0]!.status, 503, "the cut turn is recorded as 503");
   });
 
-  test("a drain that starts during a pending handshake refuses the upgrade with 503 instead of bridging", async () => {
+  test("the drain deadline cuts a stalled turn kept alive by Ping/Pong with Close 1001", async () => {
+    captureLogs();
+    const upstream = await gatedWsUpstream();
+    const metrics = new Metrics();
+    closers.push(() => metrics.close());
+    const h = await codexHarness(upstream.origin, { observer: metrics, limits: { webSocketDrainTimeoutMs: 300 } });
+    const conn = await connectReplyingWs(h.origin, { authorization: `Bearer ${h.token}` });
+    await waitFor(() => upstream.endpoints.length === 1);
+    const up = upstream.endpoints[0]!;
+    conn.ws!.sendText(create());
+    await up.nextMessage(0);
+
+    const keepAlive = setInterval(() => { if (!conn.ws!.closed) conn.ws!.sendPing(Buffer.from("k")); }, 50);
+    try {
+      const t0 = Date.now();
+      await h.router.drainUpgrades();
+      const elapsed = Date.now() - t0;
+      assert.ok(elapsed >= 250 && elapsed < 1_500, `stalled turn cut at the drain deadline, took ${elapsed}ms`);
+    } finally {
+      clearInterval(keepAlive);
+    }
+    assert.ok(up.controlFrames.some((f) => f.opcode === 0x9), "pings were relayed while the turn ran");
+    assert.equal(conn.ws!.closeCode, WS_CLOSE_GOING_AWAY);
+    assert.ok(isGoingAway(up));
+    assert.equal(h.router.activeRequests(), 0);
+    assert.equal(metrics.recentRequests()[0]!.status, 503);
+  });
+
+  test("a drain refuses pending handshakes with 503 at once and aborts their upstream dial or pool selection", async () => {
     captureLogs();
     const upstream = await gatedWsUpstream();
     const h = await codexHarness(upstream.origin);
@@ -1841,12 +1970,10 @@ describe("WebSocket lifecycle: active accounting, graceful drain and 101 header 
     upstream.upgradeSockets[0]!.once("end", () => { upstreamCut = true; });
     upstream.upgradeSockets[0]!.once("close", () => { upstreamCut = true; });
 
-    let drained = false;
-    const drain = h.router.drainUpgrades().then(() => { drained = true; });
-    await new Promise((r) => setTimeout(r, 50));
-    assert.equal(drained, false, "drain waits for the in-flight handshake");
-    upstream.release();
+    const t0 = Date.now();
+    const drain = h.router.drainUpgrades();
     const res = await pending;
+    assert.ok(Date.now() - t0 < 1_000, "refused without waiting for the upstream 101");
     assert.equal(res.status, 503);
     assert.equal(res.headers["retry-after"], "1");
     assert.match(res.body ?? "", /shutting down/);
@@ -1854,6 +1981,26 @@ describe("WebSocket lifecycle: active accounting, graceful drain and 101 header 
     await drain;
     assert.equal(h.router.activeRequests(), 0);
     assert.equal(h.router.openWebSockets(), 0);
+    // A 101 the half-open mock still writes after the cancel bridges nothing.
+    upstream.release();
+    await sleep(50);
+    assert.equal(h.router.openWebSockets(), 0);
+    assert.equal(h.router.activeRequests(), 0);
+
+    // A stalled pool selection is refused the same way.
+    let poolEntered!: () => void;
+    const entered = new Promise<void>((r) => { poolEntered = r; });
+    const hp = await codexHarness(upstream.origin, {
+      poolId: "pool-stalled",
+      sessionAccount: () => { poolEntered(); return new Promise<string>(() => {}); },
+    });
+    const pendingPool = connectWs(hp.origin, "/codex/responses", { authorization: `Bearer ${hp.token}`, "x-codex-turn-metadata": JSON.stringify({ model: "gpt-6.2-sol" }) });
+    await entered;
+    const drainPool = hp.router.drainUpgrades();
+    assert.equal((await pendingPool).status, 503);
+    await drainPool;
+    assert.equal(hp.router.activeRequests(), 0);
+    assert.equal(upstream.upgradeSockets.length, 1, "the stalled handshake never dialed upstream");
   });
 
   test("close(false) drains loopback and public listener WebSockets with 1001; idle restart waits for a running turn", { skip: process.platform === "win32" }, async () => {
@@ -1883,21 +2030,22 @@ describe("WebSocket lifecycle: active accounting, graceful drain and 101 header 
     );
     closers.push(() => running.close(true));
     const auth = { authorization: `Bearer ${token}` };
-    const loop = await connectWs(running.origin, "/codex/responses", auth);
-    const pub = await connectWs(`http://127.0.0.1:${running.public!.port}`, "/codex/responses", { ...auth, host: "aar.example.com" });
+    const loop = await connectReplyingWs(running.origin, auth);
+    const pubConn = await connectWs(`http://127.0.0.1:${running.public!.port}`, "/codex/responses", { ...auth, host: "aar.example.com" });
+    pubConn.ws!.autoReplyClose = true;
     assert.equal(loop.status, 101);
-    assert.equal(pub.status, 101);
+    assert.equal(pubConn.status, 101);
     await waitFor(() => upstream.endpoints.length === 2);
     const [upLoop] = upstream.endpoints as [WsTestEndpoint, WsTestEndpoint];
     assert.equal(running.openWebSockets(), 2);
 
     // A running turn on an open WebSocket holds an idle restart back.
-    loop.ws!.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol" }));
+    loop.ws!.sendText(create());
     await upLoop.nextMessage(0);
     assert.equal(running.activeRequests(), 1);
     const { routerId } = await ownerRequest(store, "overview") as { routerId: string };
     await ownerRequest(store, "restart", { routerId, quietSeconds: 1 });
-    await new Promise((r) => setTimeout(r, 2_000));
+    await sleep(2_000);
     assert.deepEqual(restarts, [], "idle restart deferred while a WebSocket turn runs");
 
     // Once the turn ends, the open-but-idle WebSockets do not hold the restart back.
@@ -1908,13 +2056,88 @@ describe("WebSocket lifecycle: active accounting, graceful drain and 101 header 
     const t0 = Date.now();
     await closed;
     assert.ok(Date.now() - t0 < 1_500, "graceful close finishes promptly with only idle WebSockets open");
-    for (const conn of [loop, pub]) {
+    for (const conn of [loop, pubConn]) {
       await waitFor(() => conn.ws!.closed);
       assert.equal(conn.ws!.closeCode, WS_CLOSE_GOING_AWAY);
     }
-    for (const up of upstream.endpoints) await waitFor(() => isGoingAway(up));
+    for (const up of upstream.endpoints) assert.ok(isGoingAway(up));
     assert.equal(running.activeRequests(), 0);
     assert.equal(running.openWebSockets(), 0);
+  });
+
+  test("PublicListener.close() refuses late upgrades with 503 and drains or destroys inference WebSockets instead of hanging", async () => {
+    captureLogs();
+    const upstream = await gatedWsUpstream();
+    const startPub = (h: Awaited<ReturnType<typeof codexHarness>>, drain: boolean) => startPublic({
+      origin: "https://aar.example.com",
+      port: 0,
+      maxHeaderBytes: h.router.limits.maxHeaderBytes,
+      requestTimeoutMs: h.router.limits.clientRequestTimeoutMs,
+      surfaces: {
+        inference: h.router.handleRequest,
+        inferenceUpgrade: h.router.handleUpgrade,
+        ...(drain ? { drainInferenceUpgrades: h.router.drainUpgrades } : {}),
+        control: (_req, res) => { res.writeHead(404); res.end(); },
+      },
+    });
+
+    // With the router's drain: the idle inference WebSocket gets 1001 and close resolves.
+    const h1 = await codexHarness(upstream.origin);
+    const pub1 = await startPub(h1, true);
+    const c1 = await connectWs(`http://127.0.0.1:${pub1.port}`, "/codex/responses", { host: "aar.example.com", authorization: `Bearer ${h1.token}` });
+    assert.equal(c1.status, 101);
+    c1.ws!.autoReplyClose = true;
+
+    // An accepted connection whose upgrade request is still arriving when close begins.
+    const late = connect(pub1.port, "127.0.0.1");
+    let lateReply = "";
+    late.on("data", (chunk) => { lateReply += chunk.toString("latin1"); });
+    late.on("error", () => {});
+    await new Promise<void>((r) => late.once("connect", () => r()));
+    late.write(`GET /codex/responses HTTP/1.1\r\nhost: aar.example.com\r\nconnection: Upgrade\r\nupgrade: websocket\r\n`);
+    await sleep(50);
+
+    const t0 = Date.now();
+    const closing = pub1.close();
+    late.write(`sec-websocket-version: 13\r\nsec-websocket-key: ${randomBytes(16).toString("base64")}\r\nauthorization: Bearer ${h1.token}\r\n\r\n`);
+    await waitFor(() => lateReply.includes("\r\n\r\n"));
+    assert.match(lateReply, /^HTTP\/1\.1 503/, "late upgrade after close began is refused");
+    assert.match(lateReply, /retry-after: 1/i);
+    await closing;
+    assert.ok(Date.now() - t0 < 1_500, "standalone close does not hang on the idle inference WebSocket");
+    await waitFor(() => c1.ws!.closed);
+    assert.equal(c1.ws!.closeCode, WS_CLOSE_GOING_AWAY);
+    late.destroy();
+
+    // Without a drain callback, close destroys the inference WebSocket rather than hang.
+    const h2 = await codexHarness(upstream.origin);
+    const pub2 = await startPub(h2, false);
+    const c2 = await connectWs(`http://127.0.0.1:${pub2.port}`, "/codex/responses", { host: "aar.example.com", authorization: `Bearer ${h2.token}` });
+    assert.equal(c2.status, 101);
+    const t1 = Date.now();
+    await pub2.close();
+    assert.ok(Date.now() - t1 < 1_000);
+    await waitFor(() => c2.ws!.closed);
+    await waitFor(() => h2.router.openWebSockets() === 0);
+  });
+
+  test("refusal teardown is armed before end(), survives a stalled write, and is cleared by a prompt close", async () => {
+    // A peer that never reads: the write never finishes, so "finish" never fires.
+    const stalled = new Duplex({ read() {}, write(_chunk, _enc, _cb) { /* never completes */ } });
+    stalled.on("error", () => {});
+    armRefusalTeardown(stalled, 50);
+    stalled.end("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+    await waitFor(() => stalled.destroyed, 1_000);
+
+    // A prompt close clears the timer: no second destroy later.
+    const prompt = new Duplex({ read() {}, write(_chunk, _enc, cb) { cb(); } });
+    let destroys = 0;
+    const destroy = prompt.destroy.bind(prompt);
+    prompt.destroy = (error?: Error) => { destroys++; return destroy(error); };
+    armRefusalTeardown(prompt, 50);
+    prompt.destroy();
+    await sleep(120);
+    assert.equal(destroys, 1, "timer cleared on close");
   });
 
   test("x-codex-websocket-max-message-bytes on 101 is clamped to maxBodyBytes, preserved below it, and left alone when malformed", async () => {
@@ -1923,8 +2146,16 @@ describe("WebSocket lifecycle: active accounting, graceful drain and 101 header 
     assert.equal(clampMaxMessageBytesHeader("1048577", 1_048_576), "1048576");
     assert.equal(clampMaxMessageBytesHeader("1048576", 1_048_576), "1048576");
     assert.equal(clampMaxMessageBytesHeader("4096", 1_048_576), "4096");
-    for (const malformed of ["", "abc", "-5", "+200000000", "1.5e9", "0x7fffffff", "200000000 bytes"]) {
+    // Leading zeros compare by value, not length.
+    assert.equal(clampMaxMessageBytesHeader("000999999999", 1_048_576), "1048576");
+    assert.equal(clampMaxMessageBytesHeader("000000065536", 1_048_576), "000000065536");
+    // Exact beyond 2^53: one more than the limit still clamps.
+    assert.equal(clampMaxMessageBytesHeader("9007199254740992", 9007199254740991), "9007199254740991");
+    for (const malformed of ["", "abc", "-5", "+200000000", "123.45", "1.5e9", "0x7fffffff", "200000000 bytes"]) {
       assert.equal(clampMaxMessageBytesHeader(malformed, 1_048_576), malformed, `malformed ${JSON.stringify(malformed)} is relayed unchanged`);
+    }
+    for (const badLimit of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 60]) {
+      assert.equal(clampMaxMessageBytesHeader("200000000", badLimit), "200000000", `maxBodyBytes ${badLimit} gives no clamp`);
     }
 
     const logs = captureLogs();
@@ -1935,8 +2166,10 @@ describe("WebSocket lifecycle: active accounting, graceful drain and 101 header 
     const cases: [string, string][] = [
       ["268435456", String(maxBodyBytes)],
       ["1048577", String(maxBodyBytes)],
+      ["000999999999", String(maxBodyBytes)],
       [String(maxBodyBytes), String(maxBodyBytes)],
       ["65536", "65536"],
+      ["123.45", "123.45"],
       ["unlimited", "unlimited"],
       ["-1", "-1"],
     ];
@@ -1949,6 +2182,6 @@ describe("WebSocket lifecycle: active accounting, graceful drain and 101 header 
     }
     await waitFor(() => h.router.openWebSockets() === 0);
     const clampedUpgrades = logs.filter((line) => line.includes("ws.upgrade") && line.includes("maxMessageBytesClamped"));
-    assert.equal(clampedUpgrades.length, 2, "only clamped upgrades record the clamp");
+    assert.equal(clampedUpgrades.length, 3, "only clamped upgrades record the clamp");
   });
 });

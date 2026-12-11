@@ -140,6 +140,11 @@ export interface Limits {
   maxActiveRequests: number;
   /** Open upgraded WebSocket connections, idle or not, so warm idle sockets cannot exhaust descriptors. */
   maxWebSocketConnections: number;
+  /**
+   * Longest a graceful close waits for running WebSocket turns before closing
+   * their connections with 1001 Going Away anyway.
+   */
+  webSocketDrainTimeoutMs: number;
   /** Time to receive upstream response headers. */
   upstreamHeadersTimeoutMs: number;
   /** Socket inactivity bound while streaming. */
@@ -154,6 +159,7 @@ export const DEFAULT_LIMITS: Limits = {
   maxHeaderBytes: 32 * 1024,
   maxActiveRequests: 64,
   maxWebSocketConnections: 64,
+  webSocketDrainTimeoutMs: 30_000,
   upstreamHeadersTimeoutMs: 120_000,
   streamIdleTimeoutMs: 10 * 60_000,
   clientRequestTimeoutMs: 120_000,

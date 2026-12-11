@@ -193,25 +193,55 @@ request's quiet period.
   is serving ends `serve`, so the router checks the code first (see below).
 
 - **WebSockets** (Codex `/codex/responses`, on the loopback and public
-  listeners; 2026-12-11): an upgrade handshake and each running turn count
-  as proxied requests. A turn runs from a client text message such as
-  `response.create` until the upstream's `response.completed`,
-  `response.failed`, `response.incomplete` or `error`, a superseding client
-  message, or a disconnect. An open WebSocket with no running turn does not
-  count, so warm idle Codex connections no longer hold an idle restart back
-  indefinitely. `limits.maxWebSocketConnections` (default 64) caps open
-  connections separately so idle sockets cannot exhaust descriptors; past
-  it an upgrade gets `503`. A graceful close (idle restart, or `stop`
-  without force) answers new upgrades with `503 retry-after: 1`. It refuses
-  a handshake still in progress at its upstream `101`. Each idle connection
-  gets an RFC 6455 Close `1001 Going Away` in both directions, unmasked to
-  the client and masked upstream. A busy connection gets it right after its
-  running turn's terminal event. A side that is partway through relaying a
-  frame is cut instead, because a Close cannot be spliced into a frame. A
-  peer that does not finish the closing handshake within 2 seconds is
-  destroyed. `--now` and signals still destroy WebSockets without a Close.
-  `test/ws-proxy.test.ts` covers the accounting, the drain, the handshake
-  race, both listeners and an idle restart deferred by a running turn.
+  listeners; 2026-12-11).
+  - **What counts as busy.** Each upgrade handshake and each in-flight turn
+    counts as a proxied request. An open WebSocket with no turn in flight
+    does not, so warm idle Codex connections no longer hold an idle restart
+    back.
+  - **What a turn is.** Every client text message (Codex sends
+    `response.create`) starts a turn. A client may start a turn before an
+    earlier one on the same connection has ended, and each turn counts
+    separately. Server events are attributed to the oldest turn. Each of
+    `response.completed`, `response.failed`, `response.incomplete` or `error`
+    ends one turn. A terminal event with no turn in flight ends nothing, so
+    the count cannot underflow. A disconnect ends every turn on that
+    connection.
+  - **Limits.** Turns share `limits.maxActiveRequests` with HTTP requests. A
+    turn that would exceed it is not forwarded: the client gets Close
+    `1013 Try Again Later`, the upstream gets `1001`, and any earlier turn on
+    that connection is cut and recorded as `503`.
+    `limits.maxWebSocketConnections` (default 64) caps open connections
+    separately, so idle sockets cannot exhaust descriptors. Past that cap an
+    upgrade gets `503`.
+  - **Graceful close** (idle restart, or `stop` without force):
+    - New upgrades, and handshakes that have not yet bridged, get
+      `503 retry-after: 1` at once, and their pending pool selection or
+      upstream dial is aborted.
+    - Each idle connection starts an RFC 6455 closing handshake with Close
+      `1001 Going Away`, unmasked to the client and masked upstream. A busy
+      connection starts it after its last in-flight turn's terminal event.
+    - Turns still running after `limits.webSocketDrainTimeoutMs` (default 30
+      seconds) are cut the same way and recorded as `503`. A ping/pong
+      keepalive therefore cannot hold a close open.
+    - A client that starts a new turn during the drain is closed with `1001`
+      at once. That turn is not forwarded, and any earlier turn still
+      finishing on the connection is cut and recorded as `503`.
+  - **Closing handshake.** While it runs, the router forwards nothing more
+    and keeps reading each side for the peer's Close. It ends a side's TCP
+    connection only after that reply, or after the peer has gone. A side
+    that is partway through relaying a frame is cut instead, because a Close
+    cannot be spliced into a frame. A peer that does not answer within 2
+    seconds is destroyed. A graceful close therefore takes at most the drain
+    deadline plus that grace.
+  - **Public listener.** Its `close()` refuses upgrades on connections it had
+    already accepted with `503`, and drains its inference WebSockets through
+    the router.
+  - **Forced close.** `--now` and signals still destroy WebSockets without a
+    Close.
+  - **Tests.** `test/ws-proxy.test.ts` covers the accounting, overlapping
+    turns, the `1013` refusal, the drain and its deadline, the closing
+    handshake (no FIN before the peer's Close), handshake cancellation, both
+    listeners and an idle restart deferred by a running turn.
 
 `test/cli.test.ts` covers a restart held by an open stream and then completed
 through the parent, identity and state carrying over, cancel, argument

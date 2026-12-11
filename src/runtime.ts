@@ -84,10 +84,10 @@ export async function startRouter(store: StateStore, quotaOptions: QuotaReadOpti
     return closing ??= (async () => {
       // Stop admission synchronously before waiting for accepted streams.
       const stopped = new Promise<void>(resolve => { router.server.close(() => resolve()); router.server.closeIdleConnections(); });
-      // Refuses new upgrades on both listeners and sends Close 1001 to idle WebSockets
-      // (busy ones after their running turn). The public listener delegates inference
-      // upgrades to the router, so this covers them too; it must start before the public
-      // listener closes, which destroys only the dashboard sockets it owns.
+      // Refuses new and pending upgrades on both listeners and closes idle WebSockets
+      // with 1001 (busy ones after their running turns, bounded by
+      // limits.webSocketDrainTimeoutMs). The public listener's close() drains the
+      // inference upgrades it delegated through the same idempotent call.
       const upgradesDrained = router.drainUpgrades();
       const publicStopped = publicListener?.close();
       await dashboard?.close();
@@ -159,7 +159,7 @@ export async function startRouter(store: StateStore, quotaOptions: QuotaReadOpti
       }
       if (lifecycle.public && publicOrigin) {
         publicListener = await startPublic({ origin: publicOrigin, port: lifecycle.public.port, maxHeaderBytes: router.limits.maxHeaderBytes, requestTimeoutMs: router.limits.clientRequestTimeoutMs,
-          surfaces: { inference: router.handleRequest, inferenceUpgrade: router.handleUpgrade, control: control.publicHandler(publicOrigin), ...(dashboard?.public ? { dashboard: dashboard.public } : {}) } });
+          surfaces: { inference: router.handleRequest, inferenceUpgrade: router.handleUpgrade, drainInferenceUpgrades: router.drainUpgrades, control: control.publicHandler(publicOrigin), ...(dashboard?.public ? { dashboard: dashboard.public } : {}) } });
         control.owner.extensions.publicOrigin = publicOrigin;
         log("public.listening", { origin: publicOrigin, port: publicListener.port });
       }

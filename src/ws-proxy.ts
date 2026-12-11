@@ -30,18 +30,23 @@ const FINAL_WS_EVENTS = new Set(["response.completed", "response.failed", "respo
 const MAX_MESSAGE_BYTES_HEADER = "x-codex-websocket-max-message-bytes";
 /** RFC 6455 §7.4.1: the endpoint is going away (server shutdown or restart). */
 export const WS_CLOSE_GOING_AWAY = 1001;
+/** RFC 6455 §7.4.1 (IANA registry): try again later; the router is at its active request limit. */
+export const WS_CLOSE_TRY_AGAIN_LATER = 1013;
 
 /**
  * The router refuses client frames larger than `maxBodyBytes` with 1009, so an
  * upstream that advertises a larger per-message limit is clamped to ours. A
- * value that is not a plain decimal integer is relayed unchanged: it is not a
- * limit this router can compare, and the client parses it as it would without
- * the router.
+ * value that is not a plain decimal integer (signs, fractions, exponents, units)
+ * is relayed unchanged: it is not a limit this router can compare, and the
+ * client parses it as it would without the router. Digits compare exactly, so
+ * leading zeros and values beyond 2^53 are handled. A `maxBodyBytes` that is not
+ * a positive safe integer gives no limit to clamp to, so the value is relayed.
  */
 export function clampMaxMessageBytesHeader(value: string, maxBodyBytes: number): string {
+  if (!Number.isSafeInteger(maxBodyBytes) || maxBodyBytes <= 0) return value;
   const trimmed = value.trim();
   if (!/^\d+$/.test(trimmed)) return value;
-  return Number(trimmed) > maxBodyBytes ? String(maxBodyBytes) : value;
+  return BigInt(trimmed) > BigInt(maxBodyBytes) ? String(maxBodyBytes) : value;
 }
 
 export interface WsProxyDeps {
@@ -69,18 +74,26 @@ export interface WsProxyDeps {
  * Router-side accounting for one upgraded connection. Active work
  * (`activeRequests()`) covers the handshake and each running turn; an idle open
  * connection holds only its connection-capacity unit, so it never blocks an idle
- * `aar restart`. All methods are idempotent.
+ * `aar restart`. Releasing is idempotent and never underflows.
  */
 export interface WsConnectionSlot {
   /** Releases the handshake's active-request unit once bridged or failed. */
   handshakeDone(): void;
   /** True once the router drains or closes; a pending handshake is then refused. */
   draining(): boolean;
-  /** Registers the bridged connection's drain hook; it runs at once if already draining. */
-  bridged(onDrain: () => void): void;
-  /** A client turn-start message began; counts as active until `turnEnded`. */
-  turnStarted(): void;
-  /** The turn reached a terminal event, was superseded, or the socket closed. */
+  /**
+   * Registers (replacing) the connection's drain hook. Before the bridge it cancels
+   * the pending handshake; after it, it closes the connection once idle, or at once
+   * when `cutTurns` is set (the drain deadline passed). It runs immediately if the
+   * router is already draining.
+   */
+  onDrain(hook: (cutTurns: boolean) => void): void;
+  /**
+   * Takes one shared active-request unit for a client turn. Returns false, taking
+   * nothing, when the router is at its active request limit.
+   */
+  turnStarted(): boolean;
+  /** Gives back one turn unit (terminal event); a no-op when none is held. */
   turnEnded(): void;
   /** Releases every unit the slot still holds. */
   release(): void;
@@ -126,18 +139,27 @@ function writeSocketHttpResponse(socket: Duplex, status: number, headers: Outgoi
   if (!hasConnection) lines.push("connection: close");
   if (!hasContentLength) lines.push(`content-length: ${payload.length}`);
   lines.push("", "");
+  armRefusalTeardown(socket);
   socket.write(lines.join("\r\n"));
   if (payload.length) socket.write(payload);
-  endRefusedSocket(socket);
+  socket.end();
 }
 
 /**
- * Ends a socket refused before any bridge. The listener allows half-open sockets,
- * so a client that never closes its side is destroyed after CLOSE_GRACE_MS; that
+ * Bounds a socket refused before any bridge. The listener allows half-open sockets,
+ * so a client that never closes its side, or never reads the reply, is destroyed
+ * CLOSE_GRACE_MS after the refusal began; a prompt close clears the timer. That
  * keeps a graceful drain bounded without risking a reset before the reply is read.
  */
+export function armRefusalTeardown(socket: Duplex, graceMs = CLOSE_GRACE_MS): void {
+  if (socket.destroyed) return;
+  const timer = setTimeout(() => socket.destroy(), graceMs);
+  timer.unref();
+  socket.once("close", () => clearTimeout(timer));
+}
+
 function endRefusedSocket(socket: Duplex, data?: string): void {
-  socket.once("finish", () => setTimeout(() => socket.destroy(), CLOSE_GRACE_MS).unref());
+  armRefusalTeardown(socket);
   socket.end(data);
 }
 
@@ -222,8 +244,9 @@ function dialUpstreamWs(
   clientSocket: Duplex,
   protocols: readonly string[],
   headersTimeoutMs: number,
+  signal: AbortSignal,
 ): Promise<UpstreamDialResult> {
-  if (clientSocket.destroyed || clientSocket.readableEnded) {
+  if (clientSocket.destroyed || clientSocket.readableEnded || signal.aborted) {
     return Promise.resolve({ kind: "abandoned" });
   }
 
@@ -252,6 +275,7 @@ function dialUpstreamWs(
       clearTimeout(timer);
       clientSocket.off("close", onClientClose);
       clientSocket.off("end", onClientClose);
+      signal.removeEventListener("abort", onClientClose);
       fn();
     };
     const upstreamReq = transport.request({
@@ -272,9 +296,12 @@ function dialUpstreamWs(
     };
     clientSocket.once("close", onClientClose);
     clientSocket.once("end", onClientClose);
+    // A graceful drain cancels a pending handshake: the upstream request is aborted.
+    signal.addEventListener("abort", onClientClose, { once: true });
 
     upstreamReq.on("error", (error) => done(() => reject(error)));
     upstreamReq.on("upgrade", (upstreamRes, upstreamSocket, upstreamHead) => {
+      if (settled) { upstreamSocket.destroy(); return; }
       const expected = wsAcceptKey(upstreamKey);
       const upgrade = String(upstreamRes.headers.upgrade ?? "").trim().toLowerCase();
       const connectionTokens = String(upstreamRes.headers.connection ?? "").toLowerCase().split(/,\s*/).map((s) => s.trim());
@@ -395,6 +422,8 @@ class StreamRelay {
   private textDecoder: TextDecoder | undefined;
   private destMidFrame = false;
   private stopped = false;
+  /** Closing handshake: frames are parsed but nothing is forwarded, and a Close only reports. */
+  private discarding = false;
   private waitingDrain = false;
   private readonly onDrain = () => {
     this.waitingDrain = false;
@@ -426,8 +455,24 @@ class StreamRelay {
     return this.destMidFrame;
   }
 
+  /**
+   * Starts a router-initiated closing handshake on this direction: the source keeps
+   * being read (and parsed, so frame boundaries stay in sync) but nothing more is
+   * forwarded, hooks other than `onCloseFrame` stop, and the peer's Close is
+   * reported instead of relayed. A relay already stopped (it saw the peer's Close,
+   * or failed) stays stopped.
+   */
+  discardUntilClose(): void {
+    if (this.stopped) return;
+    this.discarding = true;
+    this.textDecoder = undefined;
+    this.dest.off("drain", this.onDrain);
+    this.waitingDrain = false;
+    if (!this.src.destroyed) this.src.resume();
+  }
+
   private applyBackpressure(ok: boolean): void {
-    if (!ok && !this.waitingDrain && !this.stopped && !this.src.destroyed) {
+    if (!ok && !this.waitingDrain && !this.stopped && !this.discarding && !this.src.destroyed) {
       this.waitingDrain = true;
       this.src.pause();
       this.dest.once("drain", this.onDrain);
@@ -453,6 +498,12 @@ class StreamRelay {
           return false;
         }
       }
+    }
+    if (this.discarding) {
+      // The peer's reply to a router-initiated Close: report it, relay nothing.
+      this.stop();
+      this.hooks.onCloseFrame();
+      return true;
     }
     if (!this.dest.destroyed && !this.dest.writableEnded) {
       this.applyBackpressure(writeFullFrame(this.dest, true, 0x8, payload, this.sendMasked));
@@ -547,12 +598,13 @@ class StreamRelay {
           }
         }
 
-        const abortCode = this.hooks.onFrameStart?.(opcode, fin, payloadLen);
+        const abortCode = this.discarding ? undefined : this.hooks.onFrameStart?.(opcode, fin, payloadLen);
         if (abortCode !== undefined) {
           this.fail(abortCode);
           return;
         }
-        // A hook may stop the relay (for example a graceful drain); forward nothing more.
+        // A hook may stop the relay; a hook that starts a closing handshake switches it
+        // to discarding, which still consumes this frame so parsing stays in sync.
         if (this.stopped) return;
 
         this.inMask = masked ? Buffer.from(combined.subarray(2 + extBytes, totalHeader)) : undefined;
@@ -571,6 +623,11 @@ class StreamRelay {
             return;
           }
           this.inFrame = true;
+          continue;
+        }
+
+        if (this.discarding) {
+          if (payloadLen > 0) this.inFrame = true;
           continue;
         }
 
@@ -631,6 +688,11 @@ class StreamRelay {
         continue;
       }
 
+      if (this.discarding) {
+        if (this.frameRemaining === 0) this.inFrame = false;
+        continue;
+      }
+
       if (this.frameIsText && this.textDecoder) {
         const endOfMessage = this.frameFin && this.frameRemaining === 0;
         try {
@@ -680,7 +742,7 @@ function turnResultForClose(outcome: string): { status: number; outcome?: string
     return { status: 499, outcome: "client_closed" };
   }
   if (outcome === "idle_timeout") return { status: 504 };
-  if (outcome === "going_away") return { status: 503 };
+  if (outcome === "going_away" || outcome === "active_request_limit") return { status: 503 };
   if (outcome === "client_protocol_1008") return { status: 403 };
   if (outcome === "client_protocol_1009") return { status: 413 };
   if (outcome.startsWith("client_protocol_")) return { status: 400 };
@@ -746,6 +808,15 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
   const slot = admission.slot;
   // Every pre-bridge exit releases both the handshake and the connection unit.
   const releaseActive = () => slot.release();
+  // The pre-bridge outcome (bridge, refusal or abandonment) is decided exactly once;
+  // a graceful drain can decide it while auth, pool selection or the dial still run.
+  const handshake = new AbortController();
+  let preBridgeSettled = false;
+  const settle = (): boolean => {
+    if (preBridgeSettled) return false;
+    preBridgeSettled = true;
+    return true;
+  };
 
   // Keep clientSocket paused during auth/pool/credential/dial so premature frames cannot
   // accumulate unbounded memory before 101 Switching Protocols. Node still emits "end"/"close"
@@ -772,6 +843,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
   };
 
   const abandonUpgrade = () => {
+    if (!settle()) return;
     detachPreBridgeListeners();
     earlyClientHead = Buffer.alloc(0);
     if (!clientSocket.destroyed) clientSocket.destroy();
@@ -782,6 +854,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
   };
 
   const failUpgrade = (error: unknown) => {
+    if (!settle()) return;
     detachPreBridgeListeners();
     earlyClientHead = Buffer.alloc(0);
     if (clientGoneBeforeBridge && !(error instanceof UpgradeHttpError)) {
@@ -810,6 +883,14 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     writeSocketHttpResponse(clientSocket, httpError.status, { "content-type": "application/json", ...httpError.headers }, deps.errorBody(matchedProvider, httpError.status, httpError.message));
     releaseActive();
   };
+
+  // A graceful drain refuses a handshake that has not bridged yet with 503 at once
+  // and aborts its upstream dial; the async steps below then find it settled.
+  slot.onDrain(() => {
+    if (preBridgeSettled) return;
+    handshake.abort();
+    failUpgrade(new UpgradeHttpError(503, "router is shutting down", { "retry-after": "1" }));
+  });
 
   (async () => {
     if (headTooLarge) throw new UpgradeHttpError(400, "unexpected data before websocket upgrade");
@@ -849,6 +930,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
       });
     }
     meta.account = accountId;
+    if (preBridgeSettled) return;
     if (clientGoneBeforeBridge) { abandonUpgrade(); return; }
 
     const coordinator = deps.coordinators.get(accountId);
@@ -859,20 +941,26 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     const origin = deps.origins.get(matchedProvider)!;
     assertEnabled();
     let credential = await coordinator.credential();
+    if (preBridgeSettled) return;
     assertEnabled();
     if (clientGoneBeforeBridge) { abandonUpgrade(); return; }
 
-    let attempt = await dialUpstreamWs(matchedAdapter, matchedRoute, origin, url.search, credential, req, clientSocket, protocols, deps.limits.upstreamHeadersTimeoutMs);
+    const dial = (cred: UpstreamCredential) => dialUpstreamWs(matchedAdapter, matchedRoute, origin, url.search, cred, req, clientSocket, protocols, deps.limits.upstreamHeadersTimeoutMs, handshake.signal);
+    let attempt = await dial(credential);
+    if (preBridgeSettled) { if (attempt.kind === "upgraded") attempt.socket.destroy(); return; }
     if (attempt.kind === "unauthorized") {
       const recovered = clientGoneBeforeBridge || clientSocket.destroyed ? undefined : await coordinator.recoverFromUnauthorized(credential);
+      if (preBridgeSettled) return;
       if (clientGoneBeforeBridge || clientSocket.destroyed) { abandonUpgrade(); return; }
       if (recovered) {
         assertEnabled();
         meta.retried = 1;
         credential = recovered;
-        attempt = await dialUpstreamWs(matchedAdapter, matchedRoute, origin, url.search, credential, req, clientSocket, protocols, deps.limits.upstreamHeadersTimeoutMs);
+        attempt = await dial(credential);
+        if (preBridgeSettled) { if (attempt.kind === "upgraded") attempt.socket.destroy(); return; }
       }
       if (attempt.kind === "unauthorized") {
+        if (!settle()) return;
         if (!clientGoneBeforeBridge && !clientSocket.destroyed) {
           if (recovered || coordinator.status().state !== "unavailable") {
             coordinator.markRejected("upstream rejected the account credential", credential);
@@ -899,6 +987,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     }
 
     if (attempt.kind === "http") {
+      if (!settle()) return;
       detachPreBridgeListeners();
       earlyClientHead = Buffer.alloc(0);
       deps.onProviderResponse?.(accountId, attempt.status, typeof attempt.headers["retry-after"] === "string" ? attempt.headers["retry-after"] : undefined, attempt.headers, upgradeRequestId);
@@ -925,10 +1014,11 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
       throw new UpgradeHttpError(400, "unexpected data before websocket upgrade");
     }
     if (slot.draining()) {
-      // Drain began during the handshake: refuse rather than bridge a socket about to be closed.
+      // Defensive: a drain cancels pending handshakes itself, so this is not expected.
       upstreamSocket.destroy();
       throw new UpgradeHttpError(503, "router is shutting down", { "retry-after": "1" });
     }
+    if (!settle()) { upstreamSocket.destroy(); return; }
     detachPreBridgeListeners();
     deps.onProviderResponse?.(accountId, 101, undefined, upstreamRes.headers, upgradeRequestId);
 
@@ -982,23 +1072,35 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
       tap?: UsageTap | undefined;
       cyberAccess?: { model: string; program: string } | undefined;
     }
-    let currentTurn: ActiveTurn | undefined;
+    // Turns in flight, oldest first. Each holds one shared active-request unit until
+    // a terminal server event. Server events belong to the oldest turn, since the
+    // upstream answers turns in order; a client may start a turn before an earlier
+    // one ends, and every turn still counts until its own terminal event.
+    const turnQueue: ActiveTurn[] = [];
+    /** The turn whose client message is being relayed (metadata comes from it). */
+    let sendingTurn: ActiveTurn | undefined;
     let outOfTurnTap: UsageTap | undefined;
     let turns = 0;
 
-    const finishTurn = (status: number, outcome?: string) => {
-      const turn = currentTurn;
-      if (!turn) return;
-      currentTurn = undefined;
+    const finishTurn = (turn: ActiveTurn, status: number, outcome?: string) => {
+      const index = turnQueue.indexOf(turn);
+      if (index < 0) return;
+      turnQueue.splice(index, 1);
+      if (sendingTurn === turn) sendingTurn = undefined;
       slot.turnEnded();
       if (turn.cyberAccess) {
         deps.onCyberAccessResponse?.({ accountId, ...turn.cyberAccess, status, requestId: turn.requestId });
       }
       try { turn.handle?.end(status, outcome); } catch (error) { log("metrics.error", { error: errorText(error) }); }
     };
+    /** Ends every turn still in flight with the result the connection's close implies. */
+    const finishAllTurns = (closeOutcome: string) => {
+      const res = turnResultForClose(closeOutcome);
+      while (turnQueue.length) finishTurn(turnQueue[0]!, res.status, res.outcome);
+    };
 
+    /** Records a turn whose active unit the caller already holds (`slot.turnStarted()`). */
     const startTurn = (): ActiveTurn => {
-      if (currentTurn) finishTurn(499, "client_closed");
       turns++;
       const turnId = randomUUID();
       const turn: ActiveTurn = { requestId: turnId };
@@ -1026,8 +1128,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
         delta: (change) => handle?.usage(change, tap.accumulator.estimated, tap.accumulator.final),
       });
       turn.tap = tap;
-      currentTurn = turn;
-      slot.turnStarted();
+      turnQueue.push(turn);
       return turn;
     };
 
@@ -1042,6 +1143,8 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     let serverTextMessage = false;
     let cleanedUp = false;
     let ending = false;
+    /** A router-initiated closing handshake (drain or active limit) is in progress. */
+    let closing = false;
     let finalOutcome: string | undefined;
     let closeTimer: NodeJS.Timeout | undefined;
     let clientClosedClean = false;
@@ -1056,10 +1159,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
       if (closeTimer) clearTimeout(closeTimer);
       c2u.stop();
       u2c.stop();
-      if (currentTurn) {
-        const res = turnResultForClose(recordedOutcome);
-        finishTurn(res.status, res.outcome);
-      }
+      finishAllTurns(recordedOutcome);
       if (!clientSocket.destroyed) clientSocket.destroy();
       if (!upstreamSocket.destroyed) upstreamSocket.destroy();
       log("ws.close", { ...meta, turns, outcome: recordedOutcome, durationMs: Date.now() - started });
@@ -1092,10 +1192,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
       ending = true;
       c2u.stop();
       u2c.stop();
-      if (currentTurn) {
-        const res = turnResultForClose(finalOutcome);
-        finishTurn(res.status, res.outcome);
-      }
+      finishAllTurns(finalOutcome);
       if (!clientSocket.destroyed) {
         if (!clientSocket.writableEnded) clientSocket.end();
         clientSocket.resume();
@@ -1116,30 +1213,55 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
       ensureCloseTimer("close_timeout");
     };
 
-    // Graceful drain (idle `aar restart`, unforced shutdown). An idle connection gets
-    // Close 1001 Going Away at once; a running turn finishes first and the Close
-    // follows its terminal event. gracefulEnd bounds the closing handshake by
-    // CLOSE_GRACE_MS and then destroys both sockets.
-    let drainRequested = false;
-    const goAway = () => {
-      if (cleanedUp || ending) return;
-      c2u.stop();
-      u2c.stop();
-      // A Close frame is never spliced into a partly relayed frame; that side is cut
-      // instead. A Close already relayed in a direction is not sent twice (RFC 6455 §5.5.1).
+    // Router-initiated closing handshake (RFC 6455 §5.5.1, §7.1.2). Each side gets a
+    // Close unless one was already relayed to it, and is then read, without
+    // forwarding, until the peer answers with its own Close. Only then (or once the
+    // peer has gone) does that side's TCP connection end. A Close is never spliced
+    // into a partly relayed frame; that side is cut instead. Anything unfinished
+    // after CLOSE_GRACE_MS is destroyed.
+    const progressClose = () => {
+      if (!closing || cleanedUp) return;
+      for (const [sock, replied, closed] of [
+        [clientSocket, clientClosedClean, clientSocketClosed],
+        [upstreamSocket, upstreamClosedClean, upstreamSocketClosed],
+      ] as const) {
+        if (sock.destroyed || closed || sock.writableEnded) continue;
+        if (replied || sock.readableEnded) sock.end();
+      }
+      const done = (sock: Duplex, closed: boolean) => closed || sock.destroyed || sock.writableFinished;
+      if (done(clientSocket, clientSocketClosed) && done(upstreamSocket, upstreamSocketClosed)) cleanup(finalOutcome ?? "going_away");
+    };
+    const closeBoth = (clientCode: number, upstreamCode: number, outcome: string) => {
+      if (cleanedUp || ending || closing) return;
+      closing = true;
+      finalOutcome ??= outcome;
+      finishAllTurns(finalOutcome);
+      const clientMidFrame = u2c.isMidFrame();
+      const upstreamMidFrame = c2u.isMidFrame();
+      c2u.discardUntilClose();
+      u2c.discardUntilClose();
+      // A Close relayed from the other peer already went out on that side (§5.5.1: once).
       if (!upstreamClosedClean) {
-        if (!u2c.isMidFrame()) sendCloseFrame(clientSocket, WS_CLOSE_GOING_AWAY, false);
-        else if (!clientSocket.destroyed) clientSocket.destroy();
+        if (clientMidFrame) clientSocket.destroy();
+        else sendCloseFrame(clientSocket, clientCode, false);
       }
       if (!clientClosedClean) {
-        if (!c2u.isMidFrame()) sendCloseFrame(upstreamSocket, WS_CLOSE_GOING_AWAY, true);
-        else if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+        if (upstreamMidFrame) upstreamSocket.destroy();
+        else sendCloseFrame(upstreamSocket, upstreamCode, true);
       }
-      gracefulEnd("going_away");
+      ensureCloseTimer(finalOutcome);
+      progressClose();
     };
-    const onDrain = () => {
+
+    // Graceful drain (idle `aar restart`, unforced shutdown). An idle connection gets
+    // Close 1001 Going Away at once; a busy one after its last running turn ends, or
+    // when the router's drain deadline passes (`cutTurns`). A client that starts a new
+    // turn during the drain is closed with 1001 at once, cutting any earlier turn.
+    let drainRequested = false;
+    const goAway = () => closeBoth(WS_CLOSE_GOING_AWAY, WS_CLOSE_GOING_AWAY, "going_away");
+    const onDrain = (cutTurns: boolean) => {
       drainRequested = true;
-      if (!currentTurn) goAway();
+      if (cutTurns || turnQueue.length === 0) goAway();
     };
 
     const c2u = new StreamRelay({
@@ -1153,8 +1275,13 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
           if (opcode === 0x1 || opcode === 0x2) {
             if (!checkStillAllowed()) return 1008;
             if (opcode === 0x2) return 1003;
-            // No new turn starts once the router is draining.
+            // No new turn starts once the router is draining; nothing reaches upstream.
             if (drainRequested) { goAway(); return undefined; }
+            // A turn shares the active request limit; past it, 1013 Try Again Later.
+            if (!slot.turnStarted()) {
+              closeBoth(WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_GOING_AWAY, "active_request_limit");
+              return undefined;
+            }
             clientTextMessage = true;
             clientMsgActive = true;
             clientHeadChunks = [];
@@ -1162,11 +1289,12 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
             clientTail = Buffer.alloc(0);
             clientOverflow = false;
             const turn = startTurn();
+            sendingTurn = turn;
             turn.handle?.bytesUp(payloadLength);
             turn.handle?.bytesSent(payloadLength);
           } else if (opcode === 0x0 && clientTextMessage) {
-            currentTurn?.handle?.bytesUp(payloadLength);
-            currentTurn?.handle?.bytesSent(payloadLength);
+            sendingTurn?.handle?.bytesUp(payloadLength);
+            sendingTurn?.handle?.bytesSent(payloadLength);
           }
           return undefined;
         },
@@ -1211,10 +1339,13 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
           clientHeadChunks = [];
           clientTail = Buffer.alloc(0);
           const parsed = inspectFramedMetadata(headStr, tailStr);
-          if (parsed.model) currentTurn?.handle?.model(parsed.model);
-          if (parsed.cyberAccess && currentTurn) currentTurn.cyberAccess = parsed.cyberAccess;
+          const turn = sendingTurn;
+          sendingTurn = undefined;
+          if (parsed.model) turn?.handle?.model(parsed.model);
+          if (parsed.cyberAccess && turn) turn.cyberAccess = parsed.cyberAccess;
         },
         onProtocolError: (code) => {
+          if (closing) { cleanup(finalOutcome ?? "going_away"); return; }
           const outcome = `client_protocol_${code}`;
           c2u.stop();
           u2c.stop();
@@ -1226,6 +1357,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
         },
         onCloseFrame: () => {
           clientClosedClean = true;
+          if (closing) { progressClose(); return; }
           scheduleCloseCleanup();
         },
       },
@@ -1239,26 +1371,28 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
       maxMessageBytes: deps.limits.maxBodyBytes,
       hooks: {
         onFrameStart: (opcode, _fin, payloadLength) => {
+          const turn = turnQueue[0];
           if (opcode === 0x1) {
             serverTextMessage = true;
-            currentTurn?.handle?.bytesDown(payloadLength);
-            if (!currentTurn) {
+            turn?.handle?.bytesDown(payloadLength);
+            if (!turn) {
               outOfTurnTap = new UsageTap(matchedProvider, "application/json", { model: () => {}, delta: () => {} });
             }
           } else if (opcode === 0x0) {
-            currentTurn?.handle?.bytesDown(payloadLength);
+            turn?.handle?.bytesDown(payloadLength);
           } else if (opcode === 0x2) {
             serverTextMessage = false;
-            currentTurn?.handle?.bytesDown(payloadLength);
+            turn?.handle?.bytesDown(payloadLength);
           }
           return undefined;
         },
         onPayloadChunk: (opcode, plain) => {
           if (!serverTextMessage || (opcode !== 0x1 && opcode !== 0x0)) return;
-          const tap = currentTurn?.tap ?? outOfTurnTap;
+          const turn = turnQueue[0];
+          const tap = turn?.tap ?? outOfTurnTap;
           if (!tap) return;
           try { tap.push(plain); } catch (error) {
-            if (currentTurn) currentTurn.tap = undefined;
+            if (turn) turn.tap = undefined;
             outOfTurnTap = undefined;
             log("metrics.error", { error: errorText(error) });
           }
@@ -1266,7 +1400,8 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
         onFrameEnd: (opcode, fin) => {
           if (!fin || !serverTextMessage || (opcode !== 0x1 && opcode !== 0x0)) return;
           serverTextMessage = false;
-          const tap = currentTurn?.tap ?? outOfTurnTap;
+          const turn = turnQueue[0];
+          const tap = turn?.tap ?? outOfTurnTap;
           outOfTurnTap = undefined;
           if (!tap) return;
           try {
@@ -1278,17 +1413,19 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
                 ? (inBandStatus ?? 500)
                 : 200;
               if (turnStatus === 429) {
-                deps.onProviderResponse?.(accountId, 429, inBandRetryAfter, undefined, currentTurn?.requestId ?? upgradeRequestId);
+                deps.onProviderResponse?.(accountId, 429, inBandRetryAfter, undefined, turn?.requestId ?? upgradeRequestId);
               }
-              finishTurn(turnStatus);
-              if (drainRequested) goAway();
+              // A terminal event with no turn in flight (out of turn, or late) ends nothing.
+              if (turn) finishTurn(turn, turnStatus);
+              if (drainRequested && turnQueue.length === 0) goAway();
             }
           } catch (error) {
-            if (currentTurn) currentTurn.tap = undefined;
+            if (turn) turn.tap = undefined;
             log("metrics.error", { error: errorText(error) });
           }
         },
         onProtocolError: (code) => {
+          if (closing) { cleanup(finalOutcome ?? "going_away"); return; }
           const outcome = `upstream_protocol_${code}`;
           c2u.stop();
           u2c.stop();
@@ -1300,6 +1437,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
         },
         onCloseFrame: () => {
           upstreamClosedClean = true;
+          if (closing) { progressClose(); return; }
           scheduleCloseCleanup();
         },
       },
@@ -1317,10 +1455,11 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     upstreamSocket.on("data", (chunk: Buffer) => u2c.push(chunk));
     clientSocket.on("error", () => cleanup("client_error"));
     upstreamSocket.on("error", () => cleanup("upstream_error"));
-    clientSocket.on("finish", () => maybeFinishGraceful());
-    upstreamSocket.on("finish", () => maybeFinishGraceful());
+    clientSocket.on("finish", () => { maybeFinishGraceful(); progressClose(); });
+    upstreamSocket.on("finish", () => { maybeFinishGraceful(); progressClose(); });
     clientSocket.on("end", () => {
       c2u.stop();
+      if (closing) { progressClose(); return; }
       if (ending) { maybeFinishGraceful(); return; }
       if (!clientClosedClean && !upstreamClosedClean) { cleanup("client_closed"); return; }
       if (upstreamClosedClean) { gracefulEnd("closed"); return; }
@@ -1329,6 +1468,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     });
     upstreamSocket.on("end", () => {
       u2c.stop();
+      if (closing) { progressClose(); return; }
       if (ending) { maybeFinishGraceful(); return; }
       if (!clientClosedClean && !upstreamClosedClean) { cleanup("upstream_closed"); return; }
       if (clientClosedClean) { gracefulEnd("closed"); return; }
@@ -1337,6 +1477,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     });
     clientSocket.on("close", () => {
       clientSocketClosed = true;
+      if (closing) { progressClose(); return; }
       if (ending) { maybeFinishGraceful(); return; }
       c2u.stop();
       if (clientClosedClean && !upstreamSocket.destroyed && !upstreamSocket.writableFinished) {
@@ -1347,6 +1488,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     });
     upstreamSocket.on("close", () => {
       upstreamSocketClosed = true;
+      if (closing) { progressClose(); return; }
       if (ending) { maybeFinishGraceful(); return; }
       u2c.stop();
       if (upstreamClosedClean && !clientSocket.destroyed && !clientSocket.writableFinished) {
@@ -1358,8 +1500,9 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
 
     const initialClientHead = earlyClientHead;
     earlyClientHead = Buffer.alloc(0);
-    slot.bridged(onDrain);
-    if (cleanedUp || ending) return;
+    // Replaces the pending-handshake hook with the bridged connection's drain hook.
+    slot.onDrain(onDrain);
+    if (cleanedUp || ending || closing) return;
     clientSocket.resume();
     if (initialClientHead.length) c2u.push(initialClientHead);
     if (upstreamHead.length) u2c.push(upstreamHead);

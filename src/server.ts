@@ -48,10 +48,13 @@ export interface RouterServer {
   /** Stops admitting upgrades and destroys every tracked upgrade socket at once (forced shutdown). */
   closeUpgrades(): void;
   /**
-   * Graceful counterpart of `closeUpgrades`: refuses new upgrades with 503, sends
-   * Close 1001 Going Away on each idle WebSocket (and on a busy one right after its
-   * running turn ends), and resolves once every upgrade socket has closed. A peer
-   * that does not finish the closing handshake within the close grace is destroyed.
+   * Graceful counterpart of `closeUpgrades`, bounded and idempotent: refuses new
+   * upgrades and handshakes still pending with 503 (aborting their upstream dial),
+   * starts the Close 1001 Going Away handshake on each idle WebSocket and on a busy
+   * one after its running turns end, cuts turns still running after
+   * `limits.webSocketDrainTimeoutMs` the same way, and resolves once every upgrade
+   * socket has closed. A peer that does not answer the Close within the close
+   * grace is destroyed.
    */
   drainUpgrades(): Promise<void>;
   /** The inference request handler, also mounted by the public listener. */
@@ -102,9 +105,12 @@ export function createRouter(deps: RouterDeps): RouterServer {
   let draining = false;
   let bufferedBodyBytes = 0;
   const upgradeSockets = new Set<Duplex>();
-  /** Drain hooks of bridged WebSockets, keyed by client socket. */
-  const drainHooks = new Map<Duplex, () => void>();
+  /** Drain hooks of admitted upgrades (pending or bridged), keyed by client socket. */
+  const drainHooks = new Map<Duplex, (cutTurns: boolean) => void>();
   const upgradesClosedWaiters = new Set<() => void>();
+  /** Set once the drain deadline passes: running turns are then cut with 1001. */
+  let drainTurnsCut = false;
+  let drainDeadline: NodeJS.Timeout | undefined;
 
   interface BodyBudget {
     reserve(bytes: number): void;
@@ -216,12 +222,12 @@ export function createRouter(deps: RouterDeps): RouterServer {
     if (openWebSockets >= limits.maxWebSocketConnections) return { ok: false, message: "router is at its WebSocket connection limit" };
     active++;
     openWebSockets++;
-    let handshaking = true, turn = false, open = true;
+    let handshaking = true, turnUnits = 0, open = true;
     const handshakeDone = () => { if (handshaking) { handshaking = false; active--; } };
-    const turnEnded = () => { if (turn) { turn = false; active--; } };
     const release = () => {
       handshakeDone();
-      turnEnded();
+      active -= turnUnits;
+      turnUnits = 0;
       if (open) { open = false; openWebSockets--; }
       drainHooks.delete(socket);
     };
@@ -230,15 +236,20 @@ export function createRouter(deps: RouterDeps): RouterServer {
     const slot: WsConnectionSlot = {
       handshakeDone,
       draining: () => draining,
-      bridged: (onDrain) => {
+      onDrain: (hook) => {
         if (!open) return;
-        drainHooks.set(socket, onDrain);
-        if (draining) onDrain();
+        drainHooks.set(socket, hook);
+        if (draining) hook(drainTurnsCut);
       },
-      // A running turn is in-flight work; it cannot be refused mid-connection, and
-      // each connection runs at most one, so the connection limit bounds turns.
-      turnStarted: () => { if (open && !turn) { turn = true; active++; } },
-      turnEnded,
+      // Each running turn shares the active request limit with HTTP requests, so
+      // busy WebSockets cannot starve HTTP; the proxy closes with 1013 when refused.
+      turnStarted: () => {
+        if (!open || active >= limits.maxActiveRequests) return false;
+        turnUnits++;
+        active++;
+        return true;
+      },
+      turnEnded: () => { if (turnUnits > 0) { turnUnits--; active--; } },
       release,
     };
     return { ok: true, slot };
@@ -273,7 +284,16 @@ export function createRouter(deps: RouterDeps): RouterServer {
   };
   const drainUpgrades = (): Promise<void> => {
     draining = true;
-    for (const onDrain of [...drainHooks.values()]) onDrain();
+    // Pending handshakes are refused with 503 at once; idle connections close now and
+    // busy ones after their running turns, or when the drain deadline cuts those.
+    for (const hook of [...drainHooks.values()]) hook(drainTurnsCut);
+    if (!drainDeadline && !drainTurnsCut) {
+      drainDeadline = setTimeout(() => {
+        drainTurnsCut = true;
+        for (const hook of [...drainHooks.values()]) hook(true);
+      }, limits.webSocketDrainTimeoutMs);
+      drainDeadline.unref();
+    }
     if (upgradeSockets.size === 0) return Promise.resolve();
     return new Promise<void>((resolve) => {
       const done = () => { upgradesClosedWaiters.delete(done); resolve(); };
