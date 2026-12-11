@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import { connect, type AddressInfo } from "node:net";
+import { join } from "node:path";
 import type { Duplex } from "node:stream";
 import { after, describe, test } from "node:test";
 import { zstdDecompressSync } from "node:zlib";
@@ -10,11 +12,14 @@ import { credentialReaderFor } from "../src/credentials.ts";
 import { generateGatewayToken, hashGatewayToken } from "../src/gateway-auth.ts";
 import type { RenewalHelper } from "../src/helpers.ts";
 import { Metrics } from "../src/metrics.ts";
+import { ownerRequest } from "../src/owner.ts";
 import { startPublic } from "../src/public.ts";
+import { startRouter } from "../src/runtime.ts";
 import { createRouter, type RouterDeps } from "../src/server.ts";
+import { StateStore, writePrivateJson } from "../src/state.ts";
 import { DEFAULT_LIMITS, type AccountConfig, type GatewayClientRecord, type Limits } from "../src/types.ts";
 import { wsAcceptKey } from "../src/ws-proxy.ts";
-import { captureLogs, fakeJwt, listen, mockUpstream, tempDir, waitFor, writeCodexAuth } from "./support.ts";
+import { captureLogs, fakeJwt, FIXTURES, listen, mockUpstream, tempDir, waitFor, writeCodexAuth } from "./support.ts";
 
 const nowSeconds = () => Math.floor(Date.now() / 1000);
 const closers: (() => Promise<void> | void)[] = [];
@@ -75,6 +80,14 @@ class WsTestEndpoint {
     this.socket.write(encodeWsFrame(0x1, Buffer.from(text, "utf8"), this.sendMasked, true));
   }
 
+  sendBinary(payload: Buffer): void {
+    this.socket.write(encodeWsFrame(0x2, payload, this.sendMasked, true));
+  }
+
+  sendRawFrame(opcode: number, payload: Buffer, fin = true): void {
+    this.socket.write(encodeWsFrame(opcode, payload, this.sendMasked, fin));
+  }
+
   sendFragmentedText(parts: string[], interleavePing?: Buffer): void {
     parts.forEach((part, idx) => {
       const opcode = idx === 0 ? 0x1 : 0x0;
@@ -90,9 +103,15 @@ class WsTestEndpoint {
     this.socket.write(encodeWsFrame(0x9, payload, this.sendMasked, true));
   }
 
-  sendClose(code = 1000): void {
-    const p = Buffer.alloc(2);
+  sendPong(payload: Buffer): void {
+    this.socket.write(encodeWsFrame(0xa, payload, this.sendMasked, true));
+  }
+
+  sendClose(code = 1000, reason = ""): void {
+    const r = Buffer.from(reason, "utf8");
+    const p = Buffer.alloc(2 + r.length);
     p.writeUInt16BE(code, 0);
+    r.copy(p, 2);
     this.socket.write(encodeWsFrame(0x8, p, this.sendMasked, true));
   }
 
@@ -255,6 +274,8 @@ async function codexHarness(
     poolId?: string;
     extraAccount?: boolean;
     sessionAccount?: RouterDeps["sessionAccount"];
+    pinnedSessionAccount?: RouterDeps["pinnedSessionAccount"];
+    poolHasMember?: RouterDeps["poolHasMember"];
     providerEnabled?: RouterDeps["providerEnabled"];
     onProviderResponse?: RouterDeps["onProviderResponse"];
     onCyberAccessResponse?: RouterDeps["onCyberAccessResponse"];
@@ -307,6 +328,8 @@ async function codexHarness(
     clients: () => clients,
     coordinators,
     ...(options.sessionAccount ? { sessionAccount: options.sessionAccount } : {}),
+    ...(options.pinnedSessionAccount ? { pinnedSessionAccount: options.pinnedSessionAccount } : {}),
+    ...(options.poolHasMember ? { poolHasMember: options.poolHasMember } : {}),
     ...(options.providerEnabled ? { providerEnabled: options.providerEnabled } : {}),
     ...(options.onProviderResponse ? { onProviderResponse: options.onProviderResponse } : {}),
     ...(options.onCyberAccessResponse ? { onCyberAccessResponse: options.onCyberAccessResponse } : {}),
@@ -355,13 +378,14 @@ describe("large HTTP body limits and 413 observability", () => {
     assert.equal(recorded.bytesUp, bigPayload.length);
   });
 
-  test("413 rejections are recorded in Metrics when account is known without touching upstream", async () => {
+  test("413 rejections record 0 bytes for declared-length, actual received bytes for chunked, and support pinned pool sessions", async () => {
     captureLogs();
     const upstream = await mockUpstream((_req, res) => res.end("{}"));
     const metrics = new Metrics();
     closers.push(() => metrics.close());
-    const h = await codexHarness(upstream.origin, { limits: { maxBodyBytes: 1024 }, observer: metrics });
+    const h = await codexHarness(upstream.origin, { limits: { maxBodyBytes: 1024, maxTotalBodyBytes: 1500 }, observer: metrics });
 
+    // 1. Declared-length 413 -> bytesUp === 0 (never read into memory)
     const res = await fetch(`${h.origin}/codex/responses`, {
       method: "POST",
       headers: { authorization: `Bearer ${h.token}`, "content-type": "application/json", "session-id": "01a26633-7c46-7b13-8448-1b726fa25533" },
@@ -370,12 +394,121 @@ describe("large HTTP body limits and 413 observability", () => {
     assert.equal(res.status, 413);
     assert.equal(upstream.requests.length, 0);
     await waitFor(() => metrics.recentRequests().length === 1);
-    const entry = metrics.recentRequests()[0]!;
-    assert.equal(entry.status, 413);
-    assert.equal(entry.outcome, "error");
-    assert.equal(entry.accountId, "codex-a");
-    assert.equal(entry.sessionId, "01a26633-7c46-7b13-8448-1b726fa25533");
-    assert.ok(entry.bytesUp > 4096);
+    const declaredEntry = metrics.recentRequests()[0]!;
+    assert.equal(declaredEntry.status, 413);
+    assert.equal(declaredEntry.outcome, "error");
+    assert.equal(declaredEntry.accountId, "codex-a");
+    assert.equal(declaredEntry.sessionId, "01a26633-7c46-7b13-8448-1b726fa25533");
+    assert.equal(declaredEntry.bytesUp, 0);
+
+    // 2. Chunked 413 -> bytesUp records actual received bytes (> maxBodyBytes) and immediately releases buffer budget
+    const chunkedStatus = await new Promise<number>((resolve, reject) => {
+      const u = new URL(h.origin);
+      const req = http.request({
+        hostname: u.hostname,
+        port: u.port,
+        path: "/codex/responses",
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.token}`,
+          "content-type": "application/json",
+          "transfer-encoding": "chunked",
+          "session-id": "01a26633-7c46-7b13-8448-1b726fa25544",
+        },
+      }, (r) => { r.resume(); r.on("end", () => resolve(r.statusCode ?? 0)); });
+      req.on("error", () => {});
+      req.write("a".repeat(600));
+      req.write("b".repeat(700)); // crosses 1024 at 1300 bytes
+      req.end();
+    });
+    assert.equal(chunkedStatus, 413);
+    assert.equal(upstream.requests.length, 0);
+    await waitFor(() => metrics.recentRequests().length === 2);
+    const chunkedEntry = metrics.recentRequests()[0]!;
+    assert.equal(chunkedEntry.status, 413);
+    assert.equal(chunkedEntry.outcome, "error");
+    assert.ok(chunkedEntry.bytesUp >= 1300, `expected chunked bytesUp >= 1300, got ${chunkedEntry.bytesUp}`);
+
+    // Verify chunked 413 released its aggregate byte budget immediately: a subsequent 1000-byte request succeeds.
+    const okRes = await fetch(`${h.origin}/codex/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", data: "y".repeat(900) }),
+    });
+    assert.equal(okRes.status, 200);
+
+    // 3. Pooled 413 when a session pin already identifies the account
+    let sessionCalls = 0;
+    const poolMetrics = new Metrics();
+    closers.push(() => poolMetrics.close());
+    const hp = await codexHarness(upstream.origin, {
+      poolId: "pool-413",
+      extraAccount: true,
+      limits: { maxBodyBytes: 1024 },
+      observer: poolMetrics,
+      pinnedSessionAccount: ({ sessionId }) => sessionId === "01a26633-7c46-7b13-8448-1b726fa25599" ? "codex-b" : undefined,
+      sessionAccount: async () => { sessionCalls++; return "codex-a"; },
+    });
+    const pooled413 = await fetch(`${hp.origin}/codex/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${hp.token}`, "content-type": "application/json", "session-id": "01a26633-7c46-7b13-8448-1b726fa25599" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", data: "z".repeat(4096) }),
+    });
+    assert.equal(pooled413.status, 413);
+    assert.equal(sessionCalls, 0);
+    await waitFor(() => poolMetrics.recentRequests().length === 1);
+    const pooledEntry = poolMetrics.recentRequests()[0]!;
+    assert.equal(pooledEntry.status, 413);
+    assert.equal(pooledEntry.accountId, "codex-b");
+    assert.equal(pooledEntry.poolId, "pool-413");
+    assert.equal(pooledEntry.bytesUp, 0);
+  });
+
+  test("aggregate in-flight HTTP upload buffer budget enforces 503 + retry-after and releases in finally", async () => {
+    captureLogs();
+    let releaseFirst!: () => void;
+    let firstArrived!: () => void;
+    const firstReached = new Promise<void>((r) => { firstArrived = r; });
+    const upstream = await mockUpstream((_req, res) => {
+      if (!releaseFirst) {
+        firstArrived();
+        new Promise<void>((r) => { releaseFirst = r; }).then(() => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end("{}");
+        });
+      } else {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+      }
+    });
+    const h = await codexHarness(upstream.origin, { limits: { maxBodyBytes: 4096, maxTotalBodyBytes: 5000 } });
+
+    const req1 = fetch(`${h.origin}/codex/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", data: "a".repeat(3800) }),
+    });
+    await firstReached;
+
+    // Second concurrent upload would exceed maxTotalBodyBytes (3800 + 2500 > 5000) -> 503 + retry-after: 1
+    const req2 = await fetch(`${h.origin}/codex/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", data: "b".repeat(2500) }),
+    });
+    assert.equal(req2.status, 503);
+    assert.equal(req2.headers.get("retry-after"), "1");
+    assert.equal(upstream.requests.length, 1);
+
+    // Release first request -> budget freed -> next 3800-byte upload succeeds
+    releaseFirst();
+    assert.equal((await req1).status, 200);
+    const req3 = await fetch(`${h.origin}/codex/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", data: "c".repeat(3800) }),
+    });
+    assert.equal(req3.status, 200);
   });
 });
 
@@ -689,5 +822,506 @@ describe("Codex WebSocket proxy", () => {
     assert.equal(reply.response.id, "pub_1");
     ok.ws!.socket.destroy();
     await waitFor(() => h.router.activeRequests() === 0);
+  });
+
+  test("malformed upgrade and HTTP targets (e.g. //[::1) return 400 without crashing the server", async () => {
+    captureLogs();
+    const upstream = await mockWsUpstream((req, socket, head) => { acceptUpstreamWs(req, socket, head); });
+    const h = await codexHarness(upstream.origin);
+    const { port } = new URL(h.origin);
+
+    const sendRaw = (rawReq: string) => new Promise<string>((resolve) => {
+      const sock = connect(Number(port), "127.0.0.1", () => sock.write(rawReq));
+      let data = "";
+      sock.on("data", (chunk) => { data += chunk.toString("utf8"); });
+      sock.on("end", () => resolve(data));
+    });
+
+    const key = randomBytes(16).toString("base64");
+    for (const target of ["//[::1", "//[::1/codex/responses", "http://evil.example/codex/responses"]) {
+      const reply = await sendRaw(
+        `GET ${target} HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: ${key}\r\nauthorization: Bearer ${h.token}\r\n\r\n`,
+      );
+      assert.match(reply, /^HTTP\/1\.1 400/, `target ${target}`);
+    }
+    const badHttp = await sendRaw(
+      `POST //[::1 HTTP/1.1\r\nhost: 127.0.0.1\r\nauthorization: Bearer ${h.token}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}`,
+    );
+    assert.match(badHttp, /^HTTP\/1\.1 400/);
+    assert.equal(upstream.upgrades.length, 0);
+
+    // Server stays healthy after malformed targets.
+    const good = await connectWs(h.origin, "/codex/responses", { authorization: `Bearer ${h.token}` });
+    assert.equal(good.status, 101);
+    good.ws!.socket.destroy();
+    await waitFor(() => h.router.activeRequests() === 0);
+  });
+
+  test("per-turn authorization blocks binary frames (1008 after revocation, 1003 while active) and pool member removal", async () => {
+    captureLogs();
+    let upstreamDataFrames = 0;
+    const upstream = await mockWsUpstream((req, socket, head) => {
+      const ws = acceptUpstreamWs(req, socket, head);
+      (async () => {
+        for (let i = 0; i < 4; i++) {
+          const msg = await ws.nextMessage(i, 3_000);
+          upstreamDataFrames++;
+          ws.sendText(JSON.stringify({ type: "response.completed", response: { id: `r${i}`, model: "gpt-6.2-sol", usage: { input_tokens: 5, output_tokens: 2 } } }));
+          void msg;
+        }
+      })().catch(() => {});
+    });
+
+    // 1. Authorized binary frame -> 1003; revoked binary frame -> 1008
+    const h = await codexHarness(upstream.origin);
+    const cBin = await connectWs(h.origin, "/codex/responses", { authorization: `Bearer ${h.token}` });
+    assert.equal(cBin.status, 101);
+    cBin.ws!.sendBinary(Buffer.from("binary-data"));
+    await waitFor(() => cBin.ws!.closed);
+    assert.equal(cBin.ws!.closeCode, 1003);
+    assert.equal(upstreamDataFrames, 0);
+    await waitFor(() => h.router.activeRequests() === 0);
+
+    const cRev = await connectWs(h.origin, "/codex/responses", { authorization: `Bearer ${h.token}` });
+    assert.equal(cRev.status, 101);
+    cRev.ws!.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol" }));
+    await cRev.ws!.nextMessage(0);
+    assert.equal(upstreamDataFrames, 1);
+    h.clients[0]!.revokedAt = new Date().toISOString();
+    cRev.ws!.sendBinary(Buffer.from("binary-after-revoke"));
+    await waitFor(() => cRev.ws!.closed);
+    assert.equal(cRev.ws!.closeCode, 1008);
+    assert.equal(upstreamDataFrames, 1, "binary frame after revocation never reached upstream");
+    await waitFor(() => h.router.activeRequests() === 0);
+
+    // 2. Pool member removal mid-session -> 1008 even though client still holds the pool grant
+    let memberInPool = true;
+    const hp = await codexHarness(upstream.origin, {
+      poolId: "pool-live",
+      extraAccount: true,
+      sessionAccount: async () => "codex-b",
+      poolHasMember: (poolId, _provider, acct) => poolId === "pool-live" && acct === "codex-b" && memberInPool,
+    });
+    const cp = await connectWs(hp.origin, "/codex/responses", {
+      authorization: `Bearer ${hp.token}`,
+      "session-id": "01a266a4-7908-7412-9b11-7c5558f73d11",
+      "x-codex-turn-metadata": JSON.stringify({ model: "gpt-6.2-sol" }),
+    });
+    assert.equal(cp.status, 101);
+    cp.ws!.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol" }));
+    await cp.ws!.nextMessage(0);
+    assert.equal(upstreamDataFrames, 2);
+
+    memberInPool = false;
+    cp.ws!.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol", turn: 2 }));
+    await waitFor(() => cp.ws!.closed);
+    assert.equal(cp.ws!.closeCode, 1008);
+    assert.equal(upstreamDataFrames, 2, "turn after pool member removal never reached upstream");
+    await waitFor(() => hp.router.activeRequests() === 0);
+  });
+
+  test("forced shutdown destroys open loopback WebSockets immediately", { skip: process.platform === "win32" }, async () => {
+    captureLogs();
+    const upstream = await mockWsUpstream((req, socket, head) => { acceptUpstreamWs(req, socket, head); });
+    const store = new StateStore(tempDir("ws-shutdown-"));
+    store.init();
+    const home = join(store.dir, "profiles", "codex-a");
+    mkdirSync(home, { recursive: true });
+    writeCodexAuth(home, fakeJwt(nowSeconds() + 3600, "codex-a"), "acct-a");
+    store.saveAccounts([{ id: "codex-a", provider: "codex", home }]);
+    const token = generateGatewayToken();
+    store.saveClients([{ id: "c1", name: "ws-client", tokenSha256: hashGatewayToken(token), createdAt: "", accounts: { codex: "codex-a" } }]);
+    writePrivateJson(store.configPath, { listen: { host: "127.0.0.1", port: 0 }, upstreams: { codex: upstream.origin } });
+
+    const running = await startRouter(
+      store,
+      { codexCommand: process.execPath, codexArgs: [join(FIXTURES, "fake-codex-quotas.ts"), "ok"] },
+      { eventLog: false },
+    );
+    const conn = await connectWs(running.origin, "/codex/responses", { authorization: `Bearer ${token}` });
+    assert.equal(conn.status, 101);
+    assert.equal(running.activeRequests(), 1);
+
+    const t0 = Date.now();
+    await running.close(true);
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 2000, `forced shutdown should finish promptly, took ${elapsed}ms`);
+    await waitFor(() => conn.ws!.closed);
+    assert.equal(running.activeRequests(), 0);
+  });
+
+  test("pending upgrade disconnects before pool/dial finish and refused 3xx redirects destroy upstream sockets", async () => {
+    captureLogs();
+    let redirectSocketClosed = false;
+    const upstream = await mockWsUpstream((_req, socket) => {
+      socket.resume();
+      socket.once("end", () => { redirectSocketClosed = true; socket.end(); });
+      socket.once("close", () => { redirectSocketClosed = true; });
+      // Send 302 with large unfulfilled body and do NOT close socket — router must destroy it.
+      socket.write("HTTP/1.1 302 Found\r\nlocation: https://evil.example/ws\r\ncontent-length: 100000\r\n\r\n");
+    });
+
+    // 1. Refused 3xx destroys upstream socket immediately
+    const h1 = await codexHarness(upstream.origin);
+    const r302 = await connectWs(h1.origin, "/codex/responses", { authorization: `Bearer ${h1.token}` });
+    assert.equal(r302.status, 502);
+    await waitFor(() => redirectSocketClosed);
+    assert.equal(h1.router.activeRequests(), 0);
+
+    // 2. Client TCP FIN ("end") during pending sessionAccount -> never dials upstream and releases active count
+    let releasePool!: () => void;
+    let poolEntered!: () => void;
+    const entered = new Promise<void>((r) => { poolEntered = r; });
+    const h2 = await codexHarness(upstream.origin, {
+      poolId: "pool-slow",
+      sessionAccount: async () => {
+        poolEntered();
+        await new Promise<void>((r) => { releasePool = r; });
+        return "codex-a";
+      },
+    });
+    const upgradesBefore = upstream.upgrades.length;
+    const { port } = new URL(h2.origin);
+    const key = randomBytes(16).toString("base64");
+    const rawClient = connect(Number(port), "127.0.0.1", () => {
+      rawClient.write(
+        `GET /codex/responses HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: ${key}\r\nauthorization: Bearer ${h2.token}\r\nx-codex-turn-metadata: {"model":"gpt-6.2-sol"}\r\n\r\n`,
+      );
+    });
+    await entered;
+    rawClient.end(); // half-close TCP FIN without destroy()
+    await new Promise((r) => setTimeout(r, 25));
+    releasePool();
+    await waitFor(() => h2.router.activeRequests() === 0);
+    rawClient.destroy();
+    assert.equal(upstream.upgrades.length, upgradesBefore, "abandoned pending upgrade never dialed upstream");
+  });
+
+  test("upstream 101 with unsolicited extensions or unoffered subprotocol fails 502 and destroys upstream socket", async () => {
+    captureLogs();
+    let mode: "ext" | "proto" | "okProto" = "ext";
+    let upstreamDestroyed = false;
+    const upstream = await mockWsUpstream((req, socket, head) => {
+      upstreamDestroyed = false;
+      socket.once("end", () => { upstreamDestroyed = true; socket.end(); });
+      socket.once("close", () => { upstreamDestroyed = true; });
+      if (mode === "ext") {
+        acceptUpstreamWs(req, socket, head, { "Sec-WebSocket-Extensions": "permessage-deflate" });
+      } else if (mode === "proto") {
+        acceptUpstreamWs(req, socket, head, { "Sec-WebSocket-Protocol": "unoffered-proto" });
+      } else {
+        acceptUpstreamWs(req, socket, head, { "Sec-WebSocket-Protocol": "codex-v1" });
+      }
+    });
+    const h = await codexHarness(upstream.origin);
+
+    mode = "ext";
+    const rExt = await connectWs(h.origin, "/codex/responses", { authorization: `Bearer ${h.token}` });
+    assert.equal(rExt.status, 502);
+    await waitFor(() => upstreamDestroyed);
+
+    mode = "proto";
+    const rProto = await connectWs(h.origin, "/codex/responses", { authorization: `Bearer ${h.token}` });
+    assert.equal(rProto.status, 502);
+    await waitFor(() => upstreamDestroyed);
+
+    const rProtoMismatch = await connectWs(h.origin, "/codex/responses", {
+      authorization: `Bearer ${h.token}`,
+      "sec-websocket-protocol": "codex-v1",
+    });
+    assert.equal(rProtoMismatch.status, 502);
+    await waitFor(() => upstreamDestroyed);
+
+    mode = "okProto";
+    const rOk = await connectWs(h.origin, "/codex/responses", {
+      authorization: `Bearer ${h.token}`,
+      "sec-websocket-protocol": "codex-v1, codex-v2",
+    });
+    assert.equal(rOk.status, 101);
+    assert.equal(rOk.headers["sec-websocket-protocol"], "codex-v1");
+    rOk.ws!.socket.destroy();
+    await waitFor(() => h.router.activeRequests() === 0);
+  });
+
+  test("RFC 6455 frame validation rejects non-minimal lengths, MSB bit 63, invalid close payloads, and invalid UTF-8", async () => {
+    captureLogs();
+    const upstream = await mockWsUpstream((req, socket, head) => { acceptUpstreamWs(req, socket, head); });
+    const h = await codexHarness(upstream.origin);
+
+    const sendBadAndExpectClose = async (rawBytes: Buffer, expectedCode: number, label: string) => {
+      const conn = await connectWs(h.origin, "/codex/responses", { authorization: `Bearer ${h.token}` });
+      assert.equal(conn.status, 101, label);
+      conn.ws!.socket.write(rawBytes);
+      await waitFor(() => conn.ws!.closed);
+      assert.equal(conn.ws!.closeCode, expectedCode, label);
+      await waitFor(() => h.router.activeRequests() === 0);
+    };
+
+    const mask = Buffer.from([0x11, 0x22, 0x33, 0x44]);
+    const maskPayload = (plain: Buffer) => {
+      const out = Buffer.allocUnsafe(plain.length);
+      for (let i = 0; i < plain.length; i++) out[i] = plain[i]! ^ mask[i & 3]!;
+      return out;
+    };
+
+    // 1. Non-minimal 126 length (len = 10 encoded with 126) -> 1002
+    {
+      const hdr = Buffer.alloc(2 + 2 + 4);
+      hdr[0] = 0x81; hdr[1] = 0x80 | 126; hdr.writeUInt16BE(10, 2); mask.copy(hdr, 4);
+      await sendBadAndExpectClose(Buffer.concat([hdr, maskPayload(Buffer.alloc(10, 0x61))]), 1002, "non-minimal 126");
+    }
+
+    // 2. Non-minimal 127 length (len = 1000 encoded with 127) -> 1002
+    {
+      const hdr = Buffer.alloc(2 + 8 + 4);
+      hdr[0] = 0x81; hdr[1] = 0x80 | 127; hdr.writeBigUInt64BE(1000n, 2); mask.copy(hdr, 10);
+      await sendBadAndExpectClose(hdr, 1002, "non-minimal 127");
+    }
+
+    // 3. 127 length with MSB (bit 63) set -> 1002 (NOT 1009!)
+    {
+      const hdr = Buffer.alloc(2 + 8 + 4);
+      hdr[0] = 0x81; hdr[1] = 0x80 | 127; hdr.writeBigUInt64BE(0x8000000000000000n, 2); mask.copy(hdr, 10);
+      await sendBadAndExpectClose(hdr, 1002, "127 MSB set");
+    }
+
+    // 4. Close frame with 1-byte payload -> 1002
+    await sendBadAndExpectClose(encodeWsFrame(0x8, Buffer.from([0x03]), true, true), 1002, "1-byte close");
+
+    // 5. Close frames with forbidden wire codes -> 1002
+    for (const badCode of [999, 1004, 1005, 1006, 1015, 2999, 5000]) {
+      const p = Buffer.alloc(2);
+      p.writeUInt16BE(badCode, 0);
+      await sendBadAndExpectClose(encodeWsFrame(0x8, p, true, true), 1002, `forbidden close code ${badCode}`);
+    }
+
+    // 6. Close frame with invalid UTF-8 reason -> 1007
+    {
+      const p = Buffer.from([0x03, 0xe8, 0xff, 0xfe]); // code 1000 + invalid UTF-8
+      await sendBadAndExpectClose(encodeWsFrame(0x8, p, true, true), 1007, "invalid UTF-8 close reason");
+    }
+
+    // 7. Text frame with invalid UTF-8 -> 1007
+    await sendBadAndExpectClose(encodeWsFrame(0x1, Buffer.from([0x68, 0x69, 0xc3, 0x28]), true, true), 1007, "invalid UTF-8 text");
+
+    // 8. Truncated multibyte UTF-8 split across fragments -> 1007 on final fragment
+    {
+      const f1 = encodeWsFrame(0x1, Buffer.from([0xe4, 0xb8]), true, false); // first 2 bytes of 3-byte char
+      const f2 = encodeWsFrame(0x0, Buffer.alloc(0), true, true); // empty fin terminates incomplete sequence
+      await sendBadAndExpectClose(Buffer.concat([f1, f2]), 1007, "truncated UTF-8 across fragments");
+    }
+  });
+
+  test("two-sided Close handshake stops post-Close data frames, relays Ping/Pong, and drains upstream Close + TCP FIN", async () => {
+    captureLogs();
+    const upstreamMessages: string[] = [];
+    let upstreamCloseReceived = false;
+    const upstream = await mockWsUpstream((req, socket, head) => {
+      const ws = acceptUpstreamWs(req, socket, head);
+      // Reply to Ping with Pong, and reply to Close with Close
+      const poll = setInterval(() => {
+        for (const ctrl of ws.controlFrames.splice(0)) {
+          if (ctrl.opcode === 0x9) ws.sendPong(ctrl.payload);
+          if (ctrl.opcode === 0x8) {
+            upstreamCloseReceived = true;
+            ws.sendClose(1000, "bye");
+            ws.socket.end();
+            clearInterval(poll);
+          }
+        }
+      }, 10);
+      ws.socket.once("close", () => clearInterval(poll));
+      ws.nextMessage(0, 1000).then((m) => upstreamMessages.push(m.payload.toString("utf8"))).catch(() => {});
+    });
+    const h = await codexHarness(upstream.origin);
+    const conn = await connectWs(h.origin, "/codex/responses", { authorization: `Bearer ${h.token}` });
+    assert.equal(conn.status, 101);
+    const client = conn.ws!;
+
+    // 1. Ping/Pong relay
+    client.sendPing(Buffer.from("hello-ping"));
+    await waitFor(() => client.controlFrames.some((f) => f.opcode === 0xa));
+    const pong = client.controlFrames.find((f) => f.opcode === 0xa)!;
+    assert.equal(pong.payload.toString("utf8"), "hello-ping");
+
+    // 2. Two-sided Close: send Close followed immediately by a trailing data frame (must NOT be forwarded!)
+    const t0 = Date.now();
+    client.sendClose(1000, "done");
+    client.sendText('{"type":"response.create","model":"should-not-forward"}');
+    await waitFor(() => client.closed);
+    assert.equal(upstreamCloseReceived, true);
+    assert.equal(client.closeCode, 1000);
+    assert.equal(upstreamMessages.length, 0, "data frames after Close must not be forwarded");
+    assert.ok(Date.now() - t0 < 1000, "two-sided Close completed without waiting for CLOSE_GRACE_MS");
+    await waitFor(() => h.router.activeRequests() === 0);
+  });
+
+  test("unpinned pool WS without a model hint is refused with 501; after HTTP Turn 1 pin, Turn 2 WS uses pinned account and pool removal revokes Turn 3", { skip: process.platform === "win32" }, async () => {
+    captureLogs();
+    const seenHttpAccounts: string[] = [];
+    const seenWsAccounts: string[] = [];
+    const upstream = http.createServer((req, res) => {
+      const acct = String(req.headers["chatgpt-account-id"] ?? "");
+      if (req.url?.startsWith("/backend-api/codex/models")) {
+        res.writeHead(200, { "content-type": "application/json" });
+        // Only acct-b advertises gpt-6.2-sol, so model-aware admission MUST pick codex-b (never blindly member[0] codex-a!).
+        const models = acct === "acct-b" ? [{ slug: "gpt-6.2-sol", display_name: "Sol" }] : [{ slug: "other-model", display_name: "Other" }];
+        res.end(JSON.stringify({ models }));
+        return;
+      }
+      seenHttpAccounts.push(acct);
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "resp_http_1", model: "gpt-6.2-sol", usage: { input_tokens: 10, output_tokens: 5 } }));
+      });
+    });
+    const wsSockets = new Set<Duplex>();
+    upstream.on("upgrade", (req, socket, head) => {
+      wsSockets.add(socket);
+      socket.once("close", () => wsSockets.delete(socket));
+      seenWsAccounts.push(String(req.headers["chatgpt-account-id"] ?? ""));
+      const ws = acceptUpstreamWs(req, socket, head);
+      (async () => {
+        for (let i = 0; i < 3; i++) {
+          await ws.nextMessage(i, 3_000);
+          ws.sendText(JSON.stringify({ type: "response.completed", response: { id: `ws_${i}`, model: "gpt-6.2-sol", usage: { input_tokens: 5, output_tokens: 2 } } }));
+        }
+      })().catch(() => {});
+    });
+    const upstreamOrigin = await listen(upstream);
+    closers.push(() => { for (const s of wsSockets) s.destroy(); });
+
+    const store = new StateStore(tempDir("ws-pool-"));
+    store.init();
+    const homeA = join(store.dir, "profiles", "codex-a");
+    const homeB = join(store.dir, "profiles", "codex-b");
+    mkdirSync(homeA, { recursive: true });
+    mkdirSync(homeB, { recursive: true });
+    writeCodexAuth(homeA, fakeJwt(nowSeconds() + 3600, "renewed"), "acct-a");
+    writeCodexAuth(homeB, fakeJwt(nowSeconds() + 3600, "renewed"), "acct-b");
+    store.saveAccounts([
+      { id: "codex-a", provider: "codex", home: homeA },
+      { id: "codex-b", provider: "codex", home: homeB },
+    ]);
+    writePrivateJson(store.configPath, { listen: { host: "127.0.0.1", port: 0 }, upstreams: { codex: upstreamOrigin } });
+
+    const running = await startRouter(
+      store,
+      { codexCommand: process.execPath, codexArgs: [join(FIXTURES, "fake-codex-quotas.ts"), "auth-file"] },
+      { eventLog: false },
+    );
+    closers.push(() => running.close(true));
+
+    const poolId = randomUUID();
+    await ownerRequest(store, "pools/save", {
+      id: poolId, name: "codex-pool", revision: 0, provider: "codex", policy: "most-remaining", accountIds: ["codex-a", "codex-b"],
+    });
+    const token = generateGatewayToken();
+    store.saveClients([{ id: "pool-client", name: "codex-cli", tokenSha256: hashGatewayToken(token), createdAt: "", accounts: {}, pools: { codex: poolId } }]);
+
+    const sid = "01a266a4-7908-7412-9b11-7c5558f73d99";
+
+    // 1. Fresh unpinned pool WS without model hint -> 501 (cannot bypass model-aware admission!)
+    const unpinnedNoSession = await connectWs(running.origin, "/codex/responses", { authorization: `Bearer ${token}` });
+    assert.equal(unpinnedNoSession.status, 501);
+    const unpinnedWithSession = await connectWs(running.origin, "/codex/responses", { authorization: `Bearer ${token}`, "session-id": sid });
+    assert.equal(unpinnedWithSession.status, 501);
+    assert.equal(seenWsAccounts.length, 0);
+
+    // 2. Turn 1 over HTTP POST with model -> picks codex-b (only member with gpt-6.2-sol) and saves session pin
+    const turn1 = await fetch(`${running.origin}/codex/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "session-id": sid },
+      body: JSON.stringify({ model: "gpt-6.2-sol", input: [] }),
+    });
+    assert.equal(turn1.status, 200);
+    assert.deepEqual(seenHttpAccounts, ["acct-b"]);
+
+    // 3. Turn 2 over WS with same session-id and NO model header -> succeeds 101 on pinned codex-b!
+    const turn2Ws = await connectWs(running.origin, "/codex/responses", { authorization: `Bearer ${token}`, "session-id": sid });
+    assert.equal(turn2Ws.status, 101);
+    assert.deepEqual(seenWsAccounts, ["acct-b"]);
+    turn2Ws.ws!.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol" }));
+    await turn2Ws.ws!.nextMessage(0);
+
+    // 4. Remove codex-b from pool mid-session -> Turn 3 over the open WS is refused with 1008!
+    await ownerRequest(store, "pools/save", {
+      id: poolId, name: "codex-pool", revision: 1, provider: "codex", policy: "most-remaining", accountIds: ["codex-a"],
+    });
+    turn2Ws.ws!.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol", turn: 3 }));
+    await waitFor(() => turn2Ws.ws!.closed);
+    assert.equal(turn2Ws.ws!.closeCode, 1008);
+    await waitFor(() => running.activeRequests() === 0);
+  });
+
+  test("WS turn metrics record non-200 on EOF/idle-timeout and trigger onProviderResponse on in-band 429", async () => {
+    captureLogs();
+    let mode: "eof" | "idle" | "inband429" = "inband429";
+    const upstream = await mockWsUpstream((req, socket, head) => {
+      const ws = acceptUpstreamWs(req, socket, head);
+      (async () => {
+        await ws.nextMessage(0, 3_000);
+        if (mode === "inband429") {
+          ws.sendText(JSON.stringify({ type: "error", status: 429, retry_after: 45, error: { code: "rate_limit_exceeded", message: "quota reached" } }));
+          await ws.nextMessage(1, 3_000);
+          ws.sendText(JSON.stringify({ type: "response.failed", response: { id: "rf", error: { code: "rate_limit_exceeded" } } }));
+        }
+        // For "eof" and "idle", never send a final event.
+      })().catch(() => {});
+    });
+
+    const metrics = new Metrics();
+    closers.push(() => metrics.close());
+    const providerResponses: { status: number; retryAfter?: string | undefined }[] = [];
+    const h = await codexHarness(upstream.origin, {
+      limits: { streamIdleTimeoutMs: 120 },
+      observer: metrics,
+      onProviderResponse: (_acct, status, retryAfter) => providerResponses.push({ status, retryAfter }),
+    });
+
+    // 1. In-band 429 (both `error` and `response.failed`)
+    mode = "inband429";
+    const c429 = await connectWs(h.origin, "/codex/responses", { authorization: `Bearer ${h.token}` });
+    assert.equal(c429.status, 101);
+    c429.ws!.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol" }));
+    await c429.ws!.nextMessage(0);
+    c429.ws!.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol" }));
+    await c429.ws!.nextMessage(1);
+    c429.ws!.socket.destroy();
+    await waitFor(() => h.router.activeRequests() === 0);
+
+    assert.deepEqual(providerResponses, [
+      { status: 101, retryAfter: undefined },
+      { status: 429, retryAfter: "45" },
+      { status: 429, retryAfter: undefined },
+    ]);
+    assert.equal(metrics.recentRequests()[0]!.status, 429);
+    assert.equal(metrics.recentRequests()[0]!.outcome, "error");
+    assert.equal(metrics.recentRequests()[1]!.status, 429);
+    assert.equal(metrics.recentRequests()[1]!.outcome, "error");
+
+    // 2. Client EOF mid-turn -> status 499, outcome "client_closed" (never 200)
+    mode = "eof";
+    const cEof = await connectWs(h.origin, "/codex/responses", { authorization: `Bearer ${h.token}` });
+    assert.equal(cEof.status, 101);
+    cEof.ws!.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol" }));
+    await new Promise((r) => setTimeout(r, 25));
+    cEof.ws!.socket.destroy();
+    await waitFor(() => h.router.activeRequests() === 0);
+    const eofEntry = metrics.recentRequests()[0]!;
+    assert.equal(eofEntry.status, 499);
+    assert.equal(eofEntry.outcome, "client_closed");
+
+    // 3. Idle timeout mid-turn -> status 504, outcome "error" (never 200)
+    mode = "idle";
+    const cIdle = await connectWs(h.origin, "/codex/responses", { authorization: `Bearer ${h.token}` });
+    assert.equal(cIdle.status, 101);
+    cIdle.ws!.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol" }));
+    await waitFor(() => cIdle.ws!.closed);
+    await waitFor(() => h.router.activeRequests() === 0);
+    const idleEntry = metrics.recentRequests()[0]!;
+    assert.equal(idleEntry.status, 504);
+    assert.equal(idleEntry.outcome, "error");
   });
 });

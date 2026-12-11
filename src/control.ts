@@ -472,14 +472,19 @@ export class ControlRegistry {
    * wins over balance. A new session gets the pool policy's pick after the
    * same admission refresh as pools/prepare. Requests that name no session
    * are chosen individually and never pinned; ones without a model (model
-   * listings) take the first enabled member.
+   * listings) take the first enabled member unless `requireModel` is set
+   * (e.g. WebSocket upgrades that must not bypass model-aware admission).
    */
-  async sessionAccount(client: GatewayClientRecord, provider: Provider, poolId: string, sessionId: string | undefined, model: () => string | undefined, evidence: PoolEvidence, timeoutMs = 12_000): Promise<string> {
+  async sessionAccount(client: GatewayClientRecord, provider: Provider, poolId: string, sessionId: string | undefined, model: () => string | undefined, evidence: PoolEvidence, timeoutMs = 12_000, requireModel = false): Promise<string> {
     const key = sessionId === undefined ? undefined : `${client.id}:${provider}:${sessionId}`;
     const pin = key === undefined ? undefined : this.state.sessions?.find(s => s.key === key);
     if (pin && pin.poolId === poolId && this.member(poolId, provider, pin.accountId)) return pin.accountId;
     const requested = model();
     if (requested === undefined) {
+      if (requireModel) {
+        this.gatewayPool(poolId, provider); // still fail 403 if pool itself is gone
+        return reject(501, "websocket pool admission requires a model hint or existing session pin");
+      }
       const pool = this.gatewayPool(poolId, provider);
       return pool.accountIds.find(id => this.member(poolId, provider, id)) ?? reject(503, "no enabled pool account");
     }
@@ -490,6 +495,20 @@ export class ControlRegistry {
       this.sessionJobs.set(key, job);
     }
     return job;
+  }
+  /** Synchronous lookup of an existing valid session pin without triggering admission. */
+  pinnedSessionAccount(client: GatewayClientRecord, provider: Provider, poolId: string, sessionId: string | undefined): string | undefined {
+    if (sessionId === undefined) return undefined;
+    const key = `${client.id}:${provider}:${sessionId}`;
+    const pin = this.state.sessions?.find(s => s.key === key);
+    if (pin && pin.poolId === poolId && this.poolHasMember(poolId, provider, pin.accountId)) return pin.accountId;
+    return undefined;
+  }
+  /** True while `accountId` remains an enabled, non-retired member of `poolId` for `provider`. */
+  poolHasMember(poolId: string, provider: Provider, accountId: string): boolean {
+    const pool = this.pools().find(p => p.id === poolId && p.provider === provider);
+    if (!pool || !pool.accountIds.includes(accountId)) return false;
+    return this.store.loadAccounts().some(a => a.id === accountId && a.enabled !== false && !a.retired);
   }
   private gatewayPool(poolId: string, provider: Provider): Pool {
     return this.pools().find(p => p.id === poolId && p.provider === provider) ?? reject(403, "gateway pool unavailable");

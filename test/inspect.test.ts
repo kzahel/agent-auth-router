@@ -42,7 +42,7 @@ describe("bounded request metadata inspection", () => {
     assert.deepEqual(inspectRequestMetadata(decoyOnly), {});
   });
 
-  test("extracts framed metadata from complete and head/tail split payloads", () => {
+  test("extracts framed metadata from complete and head/tail split payloads without matching nested decoys", () => {
     assert.deepEqual(
       inspectFramedMetadata(JSON.stringify({ type: "response.create", model: "gpt-5.3-codex", access_programs: { cyber: "daybreak_red" } }), ""),
       { type: "response.create", model: "gpt-5.3-codex", cyberAccess: { model: "gpt-5.3-codex", program: "daybreak_red" } },
@@ -50,6 +50,41 @@ describe("bounded request metadata inspection", () => {
     assert.deepEqual(
       inspectFramedMetadata('{"type":"response.create","model":"gpt-6.2-sol","input":[{"image":"AAAA', 'ZZZZ"}],"access_programs":{"cyber":"daybreak_blue"}}'),
       { type: "response.create", model: "gpt-6.2-sol", cyberAccess: { model: "gpt-6.2-sol", program: "daybreak_blue" } },
+    );
+    // Nested decoy "model" and "type" in head inside truncated input must NEVER win over real top-level fields in tail.
+    assert.deepEqual(
+      inspectFramedMetadata(
+        '{"input":[{"type":"message","model":"decoy-nested","access_programs":{"cyber":"daybreak_red"},"blob":"AAAA',
+        'ZZZZ"}],"type":"response.create","model":"gpt-6.2-sol","access_programs":{"cyber":"daybreak_blue"}}',
+      ),
+      { type: "response.create", model: "gpt-6.2-sol", cyberAccess: { model: "gpt-6.2-sol", program: "daybreak_blue" } },
+    );
+    // When only nested decoys exist inside a truncated field, nothing leaks out.
+    assert.deepEqual(
+      inspectFramedMetadata(
+        '{"input":[{"type":"message","model":"decoy-nested","blob":"AAAA',
+        'ZZZZ"}]}',
+      ),
+      {},
+    );
+  });
+
+  test("handles escaped top-level keys and multibyte UTF-8 values > 512 bytes in large buffers", () => {
+    const pad = "P".repeat(FULL_JSON_INSPECT_MAX_BYTES + 4096);
+    // 180 3-byte UTF-8 chars = 540 bytes (> 512 bytes) while length === 180 (<= 200 UTF-16 code units).
+    const multibyteModel = "\u4e2d".repeat(180);
+    assert.ok(Buffer.byteLength(multibyteModel, "utf8") > 512);
+    const raw = `{"a\\"b\\\\c":"${pad}","\\u006dodel":${JSON.stringify(multibyteModel)},"acc\\u0065ss_programs":{"cyber":"daybreak_blue"}}`;
+    const buf = Buffer.from(raw, "utf8");
+    assert.ok(buf.length > FULL_JSON_INSPECT_MAX_BYTES);
+    assert.deepEqual(inspectRequestMetadata(buf), {
+      model: multibyteModel,
+      cyberAccess: { model: multibyteModel, program: "daybreak_blue" },
+    });
+    // Also verify escaped keys in head/tail framed scan.
+    assert.deepEqual(
+      inspectFramedMetadata('{"input":["AAAA', `ZZZZ"],"\\u006dodel":${JSON.stringify(multibyteModel)},"\\u0074ype":"response.create"}`),
+      { type: "response.create", model: multibyteModel },
     );
   });
 

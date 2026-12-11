@@ -133,6 +133,8 @@ export interface RouterConfig {
 
 export interface Limits {
   maxBodyBytes: number;
+  /** Aggregate in-flight HTTP upload buffer budget across concurrent requests. */
+  maxTotalBodyBytes: number;
   maxHeaderBytes: number;
   maxActiveRequests: number;
   /** Time to receive upstream response headers. */
@@ -145,6 +147,7 @@ export interface Limits {
 
 export const DEFAULT_LIMITS: Limits = {
   maxBodyBytes: 128 * 1024 * 1024,
+  maxTotalBodyBytes: 256 * 1024 * 1024,
   maxHeaderBytes: 32 * 1024,
   maxActiveRequests: 64,
   upstreamHeadersTimeoutMs: 120_000,

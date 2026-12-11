@@ -32,12 +32,18 @@ export interface RouterDeps {
   /** False while an experimental provider is off; its route then refuses authenticated requests. Absent means on. */
   providerEnabled?: (provider: Provider) => boolean;
   /** The pool member for a pool-backed client's request; rejects with a `status`. */
-  sessionAccount?: (input: { client: GatewayClientRecord; provider: Provider; poolId: string; sessionId: string | undefined; model: () => string | undefined }) => Promise<string>;
+  sessionAccount?: (input: { client: GatewayClientRecord; provider: Provider; poolId: string; sessionId: string | undefined; model: () => string | undefined; requireModel?: boolean }) => Promise<string>;
+  /** Synchronous lookup of an existing valid session pin for a pool-backed client. */
+  pinnedSessionAccount?: (input: { client: GatewayClientRecord; provider: Provider; poolId: string; sessionId: string | undefined }) => string | undefined;
+  /** True while `accountId` remains an enabled member of `poolId` for `provider`. */
+  poolHasMember?: (poolId: string, provider: Provider, accountId: string) => boolean;
 }
 
 export interface RouterServer {
   server: http.Server;
   activeRequests(): number;
+  /** Destroys active upgraded WebSocket sockets tracked by the router (for forced shutdown). */
+  closeUpgrades(): void;
   /** The inference request handler, also mounted by the public listener. */
   handleRequest: http.RequestListener;
   /** The inference WebSocket upgrade handler, also mounted by the public listener. */
@@ -50,10 +56,12 @@ const MAX_RELAYED_ERROR_BYTES = 64 * 1024;
 class HttpError extends Error {
   readonly status: number;
   readonly headers: OutgoingHttpHeaders;
-  constructor(status: number, message: string, headers: OutgoingHttpHeaders = {}) {
+  readonly bytesReceived?: number;
+  constructor(status: number, message: string, headers: OutgoingHttpHeaders = {}, bytesReceived?: number) {
     super(message);
     this.status = status;
     this.headers = headers;
+    if (bytesReceived !== undefined) this.bytesReceived = bytesReceived;
   }
 }
 
@@ -68,12 +76,54 @@ function errorBody(provider: Provider | undefined, status: number, message: stri
 }
 
 export function createRouter(deps: RouterDeps): RouterServer {
-  const limits: Limits = { ...DEFAULT_LIMITS, ...deps.config.limits };
+  const limits: Limits = {
+    ...DEFAULT_LIMITS,
+    ...deps.config.limits,
+    ...(deps.config.limits?.maxTotalBodyBytes === undefined && deps.config.limits?.maxBodyBytes !== undefined
+      ? { maxTotalBodyBytes: Math.max(DEFAULT_LIMITS.maxTotalBodyBytes, deps.config.limits.maxBodyBytes) }
+      : {}),
+  };
   const origins = new Map<Provider, URL>();
   for (const provider of Object.keys(ADAPTERS) as Provider[]) {
     origins.set(provider, parseUpstreamOrigin(deps.config.upstreams?.[provider] ?? ADAPTERS[provider].defaultOrigin));
   }
   let active = 0;
+  let bufferedBodyBytes = 0;
+  const upgradeSockets = new Set<Duplex>();
+
+  interface BodyBudget {
+    reserve(bytes: number): void;
+    adjust(newTotal: number): void;
+    releaseAll(): void;
+  }
+  const createRequestBudget = (): BodyBudget => {
+    let held = 0;
+    return {
+      reserve(bytes: number): void {
+        if (bytes <= 0) return;
+        if (bufferedBodyBytes + bytes > limits.maxTotalBodyBytes) {
+          throw new HttpError(503, "router is at its aggregate upload buffer limit", { "retry-after": "1" });
+        }
+        bufferedBodyBytes += bytes;
+        held += bytes;
+      },
+      adjust(newTotal: number): void {
+        const clamped = Math.max(0, newTotal);
+        const delta = clamped - held;
+        if (delta > 0 && bufferedBodyBytes + delta > limits.maxTotalBodyBytes) {
+          throw new HttpError(503, "router is at its aggregate upload buffer limit", { "retry-after": "1" });
+        }
+        bufferedBodyBytes += delta;
+        held = clamped;
+      },
+      releaseAll(): void {
+        if (held > 0) {
+          bufferedBodyBytes -= held;
+          held = 0;
+        }
+      },
+    };
+  };
 
   const handleRequest: http.RequestListener = (req, res) => {
     const requestId = randomUUID();
@@ -128,6 +178,8 @@ export function createRouter(deps: RouterDeps): RouterServer {
   server.requestTimeout = limits.clientRequestTimeoutMs;
 
   const handleUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    upgradeSockets.add(socket);
+    socket.once("close", () => upgradeSockets.delete(socket));
     handleInferenceUpgrade({
       limits,
       origins,
@@ -139,6 +191,7 @@ export function createRouter(deps: RouterDeps): RouterServer {
       describeClient: deps.describeClient,
       providerEnabled: deps.providerEnabled,
       sessionAccount: deps.sessionAccount,
+      poolHasMember: deps.poolHasMember,
       errorBody,
       enterActive: () => {
         if (active >= limits.maxActiveRequests) return false;
@@ -149,173 +202,255 @@ export function createRouter(deps: RouterDeps): RouterServer {
     }, req, socket, head);
   };
   server.on("upgrade", handleUpgrade);
+  const closeUpgrades = () => {
+    for (const socket of upgradeSockets) socket.destroy();
+  };
 
   async function handle(req: IncomingMessage, res: ServerResponse, meta: Record<string, string | number | undefined>, tracking: { handle?: RequestHandle }) {
-    const rawUrl = req.url ?? "";
-    if (!rawUrl.startsWith("/")) throw new HttpError(400, "only origin-form request targets are accepted");
-    const url = new URL(rawUrl, "http://router.invalid");
-    const [, prefix, ...rest] = url.pathname.split("/");
-    if (!isProvider(prefix)) throw new HttpError(404, "unknown route");
-    const provider = prefix;
-    meta.provider = provider;
-    const adapter = ADAPTERS[provider];
-    const subpath = "/" + rest.join("/");
-    const route = adapter.routes.find((candidate) => candidate.path === subpath && candidate.method === req.method);
-    if (!route) {
-      const pathKnown = adapter.routes.some((candidate) => candidate.path === subpath);
-      throw new HttpError(pathKnown ? 405 : 404, pathKnown ? "method not allowed" : "unknown route");
-    }
-    meta.route = route.path;
-
-    // Authenticate before any upstream or credential work.
-    const decision = authorize(deps.clients(), req.headers, provider);
-    if (!decision.ok) throw new HttpError(decision.status, decision.message);
-    meta.client = decision.client.name;
-    // Checked again before each step that would use the account, so the owner's
-    // change stops a request still being read. A stream already relayed drains.
-    const assertEnabled = () => { if (deps.providerEnabled?.(provider) === false) throw new HttpError(403, providerDisabledMessage(provider)); };
-    assertEnabled();
-    let body: Buffer | undefined;
-    // A client-compressed body is forwarded as sent; metadata comes from a bounded decoded copy.
-    const clientEncoding = contentEncoding(req.headers);
-    const decodeMax = Math.min(limits.maxBodyBytes, MAX_INSPECT_DECODE_BYTES);
-    let inspected: Buffer | undefined;
-    let inspectedReady = false;
-    let bodyMetaCache: RequestMetadata | undefined;
-    const readRequest = async () => {
-      if (body !== undefined) return body;
-      body = await readBody(req, limits.maxBodyBytes);
-      return body;
-    };
-    const getInspected = async (): Promise<Buffer> => {
-      if (!inspectedReady) {
-        inspectedReady = true;
-        const read = await readRequest();
-        inspected = clientEncoding ? await decodeForInspection(read, clientEncoding, decodeMax) ?? Buffer.alloc(0) : read;
-      }
-      return inspected!;
-    };
-    const bodyMetadata = (): RequestMetadata => (bodyMetaCache ??= inspectRequestMetadata(inspected!));
-    let accountId: string;
-    if (decision.poolId === undefined) accountId = decision.accountId;
-    else {
-      const poolId = decision.poolId;
-      const read = await getInspected();
-      meta.poolId = poolId;
-      assertEnabled();
-      if (!deps.sessionAccount) throw new HttpError(503, "gateway pools are unavailable");
-      accountId = await deps.sessionAccount({ client: decision.client, provider, poolId, sessionId: clientSessionId(provider, req.headers, read), model: () => bodyMetadata().model })
-        .catch((error: unknown) => { assertEnabled(); throw new HttpError(statusOf(error) === 403 ? 403 : 503, error instanceof Error ? error.message : "pool selection failed"); });
-    }
-    meta.account = accountId;
-    const coordinator = deps.coordinators.get(accountId);
-    if (!coordinator || coordinator.account.provider !== provider || coordinator.account.enabled === false) {
-      throw new HttpError(503, "assigned upstream account is not available");
-    }
-
+    const budget = createRequestBudget();
     try {
-      body = await readRequest();
-    } catch (error) {
-      if (error instanceof HttpError && error.status === 413 && deps.observer && !tracking.handle) {
+      const rawUrl = req.url ?? "";
+      if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) throw new HttpError(400, "only origin-form request targets are accepted");
+      let url: URL;
+      try { url = new URL(rawUrl, "http://router.invalid"); } catch { throw new HttpError(400, "invalid request target"); }
+      const [, prefix, ...rest] = url.pathname.split("/");
+      if (!isProvider(prefix)) throw new HttpError(404, "unknown route");
+      const provider = prefix;
+      meta.provider = provider;
+      const adapter = ADAPTERS[provider];
+      const subpath = "/" + rest.join("/");
+      const route = adapter.routes.find((candidate) => candidate.path === subpath && candidate.method === req.method);
+      if (!route) {
+        const pathKnown = adapter.routes.some((candidate) => candidate.path === subpath);
+        throw new HttpError(pathKnown ? 405 : 404, pathKnown ? "method not allowed" : "unknown route");
+      }
+      meta.route = route.path;
+
+      // Authenticate before any upstream or credential work.
+      const decision = authorize(deps.clients(), req.headers, provider);
+      if (!decision.ok) throw new HttpError(decision.status, decision.message);
+      meta.client = decision.client.name;
+      // Checked again before each step that would use the account, so the owner's
+      // change stops a request still being read. A stream already relayed drains.
+      const assertEnabled = () => { if (deps.providerEnabled?.(provider) === false) throw new HttpError(403, providerDisabledMessage(provider)); };
+      assertEnabled();
+      let body: Buffer | undefined;
+      // A client-compressed body is forwarded as sent; metadata comes from a bounded decoded copy.
+      const clientEncoding = contentEncoding(req.headers);
+      const decodeMax = Math.min(limits.maxBodyBytes, MAX_INSPECT_DECODE_BYTES);
+      let inspected: Buffer | undefined;
+      let inspectedReady = false;
+      let bodyMetaCache: RequestMetadata | undefined;
+      const readRequest = async () => {
+        if (body !== undefined) return body;
+        body = await readBody(req, limits.maxBodyBytes, budget);
+        return body;
+      };
+      const getInspected = async (): Promise<Buffer> => {
+        if (!inspectedReady) {
+          inspectedReady = true;
+          const read = await readRequest();
+          inspected = clientEncoding ? await decodeForInspection(read, clientEncoding, decodeMax) ?? Buffer.alloc(0) : read;
+        }
+        return inspected!;
+      };
+      const bodyMetadata = (): RequestMetadata => (bodyMetaCache ??= inspectRequestMetadata(inspected!));
+      const recordOversized = (knownAccountId: string | undefined, error: HttpError) => {
+        if (!knownAccountId || !deps.observer || tracking.handle) return;
+        const coord = deps.coordinators.get(knownAccountId);
+        if (!coord || coord.account.provider !== provider) return;
         try {
           const described = deps.describeClient?.(decision.client) ?? { name: decision.client.name };
           tracking.handle = deps.observer.begin({
-            provider, route: route.path, accountId, client: described.name,
+            provider, route: route.path, accountId: knownAccountId, client: described.name,
             poolId: described.poolId ?? decision.poolId, bindingId: described.bindingId,
             requestId: String(meta.requestId), sessionId: clientSessionId(provider, req.headers, Buffer.alloc(0)), tapped: false,
           });
-          const declared = Number(req.headers["content-length"] ?? 0);
-          if (Number.isFinite(declared) && declared > 0) tracking.handle.bytesUp(declared);
+          if (error.bytesReceived && error.bytesReceived > 0) tracking.handle.bytesUp(error.bytesReceived);
         } catch (obsError) { log("metrics.error", { error: errorText(obsError) }); }
-      }
-      throw error;
-    }
-    const antigravityInference = provider === "antigravity" && route.path === ANTIGRAVITY_INFERENCE_ROUTE;
-    const needsBodyInspection =
-      (provider === "codex" && route.path === "/responses") ||
-      (deps.observer !== undefined && (antigravityInference || (provider === "claude" && !req.headers["x-claude-code-session-id"])));
-    if (needsBodyInspection) await getInspected();
-    const cyberAccess = provider === "codex" && route.path === "/responses" ? bodyMetadata().cyberAccess : undefined;
-    const outgoing = await compressForUpstream(body, deps.requestCompression?.(provider) ?? "off", clientEncoding);
-    let clientClosed = false;
-    res.once("close", () => {
-      clientClosed = !res.writableFinished;
-    });
-    const clientGone = () => clientClosed;
-    if (deps.observer) {
-      const described = deps.describeClient?.(decision.client) ?? { name: decision.client.name };
-      try {
-        const sessionId = antigravityInference && described.bindingId
-          ? ANTIGRAVITY_BINDING_SESSION_PREFIX + described.bindingId
-          : clientSessionId(provider, req.headers, inspected ?? Buffer.alloc(0));
-        tracking.handle = deps.observer.begin({ provider, route: route.path, accountId, client: described.name, poolId: described.poolId ?? decision.poolId, bindingId: described.bindingId,
-          requestId: String(meta.requestId), sessionId, tapped: tapsUsage(provider, route.path) });
-        const model = antigravityInference ? bodyMetadata().model : undefined;
-        if (model) tracking.handle.model(model);
-        tracking.handle.bytesUp(body.length);
-      } catch (error) { log("metrics.error", { error: errorText(error) }); }
-    }
-    const observed = tracking.handle;
+      };
 
-    assertEnabled();
-    let credential = await coordinator.credential();
-    assertEnabled();
-    let attempt = await forward(adapter, route, origins.get(provider)!, credential, req, outgoing, res, meta, observed, cyberAccess);
-    if (attempt.kind === "unauthorized") {
-      // Rejected before generation: one coordinated recovery, one retry.
-      const recovered = clientGone() ? undefined : await coordinator.recoverFromUnauthorized(credential);
-      if (recovered && clientGone()) return;
-      if (recovered) {
-        assertEnabled();
-        meta.retried = 1;
-        credential = recovered;
-        attempt = await forward(adapter, route, origins.get(provider)!, credential, req, outgoing, res, meta, observed, cyberAccess);
-      }
-      if (attempt.kind === "unauthorized") {
-        if (!clientGone()) {
-          // Preserve a transient renewal failure ("unavailable") rather than
-          // falsely escalating it to login_required.
-          if (recovered || coordinator.status().state !== "unavailable") {
-            coordinator.markRejected("upstream rejected the account credential", credential);
-          }
-          if (typeof meta.account === "string") {
-            deps.onProviderResponse?.(meta.account, 401, typeof attempt.headers["retry-after"] === "string" ? attempt.headers["retry-after"] : undefined, attempt.headers, String(meta.requestId));
-          }
+      let accountId: string;
+      if (decision.poolId === undefined) accountId = decision.accountId;
+      else {
+        const poolId = decision.poolId;
+        const headerSessionId = clientSessionId(provider, req.headers, Buffer.alloc(0));
+        const pinnedAccount = deps.pinnedSessionAccount?.({ client: decision.client, provider, poolId, sessionId: headerSessionId });
+        let read: Buffer;
+        try {
+          read = await getInspected();
+        } catch (error) {
+          if (error instanceof HttpError && error.status === 413) recordOversized(pinnedAccount, error);
+          throw error;
         }
-        meta.upstreamStatus = 401;
-        const headers = relayableResponseHeaders(attempt.headers);
-        delete headers["content-length"];
-        res.writeHead(401, headers);
-        observed?.bytesDown(attempt.body.length);
-        res.end(attempt.body);
+        meta.poolId = poolId;
+        assertEnabled();
+        if (!deps.sessionAccount) throw new HttpError(503, "gateway pools are unavailable");
+        accountId = await deps.sessionAccount({ client: decision.client, provider, poolId, sessionId: clientSessionId(provider, req.headers, read), model: () => bodyMetadata().model })
+          .catch((error: unknown) => { assertEnabled(); throw new HttpError(statusOf(error) === 403 ? 403 : 503, error instanceof Error ? error.message : "pool selection failed"); });
       }
+      meta.account = accountId;
+      const coordinator = deps.coordinators.get(accountId);
+      if (!coordinator || coordinator.account.provider !== provider || coordinator.account.enabled === false) {
+        throw new HttpError(503, "assigned upstream account is not available");
+      }
+
+      try {
+        body = await readRequest();
+      } catch (error) {
+        if (error instanceof HttpError && error.status === 413) recordOversized(accountId, error);
+        throw error;
+      }
+      const antigravityInference = provider === "antigravity" && route.path === ANTIGRAVITY_INFERENCE_ROUTE;
+      const needsBodyInspection =
+        (provider === "codex" && route.path === "/responses") ||
+        (deps.observer !== undefined && (antigravityInference || (provider === "claude" && !req.headers["x-claude-code-session-id"])));
+      if (needsBodyInspection) await getInspected();
+      const cyberAccess = provider === "codex" && route.path === "/responses" ? bodyMetadata().cyberAccess : undefined;
+      const bodyLength = body.length;
+      const modelForObserver = antigravityInference ? bodyMetadata().model : undefined;
+      const sessionIdForObserver = antigravityInference
+        ? undefined
+        : clientSessionId(provider, req.headers, inspected ?? Buffer.alloc(0));
+      const outgoing = await compressForUpstream(body, deps.requestCompression?.(provider) ?? "off", clientEncoding);
+      // Release the original uncompressed buffer before upstream I/O so peak memory tracks only `outgoing`.
+      body = undefined;
+      inspected = undefined;
+      budget.adjust(outgoing.body.length);
+
+      let clientClosed = false;
+      res.once("close", () => {
+        clientClosed = !res.writableFinished;
+      });
+      const clientGone = () => clientClosed;
+      if (deps.observer) {
+        const described = deps.describeClient?.(decision.client) ?? { name: decision.client.name };
+        try {
+          const sessionId = antigravityInference && described.bindingId
+            ? ANTIGRAVITY_BINDING_SESSION_PREFIX + described.bindingId
+            : sessionIdForObserver;
+          tracking.handle = deps.observer.begin({ provider, route: route.path, accountId, client: described.name, poolId: described.poolId ?? decision.poolId, bindingId: described.bindingId,
+            requestId: String(meta.requestId), sessionId, tapped: tapsUsage(provider, route.path) });
+          if (modelForObserver) tracking.handle.model(modelForObserver);
+          tracking.handle.bytesUp(bodyLength);
+        } catch (error) { log("metrics.error", { error: errorText(error) }); }
+      }
+      const observed = tracking.handle;
+
+      assertEnabled();
+      let credential = await coordinator.credential();
+      assertEnabled();
+      let attempt = await forward(adapter, route, origins.get(provider)!, credential, req, url.search, outgoing, res, meta, observed, cyberAccess);
+      if (attempt.kind === "unauthorized") {
+        // Rejected before generation: one coordinated recovery, one retry.
+        const recovered = clientGone() ? undefined : await coordinator.recoverFromUnauthorized(credential);
+        if (recovered && clientGone()) return;
+        if (recovered) {
+          assertEnabled();
+          meta.retried = 1;
+          credential = recovered;
+          attempt = await forward(adapter, route, origins.get(provider)!, credential, req, url.search, outgoing, res, meta, observed, cyberAccess);
+        }
+        if (attempt.kind === "unauthorized") {
+          if (!clientGone()) {
+            // Preserve a transient renewal failure ("unavailable") rather than
+            // falsely escalating it to login_required.
+            if (recovered || coordinator.status().state !== "unavailable") {
+              coordinator.markRejected("upstream rejected the account credential", credential);
+            }
+            if (typeof meta.account === "string") {
+              deps.onProviderResponse?.(meta.account, 401, typeof attempt.headers["retry-after"] === "string" ? attempt.headers["retry-after"] : undefined, attempt.headers, String(meta.requestId));
+            }
+          }
+          meta.upstreamStatus = 401;
+          const headers = relayableResponseHeaders(attempt.headers);
+          delete headers["content-length"];
+          res.writeHead(401, headers);
+          observed?.bytesDown(attempt.body.length);
+          res.end(attempt.body);
+        }
+      }
+    } finally {
+      budget.releaseAll();
     }
   }
 
-  function readBody(req: IncomingMessage, max: number): Promise<Buffer> {
-    const declared = Number(req.headers["content-length"] ?? 0);
-    if (declared > max) {
+  function readBody(req: IncomingMessage, max: number, budget: BodyBudget): Promise<Buffer> {
+    const rawLen = req.headers["content-length"];
+    const declared = rawLen !== undefined ? Number(rawLen) : 0;
+    if (Number.isFinite(declared) && declared > max) {
       req.resume();
-      return Promise.reject(new HttpError(413, "request body too large"));
+      return Promise.reject(new HttpError(413, "request body too large", {}, 0));
+    }
+    const preReserved = Number.isFinite(declared) && declared > 0 ? declared : 0;
+    if (preReserved > 0) {
+      try {
+        budget.reserve(preReserved);
+      } catch (error) {
+        req.resume();
+        return Promise.reject(error);
+      }
     }
     return new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];
       let size = 0;
-      req.on("data", (chunk: Buffer) => {
+      let reserved = preReserved;
+      const cleanup = () => {
+        req.off("data", onData);
+        req.off("end", onEnd);
+        req.off("error", onError);
+        req.off("close", onClose);
+      };
+      const abort = (error: unknown) => {
+        chunks.length = 0;
+        cleanup();
+        budget.releaseAll();
+        req.resume();
+        reject(error);
+      };
+      const onData = (chunk: Buffer) => {
         size += chunk.length;
         if (size > max) {
-          reject(new HttpError(413, "request body too large"));
-          req.removeAllListeners("data");
-          req.resume();
+          abort(new HttpError(413, "request body too large", {}, size));
           return;
         }
+        if (size > reserved) {
+          const delta = size - reserved;
+          try {
+            budget.reserve(delta);
+            reserved = size;
+          } catch (error) {
+            abort(error);
+            return;
+          }
+        }
         chunks.push(chunk);
-      });
-      req.on("end", () => resolve(Buffer.concat(chunks)));
-      req.on("error", reject);
-      req.on("close", () => {
-        if (!req.complete) reject(new HttpError(499, "client closed request"));
-      });
+      };
+      const onEnd = () => {
+        cleanup();
+        const out = Buffer.concat(chunks);
+        chunks.length = 0;
+        budget.adjust(out.length);
+        resolve(out);
+      };
+      const onError = (error: Error) => {
+        chunks.length = 0;
+        cleanup();
+        budget.releaseAll();
+        reject(error);
+      };
+      const onClose = () => {
+        if (!req.complete) {
+          chunks.length = 0;
+          cleanup();
+          budget.releaseAll();
+          reject(new HttpError(499, "client closed request"));
+        }
+      };
+      req.on("data", onData);
+      req.on("end", onEnd);
+      req.on("error", onError);
+      req.on("close", onClose);
     });
   }
 
@@ -330,6 +465,7 @@ export function createRouter(deps: RouterDeps): RouterServer {
     origin: URL,
     credential: UpstreamCredential,
     req: IncomingMessage,
+    query: string,
     outgoing: { body: Buffer; encoding?: string },
     res: ServerResponse,
     meta: Record<string, string | number | undefined>,
@@ -345,7 +481,6 @@ export function createRouter(deps: RouterDeps): RouterServer {
     if (outgoing.encoding) headers["content-encoding"] = outgoing.encoding;
     headers["content-length"] = String(body.length);
     observed?.bytesSent(body.length);
-    const query = new URL(req.url ?? "/", "http://router.invalid").search;
     const transport = origin.protocol === "https:" ? https : http;
 
     return new Promise<Attempt>((resolve, reject) => {
@@ -408,8 +543,9 @@ export function createRouter(deps: RouterDeps): RouterServer {
           return;
         }
         if (status >= 300 && status < 400) {
-          upstreamRes.resume();
           done(() => reject(new HttpError(502, "upstream redirect refused")));
+          upstreamRes.destroy();
+          upstream.destroy();
           return;
         }
 
@@ -430,7 +566,7 @@ export function createRouter(deps: RouterDeps): RouterServer {
     });
   }
 
-  return { server, activeRequests: () => active, handleRequest, handleUpgrade, limits };
+  return { server, activeRequests: () => active, closeUpgrades, handleRequest, handleUpgrade, limits };
 }
 
 function observe(upstreamRes: IncomingMessage, observed: RequestHandle, provider: Provider, route: string, status: number): void {

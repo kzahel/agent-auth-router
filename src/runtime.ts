@@ -76,6 +76,7 @@ export async function startRouter(store: StateStore, quotaOptions: QuotaReadOpti
   let cancelling: Promise<void> | undefined;
   const close = (force = false): Promise<void> => {
     if (force) {
+      router.closeUpgrades();
       router.server.closeAllConnections();
       publicListener?.server.closeAllConnections();
       cancelling ??= lifecycle.cancelProcesses?.() ?? Promise.resolve();
@@ -104,9 +105,11 @@ export async function startRouter(store: StateStore, quotaOptions: QuotaReadOpti
     providerEnabled: provider => store.providerEnabled(provider),
     describeClient: client => control?.registry.describeClient(client) ?? { name: client.name },
     onCyberAccessResponse: (observation) => events?.write("cyber-access", observation),
-    sessionAccount: ({ client, provider, poolId, sessionId, model }) => control
-      ? control.registry.sessionAccount(client, provider, poolId, sessionId, model, control.evidence)
+    sessionAccount: ({ client, provider, poolId, sessionId, model, requireModel }) => control
+      ? control.registry.sessionAccount(client, provider, poolId, sessionId, model, control.evidence, undefined, requireModel)
       : Promise.reject(Object.assign(new Error("gateway pools need the control socket"), { status: 503 })),
+    pinnedSessionAccount: ({ client, provider, poolId, sessionId }) => control?.registry.pinnedSessionAccount(client, provider, poolId, sessionId),
+    poolHasMember: (poolId, provider, accountId) => control ? control.registry.poolHasMember(poolId, provider, accountId) : false,
     onProviderResponse: (accountId, status, retryAfter, headers, requestId) => {
     if (!control) return;
     const provider = coordinators.get(accountId)?.account.provider;

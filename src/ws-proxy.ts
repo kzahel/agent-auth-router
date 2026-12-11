@@ -8,6 +8,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import http, { type IncomingHttpHeaders, type IncomingMessage, type OutgoingHttpHeaders } from "node:http";
 import https from "node:https";
 import type { Duplex } from "node:stream";
+import { TextDecoder } from "node:util";
 import { CredentialUnavailable, ProviderTurnedOff, type CredentialCoordinator } from "./coordinator.ts";
 import { clientSessionId } from "./events.ts";
 import { authorize } from "./gateway-auth.ts";
@@ -36,7 +37,8 @@ export interface WsProxyDeps {
   observer?: { begin(start: RequestStart): RequestHandle } | undefined;
   describeClient?: ((client: GatewayClientRecord) => { name: string; poolId?: string | undefined; bindingId?: string | undefined }) | undefined;
   providerEnabled?: ((provider: Provider) => boolean) | undefined;
-  sessionAccount?: ((input: { client: GatewayClientRecord; provider: Provider; poolId: string; sessionId: string | undefined; model: () => string | undefined }) => Promise<string>) | undefined;
+  sessionAccount?: ((input: { client: GatewayClientRecord; provider: Provider; poolId: string; sessionId: string | undefined; model: () => string | undefined; requireModel?: boolean }) => Promise<string>) | undefined;
+  poolHasMember?: ((poolId: string, provider: Provider, accountId: string) => boolean) | undefined;
   errorBody: (provider: Provider | undefined, status: number, message: string) => string;
   enterActive: () => boolean;
   leaveActive: () => void;
@@ -65,7 +67,7 @@ function sanitizeHeaderValue(value: string): string {
 }
 
 function writeSocketHttpResponse(socket: Duplex, status: number, headers: OutgoingHttpHeaders, body: Buffer | string): void {
-  if (socket.destroyed) return;
+  if (socket.destroyed || socket.writableEnded) return;
   const payload = typeof body === "string" ? Buffer.from(body, "utf8") : body;
   const lines = [`HTTP/1.1 ${status} ${statusReason(status)}`];
   let hasContentLength = false;
@@ -122,6 +124,36 @@ function collectBounded(stream: IncomingMessage, max: number): Promise<Buffer> {
   });
 }
 
+function isValidWireCloseCode(code: number): boolean {
+  if (code >= 1000 && code <= 1014) return code !== 1004 && code !== 1005 && code !== 1006;
+  return code >= 3000 && code <= 4999;
+}
+
+/** Drops trailing incomplete UTF-8 lead/continuation bytes so slicing a head buffer never splits a code point. */
+function trimUtf8Head(buf: Buffer): Buffer {
+  if (buf.length === 0) return buf;
+  let i = buf.length - 1;
+  // Walk back over at most 3 continuation bytes (10xxxxxx).
+  let cont = 0;
+  while (i >= 0 && (buf[i]! & 0xc0) === 0x80 && cont < 3) { i--; cont++; }
+  if (i < 0) return buf;
+  const lead = buf[i]!;
+  let expected = 1;
+  if ((lead & 0x80) === 0) expected = 1;
+  else if ((lead & 0xe0) === 0xc0) expected = 2;
+  else if ((lead & 0xf0) === 0xe0) expected = 3;
+  else if ((lead & 0xf8) === 0xf0) expected = 4;
+  else return buf.subarray(0, i);
+  return buf.length - i < expected ? buf.subarray(0, i) : buf;
+}
+
+/** Drops leading UTF-8 continuation bytes so slicing a tail buffer starts on a code-point boundary. */
+function trimUtf8Tail(buf: Buffer): Buffer {
+  let i = 0;
+  while (i < buf.length && (buf[i]! & 0xc0) === 0x80) i++;
+  return i > 0 ? buf.subarray(i) : buf;
+}
+
 type UpstreamDialResult =
   | { kind: "upgraded"; res: IncomingMessage; socket: Duplex; head: Buffer }
   | { kind: "unauthorized"; headers: IncomingHttpHeaders; body: Buffer }
@@ -132,12 +164,17 @@ function dialUpstreamWs(
   adapter: ProviderAdapter,
   route: Route,
   origin: URL,
+  query: string,
   credential: UpstreamCredential,
   req: IncomingMessage,
   clientSocket: Duplex,
   protocols: readonly string[],
   headersTimeoutMs: number,
 ): Promise<UpstreamDialResult> {
+  if (clientSocket.destroyed || clientSocket.readableEnded) {
+    return Promise.resolve({ kind: "abandoned" });
+  }
+
   const upstreamKey = randomBytes(16).toString("base64");
   const headers: OutgoingHttpHeaders = {};
   for (const [name, value] of Object.entries(req.headers)) {
@@ -152,16 +189,17 @@ function dialUpstreamWs(
   // Do not negotiate permessage-deflate so framing stays plain RFC 6455 and passive metering works without per-frame deflate state.
   delete headers["sec-websocket-extensions"];
 
-  const query = new URL(req.url ?? "/", "http://router.invalid").search;
   const transport = origin.protocol === "https:" ? https : http;
 
   return new Promise<UpstreamDialResult>((resolve, reject) => {
     let settled = false;
+    let activeRes: IncomingMessage | undefined;
     const done = (fn: () => void) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       clientSocket.off("close", onClientClose);
+      clientSocket.off("end", onClientClose);
       fn();
     };
     const upstreamReq = transport.request({
@@ -176,31 +214,46 @@ function dialUpstreamWs(
       upstreamReq.destroy(new Error("upstream websocket upgrade timed out"));
     }, headersTimeoutMs);
     const onClientClose = () => {
-      upstreamReq.destroy(new Error("client closed"));
       done(() => resolve({ kind: "abandoned" }));
+      activeRes?.destroy();
+      upstreamReq.destroy(new Error("client closed"));
     };
     clientSocket.once("close", onClientClose);
+    clientSocket.once("end", onClientClose);
 
     upstreamReq.on("error", (error) => done(() => reject(error)));
     upstreamReq.on("upgrade", (upstreamRes, upstreamSocket, upstreamHead) => {
       const expected = wsAcceptKey(upstreamKey);
-      if (upstreamRes.headers["sec-websocket-accept"] !== expected) {
-        upstreamSocket.destroy();
+      const extHeader = upstreamRes.headers["sec-websocket-extensions"];
+      const hasUnsolicitedExt = Array.isArray(extHeader)
+        ? extHeader.some((v) => v.trim().length > 0)
+        : typeof extHeader === "string" && extHeader.trim().length > 0;
+      const protoHeader = upstreamRes.headers["sec-websocket-protocol"];
+      const hasInvalidProto = (() => {
+        if (protoHeader === undefined) return false;
+        if (Array.isArray(protoHeader)) return true;
+        const trimmed = protoHeader.trim();
+        return trimmed.length === 0 || !protocols.includes(trimmed);
+      })();
+      if (upstreamRes.headers["sec-websocket-accept"] !== expected || hasUnsolicitedExt || hasInvalidProto) {
         done(() => reject(new UpgradeHttpError(502, "invalid upstream websocket handshake")));
+        upstreamSocket.destroy();
         return;
       }
-      if (clientSocket.destroyed) {
-        upstreamSocket.destroy();
+      if (clientSocket.destroyed || clientSocket.readableEnded) {
         done(() => resolve({ kind: "abandoned" }));
+        upstreamSocket.destroy();
         return;
       }
       done(() => resolve({ kind: "upgraded", res: upstreamRes, socket: upstreamSocket, head: upstreamHead }));
     });
     upstreamReq.on("response", (upstreamRes) => {
+      activeRes = upstreamRes;
       const status = upstreamRes.statusCode ?? 502;
       if (status >= 300 && status < 400) {
-        upstreamRes.resume();
         done(() => reject(new UpgradeHttpError(502, "upstream redirect refused")));
+        upstreamRes.destroy();
+        upstreamReq.destroy();
         return;
       }
       collectBounded(upstreamRes, MAX_RELAYED_ERROR_BYTES).then(
@@ -229,17 +282,27 @@ function writeFrameHeader(dest: Duplex, fin: boolean, opcode: number, length: nu
   return dest.write(hdr);
 }
 
+function writeFullFrame(dest: Duplex, fin: boolean, opcode: number, plainPayload: Buffer, sendMasked: boolean): boolean {
+  const mask = sendMasked ? randomBytes(4) : undefined;
+  let ok = writeFrameHeader(dest, fin, opcode, plainPayload.length, mask);
+  if (plainPayload.length > 0) {
+    let out: Buffer;
+    if (mask) {
+      out = Buffer.allocUnsafe(plainPayload.length);
+      for (let i = 0; i < plainPayload.length; i++) out[i] = plainPayload[i]! ^ mask[i & 3]!;
+    } else {
+      out = plainPayload;
+    }
+    ok = dest.write(out) && ok;
+  }
+  return ok;
+}
+
 function sendCloseFrame(dest: Duplex, code: number, masked: boolean): void {
-  if (dest.destroyed) return;
+  if (dest.destroyed || dest.writableEnded) return;
   const payload = Buffer.alloc(2);
   payload.writeUInt16BE(code, 0);
-  const mask = masked ? randomBytes(4) : undefined;
-  writeFrameHeader(dest, true, 0x8, 2, mask);
-  if (mask) {
-    payload[0]! ^= mask[0]!;
-    payload[1]! ^= mask[1]!;
-  }
-  dest.write(payload);
+  writeFullFrame(dest, true, 0x8, payload, masked);
 }
 
 interface RelayHooks {
@@ -262,12 +325,17 @@ class StreamRelay {
   private inFrame = false;
   private frameFin = true;
   private frameOpcode = 0;
+  private frameIsText = false;
+  private frameIsClose = false;
+  private closePayload: Buffer[] = [];
   private frameRemaining = 0;
   private frameOffset = 0;
   private inMask: Buffer | undefined;
   private outMask: Buffer | undefined;
   private dataOpcode: number | undefined;
   private dataBytes = 0;
+  private textDecoder: TextDecoder | undefined;
+  private destMidFrame = false;
   private stopped = false;
   private waitingDrain = false;
   private readonly onDrain = () => {
@@ -296,12 +364,46 @@ class StreamRelay {
     this.dest.off("drain", this.onDrain);
   }
 
+  isMidFrame(): boolean {
+    return this.destMidFrame;
+  }
+
   private applyBackpressure(ok: boolean): void {
     if (!ok && !this.waitingDrain && !this.stopped && !this.src.destroyed) {
       this.waitingDrain = true;
       this.src.pause();
       this.dest.once("drain", this.onDrain);
     }
+  }
+
+  private validateAndForwardClose(payload: Buffer): boolean {
+    if (payload.length === 1) {
+      this.fail(1002);
+      return false;
+    }
+    if (payload.length >= 2) {
+      const code = payload.readUInt16BE(0);
+      if (!isValidWireCloseCode(code)) {
+        this.fail(1002);
+        return false;
+      }
+      if (payload.length > 2) {
+        try {
+          new TextDecoder("utf-8", { fatal: true }).decode(payload.subarray(2));
+        } catch {
+          this.fail(1007);
+          return false;
+        }
+      }
+    }
+    if (!this.dest.destroyed && !this.dest.writableEnded) {
+      this.applyBackpressure(writeFullFrame(this.dest, true, 0x8, payload, this.sendMasked));
+    }
+    this.hooks.onFrameEnd?.(0x8, true);
+    // RFC 6455 §5.5.1: once a Close frame has been sent in this direction, stop forwarding further frames.
+    this.stop();
+    this.hooks.onCloseFrame();
+    return true;
   }
 
   push(chunk: Buffer): void {
@@ -340,25 +442,38 @@ class StreamRelay {
           return;
         }
         let payloadLen = lenCode;
-        if (lenCode === 126) payloadLen = combined.readUInt16BE(2);
-        else if (lenCode === 127) {
+        if (lenCode === 126) {
+          payloadLen = combined.readUInt16BE(2);
+          if (payloadLen < 126) { this.fail(1002); return; }
+        } else if (lenCode === 127) {
+          // RFC 6455 §5.2: most significant bit MUST be 0 (protocol error 1002, not 1009).
+          if ((combined[2]! & 0x80) !== 0) { this.fail(1002); return; }
           const big = combined.readBigUInt64BE(2);
+          if (big < 65536n) { this.fail(1002); return; }
           if (big > BigInt(this.maxMessageBytes)) { this.fail(1009); return; }
           payloadLen = Number(big);
         }
 
+        let isTextFrame = false;
         if (opcode >= 0x8) {
           if (!fin || payloadLen > 125 || (opcode !== 0x8 && opcode !== 0x9 && opcode !== 0xa)) {
+            this.fail(1002);
+            return;
+          }
+          if (opcode === 0x8 && payloadLen === 1) {
             this.fail(1002);
             return;
           }
         } else {
           if (opcode === 0x0) {
             if (this.dataOpcode === undefined) { this.fail(1002); return; }
+            isTextFrame = this.dataOpcode === 0x1;
           } else if (opcode === 0x1 || opcode === 0x2) {
             if (this.dataOpcode !== undefined) { this.fail(1002); return; }
             this.dataOpcode = opcode;
             this.dataBytes = 0;
+            isTextFrame = opcode === 0x1;
+            if (isTextFrame) this.textDecoder = new TextDecoder("utf-8", { fatal: true });
           } else {
             this.fail(1002);
             return;
@@ -381,22 +496,49 @@ class StreamRelay {
         }
 
         this.inMask = masked ? Buffer.from(combined.subarray(2 + extBytes, totalHeader)) : undefined;
-        this.outMask = this.sendMasked ? randomBytes(4) : undefined;
         this.frameFin = fin;
         this.frameOpcode = opcode;
+        this.frameIsText = isTextFrame;
+        this.frameIsClose = opcode === 0x8;
         this.frameRemaining = payloadLen;
         this.frameOffset = 0;
 
-        if (!this.dest.destroyed) {
-          this.applyBackpressure(writeFrameHeader(this.dest, fin, opcode, payloadLen, this.outMask));
+        if (this.frameIsClose) {
+          this.closePayload = [];
+          this.outMask = undefined;
+          if (payloadLen === 0) {
+            this.validateAndForwardClose(Buffer.alloc(0));
+            return;
+          }
+          this.inFrame = true;
+          continue;
         }
 
         if (payloadLen === 0) {
+          if (isTextFrame && fin && this.textDecoder) {
+            try {
+              this.textDecoder.decode(new Uint8Array(0), { stream: false });
+            } catch {
+              this.textDecoder = undefined;
+              this.fail(1007);
+              return;
+            }
+            this.textDecoder = undefined;
+          }
+          this.outMask = this.sendMasked ? randomBytes(4) : undefined;
+          if (!this.dest.destroyed && !this.dest.writableEnded) {
+            this.applyBackpressure(writeFrameHeader(this.dest, fin, opcode, 0, this.outMask));
+          }
           this.hooks.onFrameEnd?.(opcode, fin);
-          if (opcode === 0x8) this.hooks.onCloseFrame();
-        } else {
-          this.inFrame = true;
+          continue;
         }
+
+        this.outMask = this.sendMasked ? randomBytes(4) : undefined;
+        if (!this.dest.destroyed && !this.dest.writableEnded) {
+          this.destMidFrame = true;
+          this.applyBackpressure(writeFrameHeader(this.dest, fin, opcode, payloadLen, this.outMask));
+        }
+        this.inFrame = true;
         continue;
       }
 
@@ -414,39 +556,74 @@ class StreamRelay {
         plain = slice;
       }
 
+      this.frameOffset += take;
+      this.frameRemaining -= take;
+
+      if (this.frameIsClose) {
+        this.closePayload.push(Buffer.from(plain));
+        if (this.frameRemaining === 0) {
+          this.inFrame = false;
+          const payload = Buffer.concat(this.closePayload);
+          this.closePayload = [];
+          this.validateAndForwardClose(payload);
+          return;
+        }
+        continue;
+      }
+
+      if (this.frameIsText && this.textDecoder) {
+        const endOfMessage = this.frameFin && this.frameRemaining === 0;
+        try {
+          this.textDecoder.decode(plain, { stream: !endOfMessage });
+        } catch {
+          this.textDecoder = undefined;
+          this.fail(1007);
+          return;
+        }
+        if (endOfMessage) this.textDecoder = undefined;
+      }
+
       this.hooks.onPayloadChunk?.(this.frameOpcode, plain);
 
       let out: Buffer;
       if (this.outMask) {
         out = plain === slice ? Buffer.allocUnsafe(take) : plain;
         const mask = this.outMask;
-        const off = this.frameOffset;
+        const off = this.frameOffset - take;
         for (let i = 0; i < take; i++) out[i] = plain[i]! ^ mask[(off + i) & 3]!;
       } else {
         out = plain;
       }
 
-      this.frameOffset += take;
-      this.frameRemaining -= take;
-
-      if (!this.dest.destroyed) {
+      if (!this.dest.destroyed && !this.dest.writableEnded) {
         this.applyBackpressure(this.dest.write(out));
       }
 
       if (this.frameRemaining === 0) {
         this.inFrame = false;
+        this.destMidFrame = false;
         const op = this.frameOpcode;
         const fin = this.frameFin;
         this.hooks.onFrameEnd?.(op, fin);
-        if (op === 0x8) this.hooks.onCloseFrame();
       }
     }
   }
 
   private fail(code: number): void {
-    this.stopped = true;
+    this.stop();
     this.hooks.onProtocolError(code);
   }
+}
+
+function turnResultForClose(outcome: string): { status: number; outcome?: string } {
+  if (outcome === "client_closed" || outcome === "client_error" || outcome === "closed" || outcome === "close_timeout") {
+    return { status: 499, outcome: "client_closed" };
+  }
+  if (outcome === "idle_timeout") return { status: 504 };
+  if (outcome === "client_protocol_1008") return { status: 403 };
+  if (outcome === "client_protocol_1009") return { status: 413 };
+  if (outcome.startsWith("client_protocol_")) return { status: 400 };
+  return { status: 502 };
 }
 
 /** Handles one incoming WebSocket upgrade request on the inference listener. */
@@ -456,26 +633,48 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
   const started = Date.now();
   const meta: Record<string, string | number | undefined> = { requestId: upgradeRequestId, method: req.method, transport: "ws" };
 
-  const rawUrl = req.url ?? "";
-  if (!rawUrl.startsWith("/")) {
-    writeSocketHttpResponse(clientSocket, 400, { "content-type": "application/json" }, deps.errorBody(undefined, 400, "only origin-form request targets are accepted"));
+  let provider: Provider | undefined;
+  let adapter: ProviderAdapter | undefined;
+  let route: Route | undefined;
+  let url: URL;
+  try {
+    const rawUrl = req.url ?? "";
+    if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) {
+      writeSocketHttpResponse(clientSocket, 400, { "content-type": "application/json" }, deps.errorBody(undefined, 400, "only origin-form request targets are accepted"));
+      return;
+    }
+    try {
+      url = new URL(rawUrl, "http://router.invalid");
+    } catch {
+      writeSocketHttpResponse(clientSocket, 400, { "content-type": "application/json" }, deps.errorBody(undefined, 400, "invalid request target"));
+      return;
+    }
+    const [, prefix, ...rest] = url.pathname.split("/");
+    provider = isProvider(prefix) ? prefix : undefined;
+    const subpath = "/" + rest.join("/");
+    adapter = provider ? ADAPTERS[provider] : undefined;
+    route = adapter?.routes.find((candidate) => candidate.path === subpath && candidate.websocket === true);
+    if (!provider || !adapter || !route) {
+      clientSocket.end("HTTP/1.1 501 Not Implemented\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+      return;
+    }
+  } catch (error) {
+    meta.status = 400;
+    meta.error = errorText(error);
+    meta.durationMs = Date.now() - started;
+    log("ws.upgrade", meta);
+    writeSocketHttpResponse(clientSocket, 400, { "content-type": "application/json" }, deps.errorBody(undefined, 400, "invalid websocket upgrade request"));
     return;
   }
-  const url = new URL(rawUrl, "http://router.invalid");
-  const [, prefix, ...rest] = url.pathname.split("/");
-  const provider = isProvider(prefix) ? prefix : undefined;
-  const subpath = "/" + rest.join("/");
-  const adapter = provider ? ADAPTERS[provider] : undefined;
-  const route = adapter?.routes.find((candidate) => candidate.path === subpath && candidate.websocket === true);
-  if (!provider || !adapter || !route) {
-    clientSocket.end("HTTP/1.1 501 Not Implemented\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
-    return;
-  }
-  meta.provider = provider;
-  meta.route = route.path;
+
+  const matchedProvider = provider;
+  const matchedAdapter = adapter;
+  const matchedRoute = route;
+  meta.provider = matchedProvider;
+  meta.route = matchedRoute.path;
 
   if (!deps.enterActive()) {
-    writeSocketHttpResponse(clientSocket, 503, { "content-type": "application/json", "retry-after": "1" }, deps.errorBody(provider, 503, "router is at its active request limit"));
+    writeSocketHttpResponse(clientSocket, 503, { "content-type": "application/json", "retry-after": "1" }, deps.errorBody(matchedProvider, 503, "router is at its active request limit"));
     return;
   }
 
@@ -486,7 +685,47 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     deps.leaveActive();
   };
 
+  // Track client disconnects BEFORE pool selection / credential work so abandoned pending upgrades never leak.
+  // Keep the socket flowing (buffering any premature bytes) so TCP FIN ("end") fires immediately even while awaiting pool/dial.
+  let clientGoneBeforeBridge = clientSocket.destroyed || clientSocket.readableEnded;
+  const earlyClientChunks: Buffer[] = clientHead.length ? [clientHead] : [];
+  let earlyClientBytes = clientHead.length;
+  const onPreBridgeData = (chunk: Buffer) => {
+    if (earlyClientBytes + chunk.length <= deps.limits.maxBodyBytes) {
+      earlyClientChunks.push(chunk);
+      earlyClientBytes += chunk.length;
+    } else {
+      clientGoneBeforeBridge = true;
+      clientSocket.destroy();
+    }
+  };
+  const onClientGoneBeforeBridge = () => { clientGoneBeforeBridge = true; };
+  clientSocket.on("data", onPreBridgeData);
+  clientSocket.once("close", onClientGoneBeforeBridge);
+  clientSocket.once("end", onClientGoneBeforeBridge);
+  const detachPreBridgeListeners = () => {
+    clientSocket.off("data", onPreBridgeData);
+    clientSocket.off("close", onClientGoneBeforeBridge);
+    clientSocket.off("end", onClientGoneBeforeBridge);
+  };
+
+  const abandonUpgrade = () => {
+    detachPreBridgeListeners();
+    meta.outcome = "client_closed";
+    meta.durationMs = Date.now() - started;
+    log("ws.upgrade", meta);
+    releaseActive();
+  };
+
   const failUpgrade = (error: unknown) => {
+    detachPreBridgeListeners();
+    if (clientGoneBeforeBridge && !(error instanceof UpgradeHttpError)) {
+      meta.outcome = "client_closed";
+      meta.durationMs = Date.now() - started;
+      log("ws.upgrade", meta);
+      releaseActive();
+      return;
+    }
     const httpError =
       error instanceof UpgradeHttpError
         ? error
@@ -503,19 +742,20 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     meta.status = httpError.status;
     meta.durationMs = Date.now() - started;
     log("ws.upgrade", meta);
-    writeSocketHttpResponse(clientSocket, httpError.status, { "content-type": "application/json", ...httpError.headers }, deps.errorBody(provider, httpError.status, httpError.message));
+    writeSocketHttpResponse(clientSocket, httpError.status, { "content-type": "application/json", ...httpError.headers }, deps.errorBody(matchedProvider, httpError.status, httpError.message));
     releaseActive();
   };
 
   (async () => {
-    const decision = authorize(deps.clients(), req.headers, provider);
+    const decision = authorize(deps.clients(), req.headers, matchedProvider);
     if (!decision.ok) throw new UpgradeHttpError(decision.status, decision.message);
     meta.client = decision.client.name;
-    const assertEnabled = () => { if (deps.providerEnabled?.(provider) === false) throw new UpgradeHttpError(403, providerDisabledMessage(provider)); };
+    const assertEnabled = () => { if (deps.providerEnabled?.(matchedProvider) === false) throw new UpgradeHttpError(403, providerDisabledMessage(matchedProvider)); };
     assertEnabled();
 
     const { clientKey, protocols } = validateUpgradeHeaders(req);
-    const sessionId = clientSessionId(provider, req.headers, Buffer.alloc(0));
+    const sessionId = clientSessionId(matchedProvider, req.headers, Buffer.alloc(0));
+    if (clientGoneBeforeBridge) { abandonUpgrade(); return; }
 
     let accountId: string;
     if (decision.poolId === undefined) accountId = decision.accountId;
@@ -523,39 +763,57 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
       const poolId = decision.poolId;
       meta.poolId = poolId;
       assertEnabled();
+      const headerModel = turnMetadataModel(req.headers);
+      if (sessionId === undefined && headerModel === undefined) {
+        throw new UpgradeHttpError(501, "websocket pool admission requires a model hint or existing session pin");
+      }
       if (!deps.sessionAccount) throw new UpgradeHttpError(503, "gateway pools are unavailable");
-      accountId = await deps.sessionAccount({ client: decision.client, provider, poolId, sessionId, model: () => turnMetadataModel(req.headers) })
-        .catch((error: unknown) => { assertEnabled(); throw new UpgradeHttpError(statusOf(error) === 403 ? 403 : 503, error instanceof Error ? error.message : "pool selection failed"); });
+      accountId = await deps.sessionAccount({
+        client: decision.client,
+        provider: matchedProvider,
+        poolId,
+        sessionId,
+        model: () => headerModel,
+        requireModel: true,
+      }).catch((error: unknown) => {
+        assertEnabled();
+        const code = statusOf(error);
+        const status = code === 403 ? 403 : code === 501 ? 501 : code === 426 ? 426 : 503;
+        throw new UpgradeHttpError(status, error instanceof Error ? error.message : "pool selection failed");
+      });
     }
     meta.account = accountId;
+    if (clientGoneBeforeBridge) { abandonUpgrade(); return; }
 
     const coordinator = deps.coordinators.get(accountId);
-    if (!coordinator || coordinator.account.provider !== provider || coordinator.account.enabled === false) {
+    if (!coordinator || coordinator.account.provider !== matchedProvider || coordinator.account.enabled === false) {
       throw new UpgradeHttpError(503, "assigned upstream account is not available");
     }
 
-    const origin = deps.origins.get(provider)!;
+    const origin = deps.origins.get(matchedProvider)!;
     assertEnabled();
     let credential = await coordinator.credential();
     assertEnabled();
+    if (clientGoneBeforeBridge) { abandonUpgrade(); return; }
 
-    let attempt = await dialUpstreamWs(adapter, route, origin, credential, req, clientSocket, protocols, deps.limits.upstreamHeadersTimeoutMs);
+    let attempt = await dialUpstreamWs(matchedAdapter, matchedRoute, origin, url.search, credential, req, clientSocket, protocols, deps.limits.upstreamHeadersTimeoutMs);
     if (attempt.kind === "unauthorized") {
-      const recovered = clientSocket.destroyed ? undefined : await coordinator.recoverFromUnauthorized(credential);
-      if (recovered && clientSocket.destroyed) { releaseActive(); return; }
+      const recovered = clientGoneBeforeBridge || clientSocket.destroyed ? undefined : await coordinator.recoverFromUnauthorized(credential);
+      if (clientGoneBeforeBridge || clientSocket.destroyed) { abandonUpgrade(); return; }
       if (recovered) {
         assertEnabled();
         meta.retried = 1;
         credential = recovered;
-        attempt = await dialUpstreamWs(adapter, route, origin, credential, req, clientSocket, protocols, deps.limits.upstreamHeadersTimeoutMs);
+        attempt = await dialUpstreamWs(matchedAdapter, matchedRoute, origin, url.search, credential, req, clientSocket, protocols, deps.limits.upstreamHeadersTimeoutMs);
       }
       if (attempt.kind === "unauthorized") {
-        if (!clientSocket.destroyed) {
+        if (!clientGoneBeforeBridge && !clientSocket.destroyed) {
           if (recovered || coordinator.status().state !== "unavailable") {
             coordinator.markRejected("upstream rejected the account credential", credential);
           }
           deps.onProviderResponse?.(accountId, 401, typeof attempt.headers["retry-after"] === "string" ? attempt.headers["retry-after"] : undefined, attempt.headers, upgradeRequestId);
         }
+        detachPreBridgeListeners();
         meta.status = 401;
         meta.upstreamStatus = 401;
         meta.durationMs = Date.now() - started;
@@ -569,14 +827,12 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     }
 
     if (attempt.kind === "abandoned") {
-      meta.outcome = "client_closed";
-      meta.durationMs = Date.now() - started;
-      log("ws.upgrade", meta);
-      releaseActive();
+      abandonUpgrade();
       return;
     }
 
     if (attempt.kind === "http") {
+      detachPreBridgeListeners();
       deps.onProviderResponse?.(accountId, attempt.status, typeof attempt.headers["retry-after"] === "string" ? attempt.headers["retry-after"] : undefined, attempt.headers, upgradeRequestId);
       meta.status = attempt.status;
       meta.upstreamStatus = attempt.status;
@@ -591,6 +847,12 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
 
     // 101 Switching Protocols!
     const { res: upstreamRes, socket: upstreamSocket, head: upstreamHead } = attempt;
+    if (clientGoneBeforeBridge || clientSocket.destroyed || clientSocket.readableEnded) {
+      upstreamSocket.destroy();
+      abandonUpgrade();
+      return;
+    }
+    detachPreBridgeListeners();
     deps.onProviderResponse?.(accountId, 101, undefined, upstreamRes.headers, upgradeRequestId);
 
     const responseLines = [
@@ -618,10 +880,18 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     // Bridge frames bidirectionally with passive per-turn metering.
     const described = deps.describeClient?.(decision.client) ?? { name: decision.client.name };
     const checkStillAllowed = (): boolean => {
-      if (deps.providerEnabled?.(provider) === false) return false;
-      if (coordinator.account.enabled === false) return false;
-      const recheck = authorize(deps.clients(), req.headers, provider);
-      return recheck.ok;
+      if (deps.providerEnabled?.(matchedProvider) === false) return false;
+      if (coordinator.account.enabled === false || coordinator.account.retired === true) return false;
+      if (deps.coordinators.get(accountId) !== coordinator) return false;
+      const recheck = authorize(deps.clients(), req.headers, matchedProvider);
+      if (!recheck.ok) return false;
+      if (decision.poolId !== undefined) {
+        if (recheck.poolId !== decision.poolId) return false;
+        if (deps.poolHasMember && !deps.poolHasMember(decision.poolId, matchedProvider, accountId)) return false;
+      } else {
+        if (recheck.poolId !== undefined || recheck.accountId !== accountId) return false;
+      }
+      return true;
     };
 
     interface ActiveTurn {
@@ -631,6 +901,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
       cyberAccess?: { model: string; program: string } | undefined;
     }
     let currentTurn: ActiveTurn | undefined;
+    let outOfTurnTap: UsageTap | undefined;
     let turns = 0;
 
     const finishTurn = (status: number, outcome?: string) => {
@@ -644,15 +915,16 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     };
 
     const startTurn = (): ActiveTurn => {
-      if (currentTurn) finishTurn(200, "client_closed");
+      if (currentTurn) finishTurn(499, "client_closed");
       turns++;
       const turnId = randomUUID();
       const turn: ActiveTurn = { requestId: turnId };
+      let handle: RequestHandle | undefined;
       if (deps.observer) {
         try {
-          const handle = deps.observer.begin({
-            provider,
-            route: route.path,
+          handle = deps.observer.begin({
+            provider: matchedProvider,
+            route: matchedRoute.path,
             accountId,
             client: described.name,
             poolId: described.poolId ?? decision.poolId,
@@ -662,14 +934,15 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
             tapped: true,
           });
           turn.handle = handle;
-          const tap: UsageTap = new UsageTap(provider, "application/json", {
-            model: (model) => handle.model(model),
-            attributes: (values) => handle.attributes(values),
-            delta: (change) => handle.usage(change, tap.accumulator.estimated, tap.accumulator.final),
-          });
-          turn.tap = tap;
         } catch (error) { log("metrics.error", { error: errorText(error) }); }
       }
+      // Always tap server events so in-band 429 cooldowns and cyber-access outcomes work even without an observer.
+      const tap: UsageTap = new UsageTap(matchedProvider, "application/json", {
+        model: (model) => handle?.model(model),
+        attributes: (values) => handle?.attributes(values),
+        delta: (change) => handle?.usage(change, tap.accumulator.estimated, tap.accumulator.final),
+      });
+      turn.tap = tap;
       currentTurn = turn;
       return turn;
     };
@@ -684,36 +957,79 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
 
     let serverTextMessage = false;
     let cleanedUp = false;
+    let ending = false;
+    let finalOutcome: string | undefined;
     let closeTimer: NodeJS.Timeout | undefined;
     let clientClosedClean = false;
     let upstreamClosedClean = false;
+    let clientSocketClosed = false;
+    let upstreamSocketClosed = false;
 
     const cleanup = (outcome: string) => {
       if (cleanedUp) return;
       cleanedUp = true;
+      const recordedOutcome = finalOutcome ?? outcome;
       if (closeTimer) clearTimeout(closeTimer);
       c2u.stop();
       u2c.stop();
       if (currentTurn) {
-        const turnStatus = outcome === "upstream_error" ? 502 : 200;
-        finishTurn(turnStatus, outcome === "client_closed" ? "client_closed" : undefined);
+        const res = turnResultForClose(recordedOutcome);
+        finishTurn(res.status, res.outcome);
       }
       if (!clientSocket.destroyed) clientSocket.destroy();
       if (!upstreamSocket.destroyed) upstreamSocket.destroy();
-      log("ws.close", { ...meta, turns, outcome, durationMs: Date.now() - started });
+      log("ws.close", { ...meta, turns, outcome: recordedOutcome, durationMs: Date.now() - started });
       releaseActive();
+    };
+
+    const ensureCloseTimer = (timeoutOutcome: string) => {
+      if (!closeTimer && !cleanedUp) {
+        closeTimer = setTimeout(() => cleanup(timeoutOutcome), CLOSE_GRACE_MS);
+        closeTimer.unref();
+      }
+    };
+
+    const maybeFinishGraceful = () => {
+      if (!ending || cleanedUp) return;
+      const clientDone = clientSocketClosed || clientSocket.destroyed;
+      const upstreamDone = upstreamSocketClosed || upstreamSocket.destroyed;
+      if (clientDone && upstreamDone) {
+        cleanup(finalOutcome ?? "closed");
+      } else if (clientDone && upstreamSocket.writableFinished) {
+        cleanup(finalOutcome ?? "closed");
+      } else if (upstreamDone && clientSocket.writableFinished) {
+        cleanup(finalOutcome ?? "closed");
+      }
+    };
+
+    const gracefulEnd = (outcome: string) => {
+      if (cleanedUp) return;
+      finalOutcome ??= outcome;
+      ending = true;
+      c2u.stop();
+      u2c.stop();
+      if (currentTurn) {
+        const res = turnResultForClose(finalOutcome);
+        finishTurn(res.status, res.outcome);
+      }
+      if (!clientSocket.destroyed) {
+        if (!clientSocket.writableEnded) clientSocket.end();
+        clientSocket.resume();
+      }
+      if (!upstreamSocket.destroyed) {
+        if (!upstreamSocket.writableEnded) upstreamSocket.end();
+        upstreamSocket.resume();
+      }
+      ensureCloseTimer(finalOutcome);
+      maybeFinishGraceful();
     };
 
     const scheduleCloseCleanup = () => {
       if (clientClosedClean && upstreamClosedClean) {
-        clientSocket.end();
-        upstreamSocket.end();
+        gracefulEnd("closed");
         return;
       }
-      if (!closeTimer) {
-        closeTimer = setTimeout(() => cleanup("close_timeout"), CLOSE_GRACE_MS);
-        closeTimer.unref();
-      }
+      ensureCloseTimer("close_timeout");
     };
 
     const c2u = new StreamRelay({
@@ -724,8 +1040,9 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
       maxMessageBytes: deps.limits.maxBodyBytes,
       hooks: {
         onFrameStart: (opcode, _fin, payloadLength) => {
-          if (opcode === 0x1) {
+          if (opcode === 0x1 || opcode === 0x2) {
             if (!checkStillAllowed()) return 1008;
+            if (opcode === 0x2) return 1003;
             clientTextMessage = true;
             clientMsgActive = true;
             clientHeadChunks = [];
@@ -738,8 +1055,6 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
           } else if (opcode === 0x0 && clientTextMessage) {
             currentTurn?.handle?.bytesUp(payloadLength);
             currentTurn?.handle?.bytesSent(payloadLength);
-          } else if (opcode === 0x2) {
-            clientTextMessage = false;
           }
           return undefined;
         },
@@ -771,8 +1086,9 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
           if (!fin || !clientMsgActive || (opcode !== 0x1 && opcode !== 0x0)) return;
           clientMsgActive = false;
           clientTextMessage = false;
-          const headStr = Buffer.concat(clientHeadChunks).toString("utf8");
-          const tailStr = clientOverflow ? clientTail.toString("utf8") : "";
+          const headBuf = Buffer.concat(clientHeadChunks);
+          const headStr = (clientOverflow ? trimUtf8Head(headBuf) : headBuf).toString("utf8");
+          const tailStr = clientOverflow ? trimUtf8Tail(clientTail).toString("utf8") : "";
           clientHeadChunks = [];
           clientTail = Buffer.alloc(0);
           const parsed = inspectFramedMetadata(headStr, tailStr);
@@ -780,11 +1096,14 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
           if (parsed.cyberAccess && currentTurn) currentTurn.cyberAccess = parsed.cyberAccess;
         },
         onProtocolError: (code) => {
-          sendCloseFrame(clientSocket, code, false);
-          sendCloseFrame(upstreamSocket, 1000, true);
-          clientSocket.end();
-          upstreamSocket.end();
-          cleanup(`client_protocol_${code}`);
+          const outcome = `client_protocol_${code}`;
+          c2u.stop();
+          u2c.stop();
+          if (!u2c.isMidFrame()) sendCloseFrame(clientSocket, code, false);
+          else if (!clientSocket.destroyed) clientSocket.destroy();
+          if (!c2u.isMidFrame()) sendCloseFrame(upstreamSocket, 1000, true);
+          else if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+          gracefulEnd(outcome);
         },
         onCloseFrame: () => {
           clientClosedClean = true;
@@ -804,26 +1123,44 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
           if (opcode === 0x1) {
             serverTextMessage = true;
             currentTurn?.handle?.bytesDown(payloadLength);
-          } else if (opcode === 0x0 && serverTextMessage) {
+            if (!currentTurn) {
+              outOfTurnTap = new UsageTap(matchedProvider, "application/json", { model: () => {}, delta: () => {} });
+            }
+          } else if (opcode === 0x0) {
             currentTurn?.handle?.bytesDown(payloadLength);
           } else if (opcode === 0x2) {
             serverTextMessage = false;
+            currentTurn?.handle?.bytesDown(payloadLength);
           }
           return undefined;
         },
         onPayloadChunk: (opcode, plain) => {
           if (!serverTextMessage || (opcode !== 0x1 && opcode !== 0x0)) return;
-          if (!currentTurn?.tap) return;
-          try { currentTurn.tap.push(plain); } catch (error) { currentTurn.tap = undefined; log("metrics.error", { error: errorText(error) }); }
+          const tap = currentTurn?.tap ?? outOfTurnTap;
+          if (!tap) return;
+          try { tap.push(plain); } catch (error) {
+            if (currentTurn) currentTurn.tap = undefined;
+            outOfTurnTap = undefined;
+            log("metrics.error", { error: errorText(error) });
+          }
         },
         onFrameEnd: (opcode, fin) => {
           if (!fin || !serverTextMessage || (opcode !== 0x1 && opcode !== 0x0)) return;
           serverTextMessage = false;
-          if (!currentTurn?.tap) return;
+          const tap = currentTurn?.tap ?? outOfTurnTap;
+          outOfTurnTap = undefined;
+          if (!tap) return;
           try {
-            const eventType = currentTurn.tap.flushEvent();
+            const eventType = tap.flushEvent();
             if (eventType && FINAL_WS_EVENTS.has(eventType)) {
-              const turnStatus = eventType === "response.failed" || eventType === "error" ? 500 : 200;
+              const inBandStatus = tap.lastEventStatus;
+              const inBandRetryAfter = tap.lastEventRetryAfter;
+              const turnStatus = eventType === "response.failed" || eventType === "error"
+                ? (inBandStatus ?? 500)
+                : 200;
+              if (turnStatus === 429) {
+                deps.onProviderResponse?.(accountId, 429, inBandRetryAfter, undefined, currentTurn?.requestId ?? upgradeRequestId);
+              }
               finishTurn(turnStatus);
             }
           } catch (error) {
@@ -832,11 +1169,14 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
           }
         },
         onProtocolError: (code) => {
-          sendCloseFrame(upstreamSocket, code, true);
-          sendCloseFrame(clientSocket, 1002, false);
-          clientSocket.end();
-          upstreamSocket.end();
-          cleanup(`upstream_protocol_${code}`);
+          const outcome = `upstream_protocol_${code}`;
+          c2u.stop();
+          u2c.stop();
+          if (!c2u.isMidFrame()) sendCloseFrame(upstreamSocket, code, true);
+          else if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+          if (!u2c.isMidFrame()) sendCloseFrame(clientSocket, 1002, false);
+          else if (!clientSocket.destroyed) clientSocket.destroy();
+          gracefulEnd(outcome);
         },
         onCloseFrame: () => {
           upstreamClosedClean = true;
@@ -857,12 +1197,52 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     upstreamSocket.on("data", (chunk: Buffer) => u2c.push(chunk));
     clientSocket.on("error", () => cleanup("client_error"));
     upstreamSocket.on("error", () => cleanup("upstream_error"));
-    clientSocket.on("end", () => cleanup(clientClosedClean || upstreamClosedClean ? "closed" : "client_closed"));
-    upstreamSocket.on("end", () => cleanup(clientClosedClean || upstreamClosedClean ? "closed" : "upstream_closed"));
-    clientSocket.on("close", () => cleanup(clientClosedClean || upstreamClosedClean ? "closed" : "client_closed"));
-    upstreamSocket.on("close", () => cleanup(clientClosedClean || upstreamClosedClean ? "closed" : "upstream_closed"));
+    clientSocket.on("finish", () => maybeFinishGraceful());
+    upstreamSocket.on("finish", () => maybeFinishGraceful());
+    clientSocket.on("end", () => {
+      c2u.stop();
+      if (ending) { maybeFinishGraceful(); return; }
+      if (!clientClosedClean && !upstreamClosedClean) { cleanup("client_closed"); return; }
+      if (upstreamClosedClean) { gracefulEnd("closed"); return; }
+      // Client sent WS Close followed by TCP FIN; let upstream finish draining or reply within CLOSE_GRACE_MS.
+      ensureCloseTimer("close_timeout");
+    });
+    upstreamSocket.on("end", () => {
+      u2c.stop();
+      if (ending) { maybeFinishGraceful(); return; }
+      if (!clientClosedClean && !upstreamClosedClean) { cleanup("upstream_closed"); return; }
+      if (clientClosedClean) { gracefulEnd("closed"); return; }
+      // Upstream sent WS Close followed by TCP FIN; keep client socket alive to drain queued Close frame and optional reply.
+      ensureCloseTimer("close_timeout");
+    });
+    clientSocket.on("close", () => {
+      clientSocketClosed = true;
+      if (ending) { maybeFinishGraceful(); return; }
+      c2u.stop();
+      if (clientClosedClean && !upstreamSocket.destroyed && !upstreamSocket.writableFinished) {
+        gracefulEnd("closed");
+        return;
+      }
+      cleanup(clientClosedClean || upstreamClosedClean ? "closed" : "client_closed");
+    });
+    upstreamSocket.on("close", () => {
+      upstreamSocketClosed = true;
+      if (ending) { maybeFinishGraceful(); return; }
+      u2c.stop();
+      if (upstreamClosedClean && !clientSocket.destroyed && !clientSocket.writableFinished) {
+        gracefulEnd("closed");
+        return;
+      }
+      cleanup(clientClosedClean || upstreamClosedClean ? "closed" : "upstream_closed");
+    });
 
-    if (clientHead.length) c2u.push(clientHead);
+    const initialClientHead = earlyClientChunks.length === 0
+      ? Buffer.alloc(0)
+      : earlyClientChunks.length === 1
+        ? earlyClientChunks[0]!
+        : Buffer.concat(earlyClientChunks);
+    earlyClientChunks.length = 0;
+    if (initialClientHead.length) c2u.push(initialClientHead);
     if (upstreamHead.length) u2c.push(upstreamHead);
   })().catch(failUpgrade);
 }

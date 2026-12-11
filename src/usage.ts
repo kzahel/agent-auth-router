@@ -4,6 +4,7 @@
 // module: prompt and response content is discarded as it is parsed.
 
 import { StringDecoder } from "node:string_decoder";
+import { inspectTopLevelType } from "./inspect.ts";
 import { ANTIGRAVITY_INFERENCE_ROUTE } from "./providers.ts";
 import type { Provider } from "./types.ts";
 
@@ -44,7 +45,7 @@ export const CHARS_PER_TOKEN = 4;
 /** Largest event parsed whole; larger events keep a bounded head and tail. */
 export const MAX_EVENT_CHARS = 1024 * 1024;
 const TAIL_CHARS = 64 * 1024;
-const HEAD_CHARS = 512;
+const HEAD_CHARS = 8 * 1024;
 
 export interface UsageSink {
   model(model: string): void;
@@ -217,6 +218,11 @@ export class UsageTap {
   private dataLines = 0;
   private done = false;
   private lastEventType: string | undefined;
+  private overflowType: string | undefined;
+  /** HTTP-equivalent error status parsed from the most recent `error` / `response.failed` event, when present. */
+  lastEventStatus: number | undefined;
+  /** Retry-After seconds parsed from the most recent `error` / `response.failed` event, when present. */
+  lastEventRetryAfter: string | undefined;
   constructor(provider: Provider, contentType: string | undefined, sink: UsageSink) {
     this.provider = provider;
     this.sink = sink;
@@ -250,6 +256,8 @@ export class UsageTap {
     const rest = this.decoder.end();
     if (rest) this.append(rest);
     this.lastEventType = undefined;
+    this.lastEventStatus = undefined;
+    this.lastEventRetryAfter = undefined;
     this.dispatch();
     return this.lastEventType;
   }
@@ -287,21 +295,25 @@ export class UsageTap {
     this.dataChars += text.length;
     if (!this.overflow && this.dataChars > MAX_EVENT_CHARS) {
       this.overflow = true;
-      this.head = this.data.slice(0, HEAD_CHARS);
-      this.tail = this.data.slice(-TAIL_CHARS);
+      const prefix = this.data.length >= HEAD_CHARS ? this.data : this.data + text.slice(0, HEAD_CHARS - this.data.length);
+      this.overflowType = inspectTopLevelType(prefix);
+      this.head = prefix.slice(0, HEAD_CHARS);
+      this.tail = (this.data.slice(-TAIL_CHARS) + text).slice(-TAIL_CHARS);
       this.data = "";
+      return;
     }
     if (this.overflow) this.tail = (this.tail + text).slice(-TAIL_CHARS);
     else this.data += text;
   }
   private dispatch(): void {
-    const overflow = this.overflow, data = this.data, head = this.head, tail = this.tail;
+    const overflow = this.overflow, data = this.data, head = this.head, tail = this.tail, overflowType = this.overflowType;
     this.data = this.head = this.tail = "";
     this.dataChars = this.dataLines = 0;
     this.overflow = false;
+    this.overflowType = undefined;
     if (!overflow && !data) return;
     try {
-      if (overflow) this.oversized(head, tail);
+      if (overflow) this.oversized(head, tail, overflowType);
       else this.event(JSON.parse(data));
     } catch { /* Unknown or malformed events are ignored. */ }
   }
@@ -319,14 +331,22 @@ export class UsageTap {
     const model = str(value);
     if (model && model.length <= 200 && !/[\x00-\x1f\x7f]/.test(model)) this.sink.model(model);
   }
-  private oversized(head: string, tail: string): void {
+  private oversized(head: string, tail: string, overflowType?: string): void {
     if (this.provider === "antigravity") {
       const usage = antigravityUsage(usageFromTail(tail, "usageMetadata"));
       this.report(usage, usage?.output !== undefined);
       return;
     }
-    const type = head.match(/"type"\s*:\s*"([a-z_.]+)"/)?.[1];
+    const type = inspectTopLevelType("", tail) ?? overflowType ?? inspectTopLevelType(head);
     this.lastEventType = type;
+    if (type === "error" || type === "response.failed") {
+      const snippet = `${head}\n${tail}`;
+      if (/"status"\s*:\s*429\b/.test(snippet) || /"(?:code|type)"\s*:\s*"[^"]*(?:rate_limit|too_many_requests|usage_limit)[^"]*"/i.test(snippet)) {
+        this.lastEventStatus = 429;
+      }
+      const ra = snippet.match(/"retry_after"\s*:\s*"?(\d+)"?/)?.[1];
+      if (ra) this.lastEventRetryAfter = ra;
+    }
     const usage = usageFromTail(tail);
     if (this.provider === "claude") {
       this.attributes(claudeAttributes(usage));
@@ -345,6 +365,22 @@ export class UsageTap {
     }
     const type = str(event.type);
     this.lastEventType = type;
+    if (type === "error" || type === "response.failed") {
+      const errObj = obj(event.error) ?? obj(obj(event.response)?.error);
+      const statusRaw = num(event.status) ?? num(errObj?.status) ?? num(obj(event.response)?.status_code);
+      const code = str(errObj?.code) ?? str(errObj?.type) ?? str(event.code);
+      if (statusRaw !== undefined && statusRaw >= 400 && statusRaw < 600) {
+        this.lastEventStatus = Math.trunc(statusRaw);
+      } else if (code && /rate_limit|too_many_requests|usage_limit/i.test(code)) {
+        this.lastEventStatus = 429;
+      }
+      const retryRaw = event.retry_after ?? errObj?.retry_after;
+      if (typeof retryRaw === "number" && Number.isFinite(retryRaw) && retryRaw > 0) {
+        this.lastEventRetryAfter = String(Math.ceil(retryRaw));
+      } else if (typeof retryRaw === "string" && /^\d+$/.test(retryRaw.trim())) {
+        this.lastEventRetryAfter = retryRaw.trim();
+      }
+    }
     if (this.provider === "claude") {
       if (type === "message_start") {
         const message = obj(event.message);

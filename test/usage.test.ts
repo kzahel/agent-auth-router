@@ -110,6 +110,40 @@ describe("usage tap", () => {
     assert.deepEqual(usageFromTail('{"a":"\\"usage\\": {","usage": {"output_tokens": 4, "x": "}"}}'), { output_tokens: 4, x: "}" });
   });
 
+  test("flushEvent finds top-level type beyond 512 chars, ignores nested type decoys, and extracts in-band 429 status", () => {
+    const tap = new UsageTap("codex", "application/json", { model: () => {}, delta: () => {} });
+    // Case 1: top-level "type" appears past 512 chars in an oversized event (> MAX_EVENT_CHARS).
+    const payload1 = JSON.stringify({
+      padding: "p".repeat(1024),
+      type: "response.completed",
+      response: { output: [{ type: "message", content: "z".repeat(MAX_EVENT_CHARS + 100) }], usage: { input_tokens: 5, output_tokens: 2 } },
+    });
+    tap.push(Buffer.from(payload1, "utf8"));
+    assert.equal(tap.flushEvent(), "response.completed");
+    assert.equal(tap.accumulator.final, true);
+
+    // Case 2: nested "type":"message" appears early, real top-level "type":"response.completed" is in the tail after >1 MiB.
+    const tap2 = new UsageTap("codex", "application/json", { model: () => {}, delta: () => {} });
+    const payload2 = JSON.stringify({
+      response: { output: [{ type: "message", content: "z".repeat(MAX_EVENT_CHARS + 100) }], usage: { input_tokens: 8, output_tokens: 4 } },
+      type: "response.completed",
+    });
+    tap2.push(Buffer.from(payload2, "utf8"));
+    assert.equal(tap2.flushEvent(), "response.completed");
+    assert.equal(tap2.accumulator.final, true);
+
+    // Case 3: in-band error / response.failed with 429 + retry_after.
+    const tap3 = new UsageTap("codex", "application/json", { model: () => {}, delta: () => {} });
+    tap3.push(Buffer.from(JSON.stringify({ type: "error", status: 429, retry_after: 15, error: { code: "rate_limit_exceeded" } })));
+    assert.equal(tap3.flushEvent(), "error");
+    assert.equal(tap3.lastEventStatus, 429);
+    assert.equal(tap3.lastEventRetryAfter, "15");
+
+    tap3.push(Buffer.from(JSON.stringify({ type: "response.failed", response: { error: { code: "rate_limit_exceeded", message: "slow down" } } })));
+    assert.equal(tap3.flushEvent(), "response.failed");
+    assert.equal(tap3.lastEventStatus, 429);
+  });
+
   test("non-streaming JSON, malformed and unknown events", () => {
     const json = run("claude", "application/json", [JSON.stringify({ type: "message", model: "claude-y", usage: { input_tokens: 3, output_tokens: 9 } })]);
     assert.deepEqual(json.totals, { input: 3, cacheRead: 0, cacheWrite: 0, output: 9, reasoning: 0, cacheWrite1h: 0, webSearches: 0 });
