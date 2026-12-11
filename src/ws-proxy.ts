@@ -59,7 +59,7 @@ export interface WsProxyDeps {
   observer?: { begin(start: RequestStart): RequestHandle } | undefined;
   describeClient?: ((client: GatewayClientRecord) => { name: string; poolId?: string | undefined; bindingId?: string | undefined }) | undefined;
   providerEnabled?: ((provider: Provider) => boolean) | undefined;
-  sessionAccount?: ((input: { client: GatewayClientRecord; provider: Provider; poolId: string; sessionId: string | undefined; model: () => string | undefined; requireModel?: boolean }) => Promise<string>) | undefined;
+  sessionAccount?: ((input: { client: GatewayClientRecord; provider: Provider; poolId: string; sessionId: string | undefined; model: () => string | undefined; requireModel?: boolean; signal?: AbortSignal }) => Promise<string>) | undefined;
   poolHasMember?: ((poolId: string, provider: Provider, accountId: string) => boolean) | undefined;
   errorBody: (provider: Provider | undefined, status: number, message: string) => string;
   /**
@@ -828,15 +828,9 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
   let earlyClientHead: Buffer = headTooLarge ? Buffer.alloc(0) : clientHead;
   const onClientGoneBeforeBridge = () => {
     clientGoneBeforeBridge = true;
-    earlyClientHead = Buffer.alloc(0);
-    if (!clientSocket.destroyed) clientSocket.destroy();
+    handshake.abort();
+    abandonUpgrade();
   };
-  if (clientGoneBeforeBridge) {
-    onClientGoneBeforeBridge();
-  } else {
-    clientSocket.once("close", onClientGoneBeforeBridge);
-    clientSocket.once("end", onClientGoneBeforeBridge);
-  }
   const detachPreBridgeListeners = () => {
     clientSocket.off("close", onClientGoneBeforeBridge);
     clientSocket.off("end", onClientGoneBeforeBridge);
@@ -884,8 +878,15 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     releaseActive();
   };
 
-  // A graceful drain refuses a handshake that has not bridged yet with 503 at once
-  // and aborts its upstream dial; the async steps below then find it settled.
+  if (clientGoneBeforeBridge) {
+    onClientGoneBeforeBridge();
+    return;
+  }
+  clientSocket.once("close", onClientGoneBeforeBridge);
+  clientSocket.once("end", onClientGoneBeforeBridge);
+
+  // A graceful drain refuses an unbridged handshake with 503 and aborts its
+  // pool admission or upstream dial; the async steps below find it settled.
   slot.onDrain(() => {
     if (preBridgeSettled) return;
     handshake.abort();
@@ -922,6 +923,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
         sessionId,
         model: () => headerModel,
         requireModel: true,
+        signal: handshake.signal,
       }).catch((error: unknown) => {
         assertEnabled();
         const code = statusOf(error);

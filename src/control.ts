@@ -464,7 +464,11 @@ export class ControlRegistry {
       ...(b.thinking === undefined ? {} : { thinking: b.thinking }), ...(b.serviceTier ? { serviceTier: b.serviceTier } : {}), ...(b.allowCredits ? { allowCredits: true } : {}), ...(b.sessionSize ? { sessionSize: b.sessionSize } : {}), ...(b.policyVersion === undefined ? {} : { policyVersion: b.policyVersion }),
       ...(b.reason === undefined ? {} : { reason: b.reason }), ...(b.selectionEvidence ? { selectionEvidence: b.selectionEvidence } : {}), ...(b.observedAt ? { observedAt: b.observedAt } : {}), ...extra });
   }
-  private sessionJobs = new Map<string, Promise<string>>();
+  private sessionJobs = new Map<string, {
+    controller: AbortController;
+    selection: Promise<string>;
+    waiters: number;
+  }>();
   /**
    * The account for one request of a pool-backed gateway client. A named
    * session keeps the member first chosen for it while that member stays in
@@ -475,7 +479,8 @@ export class ControlRegistry {
    * listings) take the first enabled member unless `requireModel` is set
    * (e.g. WebSocket upgrades that must not bypass model-aware admission).
    */
-  async sessionAccount(client: GatewayClientRecord, provider: Provider, poolId: string, sessionId: string | undefined, model: () => string | undefined, evidence: PoolEvidence, timeoutMs = 12_000, requireModel = false): Promise<string> {
+  async sessionAccount(client: GatewayClientRecord, provider: Provider, poolId: string, sessionId: string | undefined, model: () => string | undefined, evidence: PoolEvidence, timeoutMs = 12_000, requireModel = false, signal?: AbortSignal): Promise<string> {
+    signal?.throwIfAborted();
     const key = sessionId === undefined ? undefined : `${client.id}:${provider}:${sessionId}`;
     const pin = key === undefined ? undefined : this.state.sessions?.find(s => s.key === key);
     if (pin && pin.poolId === poolId && this.member(poolId, provider, pin.accountId)) return pin.accountId;
@@ -488,13 +493,43 @@ export class ControlRegistry {
       const pool = this.gatewayPool(poolId, provider);
       return pool.accountIds.find(id => this.member(poolId, provider, id)) ?? reject(503, "no enabled pool account");
     }
-    if (key === undefined) return this.selectSession(client, provider, poolId, undefined, requested, evidence, timeoutMs);
+    if (key === undefined) return this.selectSession(client, provider, poolId, undefined, requested, evidence, timeoutMs, signal);
     let job = this.sessionJobs.get(key);
-    if (!job) {
-      job = this.selectSession(client, provider, poolId, sessionId, requested, evidence, timeoutMs).finally(() => this.sessionJobs.delete(key));
+    if (!job || job.controller.signal.aborted) {
+      const controller = new AbortController();
+      const selection = this.selectSession(client, provider, poolId, sessionId, requested, evidence, timeoutMs, controller.signal)
+        .finally(() => {
+          if (this.sessionJobs.get(key)?.selection === selection) this.sessionJobs.delete(key);
+        });
+      job = { controller, selection, waiters: 0 };
       this.sessionJobs.set(key, job);
     }
-    return job;
+    const admission = job;
+    admission.waiters++;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      // Keep a shared selection alive while another request still needs the pin.
+      if (--admission.waiters === 0 && this.sessionJobs.get(key) === admission)
+        admission.controller.abort(new ControlError(503, "pool admission cancelled"));
+    };
+    let cancel: (() => void) | undefined;
+    try {
+      if (!signal) return await admission.selection;
+      return await new Promise<string>((resolve, reject) => {
+        admission.selection.then(resolve, reject);
+        cancel = () => {
+          release();
+          reject(signal.reason);
+        };
+        if (signal.aborted) cancel();
+        else signal.addEventListener("abort", cancel, { once: true });
+      });
+    } finally {
+      if (cancel) signal?.removeEventListener("abort", cancel);
+      release();
+    }
   }
   /** Synchronous lookup of an existing valid session pin without triggering admission. */
   pinnedSessionAccount(client: GatewayClientRecord, provider: Provider, poolId: string, sessionId: string | undefined): string | undefined {
@@ -523,11 +558,13 @@ export class ControlRegistry {
   private member(poolId: string, provider: Provider, accountId: string): boolean {
     return this.gatewayPool(poolId, provider).accountIds.includes(accountId) && this.store.loadAccounts().some(a => a.id === accountId && a.enabled !== false && !a.retired);
   }
-  private async selectSession(client: GatewayClientRecord, provider: Provider, poolId: string, sessionId: string | undefined, model: string, evidence: PoolEvidence, timeoutMs: number): Promise<string> {
+  private async selectSession(client: GatewayClientRecord, provider: Provider, poolId: string, sessionId: string | undefined, model: string, evidence: PoolEvidence, timeoutMs: number, cancellation?: AbortSignal): Promise<string> {
     const controller = new AbortController();
+    const signal = cancellation ? AbortSignal.any([cancellation, controller.signal]) : controller.signal;
     const timer = setTimeout(() => controller.abort(new ControlError(503, "pool refresh deadline; retry")), timeoutMs);
     try {
-      await evidence.refreshAdmission(this.gatewayPool(poolId, provider).accountIds, provider, model, controller.signal, id => this.member(poolId, provider, id));
+      await evidence.refreshAdmission(this.gatewayPool(poolId, provider).accountIds, provider, model, signal, id => this.member(poolId, provider, id));
+      signal.throwIfAborted();
     } finally { controller.abort(new ControlError(503, "pool admission ended")); clearTimeout(timer); }
     const pool = this.gatewayPool(poolId, provider), now = Date.now();
     const catalogModel = this.catalogModel(pool, model, evidence);

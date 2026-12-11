@@ -1123,12 +1123,13 @@ describe("Codex WebSocket proxy", () => {
 
     // 2. Client TCP FIN ("end") during pending sessionAccount -> never dials upstream and releases active count
     let releasePool!: () => void;
-    let poolEntered!: () => void;
-    const entered = new Promise<void>((r) => { poolEntered = r; });
+    let poolEntered!: (signal: AbortSignal) => void;
+    const entered = new Promise<AbortSignal>((r) => { poolEntered = r; });
     const h2 = await codexHarness(upstream.origin, {
       poolId: "pool-slow",
-      sessionAccount: async () => {
-        poolEntered();
+      sessionAccount: async ({ signal }) => {
+        assert.ok(signal);
+        poolEntered(signal);
         await new Promise<void>((r) => { releasePool = r; });
         return "codex-a";
       },
@@ -1141,11 +1142,10 @@ describe("Codex WebSocket proxy", () => {
         `GET /codex/responses HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: ${key}\r\nauthorization: Bearer ${h2.token}\r\nx-codex-turn-metadata: {"model":"gpt-6.2-sol"}\r\n\r\n`,
       );
     });
-    await entered;
+    const poolSignal = await entered;
     rawClient.end(); // half-close TCP FIN without destroy()
-    await new Promise((r) => setTimeout(r, 25));
+    await waitFor(() => poolSignal.aborted && h2.router.activeRequests() === 0);
     releasePool();
-    await waitFor(() => h2.router.activeRequests() === 0);
     rawClient.destroy();
     assert.equal(upstream.upgrades.length, upgradesBefore, "abandoned pending upgrade never dialed upstream");
   });
@@ -1988,15 +1988,22 @@ describe("WebSocket lifecycle: active accounting, graceful drain and 101 header 
     assert.equal(h.router.activeRequests(), 0);
 
     // A stalled pool selection is refused the same way.
-    let poolEntered!: () => void;
-    const entered = new Promise<void>((r) => { poolEntered = r; });
+    let poolEntered!: (signal: AbortSignal) => void;
+    const entered = new Promise<AbortSignal>((r) => { poolEntered = r; });
     const hp = await codexHarness(upstream.origin, {
       poolId: "pool-stalled",
-      sessionAccount: () => { poolEntered(); return new Promise<string>(() => {}); },
+      sessionAccount: async ({ signal }) => {
+        assert.ok(signal);
+        poolEntered(signal);
+        await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        signal.throwIfAborted();
+        throw new Error("expected pool cancellation");
+      },
     });
     const pendingPool = connectWs(hp.origin, "/codex/responses", { authorization: `Bearer ${hp.token}`, "x-codex-turn-metadata": JSON.stringify({ model: "gpt-6.2-sol" }) });
-    await entered;
+    const poolSignal = await entered;
     const drainPool = hp.router.drainUpgrades();
+    assert.ok(poolSignal.aborted, "drain cancels admission before it can reserve an account");
     assert.equal((await pendingPool).status, 503);
     await drainPool;
     assert.equal(hp.router.activeRequests(), 0);

@@ -32,7 +32,7 @@ export interface RouterDeps {
   /** False while an experimental provider is off; its route then refuses authenticated requests. Absent means on. */
   providerEnabled?: (provider: Provider) => boolean;
   /** The pool member for a pool-backed client's request; rejects with a `status`. */
-  sessionAccount?: (input: { client: GatewayClientRecord; provider: Provider; poolId: string; sessionId: string | undefined; model: () => string | undefined; requireModel?: boolean }) => Promise<string>;
+  sessionAccount?: (input: { client: GatewayClientRecord; provider: Provider; poolId: string; sessionId: string | undefined; model: () => string | undefined; requireModel?: boolean; signal?: AbortSignal }) => Promise<string>;
   /** Synchronous lookup of an existing valid session pin for a pool-backed client. */
   pinnedSessionAccount?: (input: { client: GatewayClientRecord; provider: Provider; poolId: string; sessionId: string | undefined }) => string | undefined;
   /** True while `accountId` remains an enabled member of `poolId` for `provider`. */

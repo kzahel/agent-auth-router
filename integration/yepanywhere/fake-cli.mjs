@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // Synthetic CLI protocol peer, not a model or an official CLI compatibility test.
 import "./offline.mjs";
+import { once, on } from "node:events";
+import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { randomUUID, createHash } from "node:crypto";
 import { appendFileSync, mkdirSync } from "node:fs";
@@ -38,6 +40,13 @@ const config = Object.fromEntries(
     return [[setting.slice(0, at), JSON.parse(setting.slice(at + 1))]];
   }),
 );
+const supportsWebsockets = config["model_providers.aar.supports_websockets"];
+// Only the dedicated WS scenario opts into this fixture behavior. The other
+// Codex scenarios still exercise HTTP even when YA advertises WS to the CLI.
+const useWebSocket =
+  provider === "codex" &&
+  process.env.AAR_TEST_CODEX_WEBSOCKET === "1" &&
+  supportsWebsockets === true;
 const baseUrl =
   provider === "claude"
     ? process.env.ANTHROPIC_BASE_URL
@@ -83,6 +92,7 @@ audit({
   tokenHash: createHash("sha256").update(token).digest("hex"),
   baseUrl,
   modelCatalogUrl: config["model_providers.aar.model_catalog_url"],
+  supportsWebsockets,
 });
 const emit = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 // Claude Code honors a chosen id (--session-id), as YA requests for new sessions.
@@ -166,55 +176,109 @@ const textOf = (value) =>
   typeof value === "string"
     ? value
     : (value ?? []).map((item) => item.text ?? "").join("");
+let webSocket;
+async function webSocketTurn(input, emitDelta, signal) {
+  if (!webSocket || webSocket.readyState !== webSocket.OPEN) {
+    // Use the RFC 6455 implementation already installed by the pinned YA fixture.
+    const require = createRequire(join(process.env.AAR_YA_CHECKOUT, "packages/server/package.json"));
+    const { WebSocket } = require("ws");
+    const url = new URL(`${baseUrl}/responses`);
+    url.protocol = "ws:";
+    webSocket = new WebSocket(url, {
+      headers: { authorization: `Bearer ${token}` },
+      handshakeTimeout: 5_000,
+      perMessageDeflate: false,
+    });
+    webSocket.on("upgrade", (res) => audit({
+      event: "ws-upgrade",
+      path: url.pathname,
+      status: res.statusCode,
+      maxMessageBytes: res.headers["x-codex-websocket-max-message-bytes"],
+    }));
+    webSocket.addEventListener("close", ({ code, wasClean }) =>
+      audit({ event: "ws-close", code, wasClean }));
+    // Turn listeners surface connection errors. Idle errors can occur between turns.
+    webSocket.on("error", () => {});
+    try {
+      await once(webSocket, "open", { signal });
+    } catch (error) {
+      webSocket.terminate();
+      throw error;
+    }
+  }
+
+  const messages = on(webSocket, "message", { close: ["close"], signal });
+  try {
+    webSocket.send(JSON.stringify({ type: "response.create", model, input }));
+    for await (const [data] of messages) {
+      const event = JSON.parse(data.toString());
+      if (event.type === "response.output_text.delta") emitDelta(event.delta);
+      if (event.type === "response.completed") return;
+      if (event.type === "error" || event.type === "response.failed")
+        throw new Error("Synthetic provider WebSocket turn failed");
+    }
+    throw new Error("Synthetic provider WebSocket closed mid-turn");
+  } finally {
+    await messages.return();
+    if (signal.aborted) webSocket.terminate();
+  }
+}
+
+async function httpTurn(input, emitDelta, signal) {
+  const response = await fetch(
+    `${baseUrl}${provider === "claude" ? "/v1/messages" : "/responses"}`,
+    {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ model, input, stream: true }),
+      signal,
+    },
+  );
+  audit({ event: "inference", sessionId, status: response.status });
+  if (!response.ok)
+    throw new Error(`Synthetic provider HTTP ${response.status}`);
+  let pending = "";
+  for await (const chunk of response.body) {
+    pending += Buffer.from(chunk).toString();
+    let end;
+    while ((end = pending.indexOf("\n\n")) >= 0) {
+      const event = pending.slice(0, end);
+      pending = pending.slice(end + 2);
+      emitDelta(JSON.parse(event.slice("data: ".length)).text);
+    }
+  }
+}
+
 // Claude Code keeps the client's input uuid and stamps its replies with it.
 async function turn(text, turnId, inputUuid) {
   const userMessageUuid = persist("user", text, inputUuid);
   active = new AbortController();
   let output = "";
-  try {
-    const response = await fetch(
-      `${baseUrl}${provider === "claude" ? "/v1/messages" : "/responses"}`,
-      {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          "content-type": "application/json",
+  const emitDelta = (delta) => {
+    output += delta;
+    audit({ event: "delta", sessionId, text: delta });
+    if (provider === "codex")
+      emit({
+        method: "item/agentMessage/delta",
+        params: { threadId: sessionId, turnId, itemId: turnId, delta },
+      });
+    else
+      emit({
+        type: "stream_event",
+        session_id: sessionId,
+        uuid: randomUUID(),
+        event: {
+          type: "content_block_delta",
+          index: 0,
+          delta: { type: "text_delta", text: delta },
         },
-        body: JSON.stringify({ model, input: text, stream: true }),
-        signal: active.signal,
-      },
-    );
-    audit({ event: "inference", sessionId, status: response.status });
-    if (!response.ok)
-      throw new Error(`Synthetic provider HTTP ${response.status}`);
-    let pending = "";
-    for await (const chunk of response.body) {
-      pending += Buffer.from(chunk).toString();
-      let end;
-      while ((end = pending.indexOf("\n\n")) >= 0) {
-        const event = pending.slice(0, end);
-        pending = pending.slice(end + 2);
-        const delta = JSON.parse(event.slice("data: ".length)).text;
-        output += delta;
-        audit({ event: "delta", sessionId, text: delta });
-        if (provider === "codex")
-          emit({
-            method: "item/agentMessage/delta",
-            params: { threadId: sessionId, turnId, itemId: turnId, delta },
-          });
-        else
-          emit({
-            type: "stream_event",
-            session_id: sessionId,
-            uuid: randomUUID(),
-            event: {
-              type: "content_block_delta",
-              index: 0,
-              delta: { type: "text_delta", text: delta },
-            },
-          });
-      }
-    }
+      });
+  };
+  try {
+    await (useWebSocket ? webSocketTurn : httpTurn)(text, emitDelta, active.signal);
     const uuid = persist("assistant", output);
     if (provider === "codex") {
       emit({

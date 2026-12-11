@@ -23,6 +23,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { ownerRequest } from "../../src/owner.ts";
 import { StateStore, writePrivateJson } from "../../src/state.ts";
+import { DEFAULT_LIMITS } from "../../src/types.ts";
 
 const checkout = resolve(import.meta.dirname, "../../artifacts/yepanywhere");
 const pin = JSON.parse(
@@ -82,7 +83,11 @@ async function eventually(predicate, message, milliseconds = 20_000) {
   throw new Error(`Timed out: ${message}`);
 }
 
-async function fixture(t, provider, directGrants = true, enrollSecondLive = false) {
+async function fixture(t, provider, {
+  directGrants = true,
+  enrollSecondLive = false,
+  codexWebSocket = false,
+} = {}) {
   const root = mkdtempSync("/tmp/aar-ya-");
   const home = join(root, "ya");
   const data = join(home, "data");
@@ -148,11 +153,32 @@ async function fixture(t, provider, directGrants = true, enrollSecondLive = fals
       `data: ${JSON.stringify({ text: JSON.parse(body).input })}\n\n`,
     );
   });
+  const upstreamWebSockets = [];
+  let webSocketServer;
+  if (codexWebSocket) {
+    const { WebSocketServer } = createRequire(join(checkout, "packages/server/package.json"))("ws");
+    webSocketServer = new WebSocketServer({ server: upstream });
+    webSocketServer.on("headers", (headers) => {
+      headers.push(`x-codex-websocket-max-message-bytes: ${2 * DEFAULT_LIMITS.maxBodyBytes}`);
+    });
+    webSocketServer.on("connection", (peer, request) => {
+      const connection = { peer, request, messages: [] };
+      upstreamWebSockets.push(connection);
+      peer.on("message", (data) => connection.messages.push(JSON.parse(data.toString())));
+      peer.addEventListener("close", ({ code, wasClean }) => {
+        connection.close = { code, wasClean };
+      });
+    });
+  }
   t.after(async () => {
     try {
       const stopped = await Promise.allSettled(
         actors.map((child) => child.stop()),
       );
+      if (webSocketServer) {
+        for (const peer of webSocketServer.clients) peer.terminate();
+        await new Promise((resolve) => webSocketServer.close(resolve));
+      }
       upstream.closeAllConnections();
       await new Promise((resolve) => upstream.close(resolve));
       if (t.passed === false)
@@ -179,12 +205,15 @@ async function fixture(t, provider, directGrants = true, enrollSecondLive = fals
         privateData.connection?.token,
         ...Object.values(privateData.allocations ?? {}).map((a) => a.token),
         ...credentials.map((c) => c.secret),
+        "synthetic-refresh",
       ].filter(Boolean);
       const publicFiles = [
         join(root, "aar/control.json"),
-        ...readdirSync(home, { recursive: true })
-          .filter((name) => name.endsWith(".jsonl"))
-          .map((name) => join(home, name)),
+        ...[home, join(root, "aar")].flatMap((directory) =>
+          readdirSync(directory, { recursive: true })
+            .filter((name) => name.endsWith(".jsonl"))
+            .map((name) => join(directory, name)),
+        ),
       ];
       const surfaces = [
         ...output,
@@ -261,6 +290,7 @@ async function fixture(t, provider, directGrants = true, enrollSecondLive = fals
     AAR_YA_CHECKOUT: checkout,
     AAR_STATE_DIR: store.dir,
     AAR_TEST_PROVIDER: provider,
+    ...(codexWebSocket ? { AAR_TEST_CODEX_WEBSOCKET: "1" } : {}),
     AAR_FAKE_CLI: cli,
     CLAUDE_CODE_EXECUTABLE: cli,
     ANTIGRAVITY_ACP_PATH: join(import.meta.dirname, "fake-agy.mjs"),
@@ -331,7 +361,7 @@ async function fixture(t, provider, directGrants = true, enrollSecondLive = fals
         throw new Error(`${file} startup timeout: ${log}`);
       }),
     ]);
-    return { ...ready, stop, logs: () => log };
+    return { ...ready, exited, stop, logs: () => log };
   }
   let router, ya;
   async function restartRouter() {
@@ -519,6 +549,7 @@ async function fixture(t, provider, directGrants = true, enrollSecondLive = fals
     output,
     apiBodies,
     upstreamRequests,
+    upstreamWebSockets,
     abandoned: () => abandoned,
     restartRouter,
     restartYA,
@@ -544,6 +575,83 @@ async function fixture(t, provider, directGrants = true, enrollSecondLive = fals
     native: () => rows(join(home, "native.jsonl")),
   };
 }
+
+test("codex: YA negotiates WebSockets and AAR gracefully closes the idle connection", { timeout: 60_000 }, async (t) => {
+  const f = await fixture(t, "codex", { codexWebSocket: true });
+  const relay = await f.controlRelay();
+  await f.connect({ socketPath: relay.socket });
+  const message = "over-websocket";
+  const created = await f.start({
+    provider: "codex",
+    model: "synthetic-model",
+    routerAccountId: "selected",
+    message,
+  });
+  assert.ok(created.started, JSON.stringify(created.value));
+  const info = relay.replies.find(({ path }) => path === "/v1/info").value;
+  assert.ok(info.capabilities.includes("codex-websocket-v1"));
+  assert.ok(info.capabilities.includes("binding-transport-v1"));
+  const commit = relay.replies.find(({ path }) => path === "/v1/bindings/commit").value;
+  assert.equal(commit.state, "committed");
+  assert.deepEqual(commit.transport, {
+    kind: "http-gateway-v1",
+    basePath: "/codex",
+    authMethods: ["bearer"],
+    modelCatalogPath: "/codex/models",
+    supportsWebsockets: true,
+  });
+
+  const spawn = await eventually(() => f.native().find((row) => row.event === "spawn"),
+    "YA launches the native Codex peer");
+  assert.equal(spawn.supportsWebsockets, true, "YA passed -c model_providers.aar.supports_websockets=true");
+  assert.equal(spawn.baseUrl, `${f.router().origin}/codex`);
+  const allocation = f.privateState().allocations[commit.id];
+  assert.equal(spawn.tokenHash, hash(allocation.token));
+
+  const upstream = await eventually(() => {
+    const [connection] = f.upstreamWebSockets;
+    return connection?.messages.length && connection;
+  }, "mock upstream receives a Codex WebSocket turn");
+  assert.equal(f.upstreamWebSockets.length, 1);
+  assert.equal(upstream.request.url, "/backend-api/codex/responses");
+  assert.equal(upstream.request.headers.authorization, "Bearer synthetic-codex-selected-access");
+  assert.equal(upstream.request.headers["chatgpt-account-id"], "synthetic-selected");
+  assert.deepEqual(upstream.messages, [{ type: "response.create", model: "synthetic-model", input: message }]);
+  const upgrade = f.native().find((row) => row.event === "ws-upgrade");
+  assert.deepEqual(upgrade, {
+    provider: "codex",
+    event: "ws-upgrade",
+    path: "/codex/responses",
+    status: 101,
+    maxMessageBytes: String(DEFAULT_LIMITS.maxBodyBytes),
+  });
+  assert.equal((await f.owner("overview")).activeRequests, 1, "the running WS turn holds one active slot");
+
+  const responseText = `ROUTER:${message}`;
+  upstream.peer.send(JSON.stringify({ type: "response.output_text.delta", delta: responseText }));
+  upstream.peer.send(JSON.stringify({ type: "response.completed", response: { id: "resp_fixture" } }));
+  const { processId, sessionId } = created.value;
+  await eventually(async () =>
+    (await f.api("/processes")).value.processes.some((p) => p.id === processId && p.state === "idle"),
+  "YA finishes the WebSocket turn");
+  const detail = await f.api(`/projects/${Buffer.from(f.project).toString("base64url")}/sessions/${sessionId}`);
+  assert.ok(JSON.stringify(detail.value).includes(responseText), "YA reads the routed WS response");
+  assert.equal(f.sessionMetadata().sessions[sessionId].routerBinding.id, commit.id);
+  assert.equal(upstream.peer.readyState, upstream.peer.OPEN);
+  assert.equal(f.native().some((row) => row.event === "ws-close"), false);
+  assert.equal(f.native().some((row) => row.event === "inference"), false, "the CLI used its WS transport");
+  assert.equal((await f.owner("overview")).activeRequests, 0, "the open, idle WS holds no active slot");
+
+  // The router fixture handles SIGTERM with close(false). Check the exit status
+  // so the actor's forced cleanup fallback cannot make a hung drain pass.
+  await f.router().stop();
+  assert.deepEqual(await f.router().exited, [0, null], "graceful router shutdown completes");
+  const closed = await eventually(() => f.native().find((row) => row.event === "ws-close"),
+    "the still-running CLI sees the router's close");
+  assert.deepEqual([closed.code, closed.wasClean], [1001, true]);
+  assert.deepEqual(await eventually(() => upstream.close, "the upstream sees the router's close"),
+    { code: 1001, wasClean: true });
+});
 
 for (const provider of ["codex", "claude"]) {
   test(`${provider}: real YA and AAR preserve the manual route lifecycle`, {
@@ -1021,7 +1129,7 @@ for (const provider of ["codex", "claude"]) {
 
 for (const provider of ["codex", "claude"]) {
   test(`${provider}: pools expose quotas, rotate fresh starts and preserve resumed pins`, { timeout: 180_000 }, async t => {
-    const f = await fixture(t, provider, false, true);
+    const f = await fixture(t, provider, { directGrants: false, enrollSecondLive: true });
     await f.connect({ socketPath: f.router().socket });
     assert.deepEqual((await f.api("/agent-auth-router/accounts")).value.accounts, []);
     const pool = { id: randomUUID(), name: "Personal", provider, policy: "round-robin", accountIds: ["selected", "other"], revision: 0 };

@@ -111,8 +111,8 @@ export async function startRouter(store: StateStore, quotaOptions: QuotaReadOpti
     providerEnabled: provider => store.providerEnabled(provider),
     describeClient: client => control?.registry.describeClient(client) ?? { name: client.name },
     onCyberAccessResponse: (observation) => events?.write("cyber-access", observation),
-    sessionAccount: ({ client, provider, poolId, sessionId, model, requireModel }) => control
-      ? control.registry.sessionAccount(client, provider, poolId, sessionId, model, control.evidence, undefined, requireModel)
+    sessionAccount: ({ client, provider, poolId, sessionId, model, requireModel, signal }) => control
+      ? control.registry.sessionAccount(client, provider, poolId, sessionId, model, control.evidence, undefined, requireModel, signal)
       : Promise.reject(Object.assign(new Error("gateway pools need the control socket"), { status: 503 })),
     pinnedSessionAccount: ({ client, provider, poolId, sessionId }) => control?.registry.pinnedSessionAccount(client, provider, poolId, sessionId),
     poolHasMember: (poolId, provider, accountId) => control ? control.registry.poolHasMember(poolId, provider, accountId) : false,

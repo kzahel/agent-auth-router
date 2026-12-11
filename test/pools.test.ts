@@ -45,6 +45,46 @@ test("pool round robin is atomic, durable and idempotent through commit, cancell
   assert.equal(readFileSync(join(f.store.dir, "control.json"), "utf8").includes(f.token), false);
 });
 
+test("cancelled gateway pool admission writes no pin and keeps a shared selection for remaining requests", async (t) => {
+  const f = fixture();
+  const client = { id: "gateway-client", name: "Gateway" } as GatewayClientRecord;
+  let releaseRefresh!: () => void;
+  const gate = new Promise<void>(resolve => { releaseRefresh = resolve; });
+  const signals: AbortSignal[] = [];
+  const refreshAdmission = f.evidence.refreshAdmission.bind(f.evidence);
+  t.mock.method(f.evidence, "refreshAdmission", async (...args: Parameters<PoolEvidence["refreshAdmission"]>) => {
+    signals.push(args[3]);
+    await gate;
+    await refreshAdmission(...args);
+  });
+  const model = f.allocation().model;
+  const select = (id: string, signal?: AbortSignal) =>
+    f.registry.sessionAccount(client, "claude", f.pool.id, id, () => model, f.evidence, undefined, true, signal);
+  const pin = (id: string) => f.registry.pinnedSessionAccount(client, "claude", f.pool.id, id);
+  const a = new AbortController(), b = new AbortController();
+  const abandoned = Promise.all([
+    assert.rejects(select("abandoned", a.signal), { name: "AbortError" }),
+    assert.rejects(select("abandoned", b.signal), { name: "AbortError" }),
+  ]);
+  a.abort();
+  assert.equal(signals[0]!.aborted, false);
+  b.abort();
+  assert.equal(signals[0]!.aborted, true);
+  await abandoned;
+
+  const c = new AbortController();
+  const cancelled = assert.rejects(select("shared", c.signal), { name: "AbortError" });
+  const remaining = select("shared");
+  assert.equal(signals.length, 2, "each session coalesces its selection");
+  c.abort();
+  assert.equal(signals[1]!.aborted, false);
+  releaseRefresh();
+  await cancelled;
+  assert.equal(await remaining, "a", "the aborted selection never advanced the pool");
+  assert.equal(pin("abandoned"), undefined);
+  assert.equal(pin("shared"), "a");
+});
+
 test("pool edits are scoped, revision checked, and revoke removed pins without switching", async () => {
   const f = fixture(); await f.evidence.refresh("a");
   const body = { ...f.allocation(), policy: "manual", accountId: "a" };
