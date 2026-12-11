@@ -144,6 +144,110 @@ describe("usage tap", () => {
     assert.equal(tap3.lastEventStatus, 429);
   });
 
+  test("oversized error events ignore nested status: 429 decoys and extract genuine top-level error/response.error fields", () => {
+    // 403 error with nested "status": 429 and "retry_after": 60 in payload must NOT misclassify as 429.
+    const tap403 = new UsageTap("codex", "application/json", { model: () => {}, delta: () => {} });
+    const payload403 = JSON.stringify({
+      type: "error",
+      status: 403,
+      error: { code: "permission_denied", message: `nested {"status": 429, "code": "rate_limit", "retry_after": 60} ${"x".repeat(MAX_EVENT_CHARS + 128)}` },
+      nested: { status: 429, code: "rate_limit_exceeded", retry_after: 99 },
+    });
+    tap403.push(Buffer.from(payload403, "utf8"));
+    assert.equal(tap403.flushEvent(), "error");
+    assert.equal(tap403.lastEventStatus, 403);
+    assert.equal(tap403.lastEventRetryAfter, undefined);
+
+    // Oversized response.failed with status_code: 403 and nested 429 decoy inside response.output.
+    const tapFailed403 = new UsageTap("codex", "application/json", { model: () => {}, delta: () => {} });
+    const payloadFailed403 = JSON.stringify({
+      type: "response.failed",
+      response: {
+        status_code: 403,
+        output: [{ status: 429, text: "y".repeat(MAX_EVENT_CHARS + 128), retry_after: 45 }],
+        error: { code: "forbidden" },
+      },
+    });
+    tapFailed403.push(Buffer.from(payloadFailed403, "utf8"));
+    assert.equal(tapFailed403.flushEvent(), "response.failed");
+    assert.equal(tapFailed403.lastEventStatus, 403);
+    assert.equal(tapFailed403.lastEventRetryAfter, undefined);
+
+    // Genuine oversized response.failed with rate_limit_exceeded and retry_after inside response.error in tail.
+    const tap429 = new UsageTap("codex", "application/json", { model: () => {}, delta: () => {} });
+    const payload429 = JSON.stringify({
+      type: "response.failed",
+      response: {
+        output: [{ text: "z".repeat(MAX_EVENT_CHARS + 128) }],
+        error: { code: "rate_limit_exceeded", retry_after: 25 },
+      },
+    });
+    tap429.push(Buffer.from(payload429, "utf8"));
+    assert.equal(tap429.flushEvent(), "response.failed");
+    assert.equal(tap429.lastEventStatus, 429);
+    assert.equal(tap429.lastEventRetryAfter, "25");
+  });
+
+  test("UsageTap.flushEvent is chunk-boundary independent for overflowing events (1-chunk vs 2-chunk)", () => {
+    const evalChunks = (payload: Buffer, splitAt?: number) => {
+      const totals = zeroUsage();
+      const tap = new UsageTap("codex", "application/json", {
+        model: () => {},
+        delta: (change) => { for (const f of USAGE_FIELDS) totals[f] += change[f]; },
+      });
+      if (splitAt === undefined) {
+        tap.push(payload);
+      } else {
+        tap.push(payload.subarray(0, splitAt));
+        tap.push(payload.subarray(splitAt));
+      }
+      const eventType = tap.flushEvent();
+      return { eventType, totals, final: tap.accumulator.final, status: tap.lastEventStatus, retryAfter: tap.lastEventRetryAfter };
+    };
+
+    // Case 1: top-level type in head (< 8 KiB) + usage in tail.
+    const pHead = Buffer.from(JSON.stringify({
+      padding: "p".repeat(1024),
+      type: "response.completed",
+      response: { output: [{ content: "a".repeat(MAX_EVENT_CHARS + 500) }], usage: { input_tokens: 15, output_tokens: 6 } },
+    }), "utf8");
+    const head1 = evalChunks(pHead);
+    assert.equal(head1.eventType, "response.completed");
+    assert.equal(head1.totals.input, 15);
+    assert.equal(head1.totals.output, 6);
+    for (const split of [4096, 8192, 512 * 1024, MAX_EVENT_CHARS - 100]) {
+      assert.deepEqual(evalChunks(pHead, split), head1, `head-type split at ${split}`);
+    }
+
+    // Case 2: top-level type between 8 KiB and 512 KiB (outside retained head & tail).
+    // 1-chunk and 2-chunk must yield the EXACT same result (previously 2-chunk inspected 512 KiB while 1-chunk inspected 8 KiB).
+    const pMid = Buffer.from(JSON.stringify({
+      padding: "m".repeat(16 * 1024),
+      type: "response.completed",
+      response: { output: [{ content: "b".repeat(MAX_EVENT_CHARS + 500) }], usage: { input_tokens: 21, output_tokens: 9 } },
+    }), "utf8");
+    const mid1 = evalChunks(pMid);
+    assert.equal(mid1.eventType, undefined);
+    assert.equal(mid1.totals.input, 21);
+    assert.equal(mid1.totals.output, 9);
+    for (const split of [4096, 32 * 1024, 512 * 1024]) {
+      assert.deepEqual(evalChunks(pMid, split), mid1, `mid-type split at ${split}`);
+    }
+
+    // Case 3: top-level type in tail + usage in tail.
+    const pTail = Buffer.from(JSON.stringify({
+      response: { output: [{ content: "c".repeat(MAX_EVENT_CHARS + 500) }], usage: { input_tokens: 33, output_tokens: 11 } },
+      type: "response.completed",
+    }), "utf8");
+    const tail1 = evalChunks(pTail);
+    assert.equal(tail1.eventType, "response.completed");
+    assert.equal(tail1.totals.input, 33);
+    assert.equal(tail1.totals.output, 11);
+    for (const split of [4096, 512 * 1024, pTail.length - 100]) {
+      assert.deepEqual(evalChunks(pTail, split), tail1, `tail-type split at ${split}`);
+    }
+  });
+
   test("non-streaming JSON, malformed and unknown events", () => {
     const json = run("claude", "application/json", [JSON.stringify({ type: "message", model: "claude-y", usage: { input_tokens: 3, output_tokens: 9 } })]);
     assert.deepEqual(json.totals, { input: 3, cacheRead: 0, cacheWrite: 0, output: 9, reasoning: 0, cacheWrite1h: 0, webSearches: 0 });

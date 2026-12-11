@@ -93,6 +93,8 @@ export function createRouter(deps: RouterDeps): RouterServer {
 
   interface BodyBudget {
     reserve(bytes: number): void;
+    reserveUpTo(maxBytes: number): number;
+    release(bytes: number): void;
     adjust(newTotal: number): void;
     releaseAll(): void;
   }
@@ -106,6 +108,22 @@ export function createRouter(deps: RouterDeps): RouterServer {
         }
         bufferedBodyBytes += bytes;
         held += bytes;
+      },
+      reserveUpTo(maxBytes: number): number {
+        if (maxBytes <= 0) return 0;
+        const available = Math.max(0, limits.maxTotalBodyBytes - bufferedBodyBytes);
+        const take = Math.min(maxBytes, available);
+        if (take > 0) {
+          bufferedBodyBytes += take;
+          held += take;
+        }
+        return take;
+      },
+      release(bytes: number): void {
+        if (bytes <= 0) return;
+        const drop = Math.min(bytes, held);
+        bufferedBodyBytes -= drop;
+        held -= drop;
       },
       adjust(newTotal: number): void {
         const clamped = Math.max(0, newTotal);
@@ -234,27 +252,46 @@ export function createRouter(deps: RouterDeps): RouterServer {
       // change stops a request still being read. A stream already relayed drains.
       const assertEnabled = () => { if (deps.providerEnabled?.(provider) === false) throw new HttpError(403, providerDisabledMessage(provider)); };
       assertEnabled();
+      interface InspectedBody extends RequestMetadata {
+        sessionId?: string;
+      }
       let body: Buffer | undefined;
-      // A client-compressed body is forwarded as sent; metadata comes from a bounded decoded copy.
+      // A client-compressed body is forwarded as sent; lightweight metadata is
+      // extracted from a budget-bounded decoded copy and the copy is dropped immediately.
       const clientEncoding = contentEncoding(req.headers);
       const decodeMax = Math.min(limits.maxBodyBytes, MAX_INSPECT_DECODE_BYTES);
-      let inspected: Buffer | undefined;
-      let inspectedReady = false;
-      let bodyMetaCache: RequestMetadata | undefined;
+      let inspectedMeta: InspectedBody | undefined;
       const readRequest = async () => {
         if (body !== undefined) return body;
         body = await readBody(req, limits.maxBodyBytes, budget);
         return body;
       };
-      const getInspected = async (): Promise<Buffer> => {
-        if (!inspectedReady) {
-          inspectedReady = true;
-          const read = await readRequest();
-          inspected = clientEncoding ? await decodeForInspection(read, clientEncoding, decodeMax) ?? Buffer.alloc(0) : read;
+      const inspectBody = async (): Promise<InspectedBody> => {
+        if (inspectedMeta !== undefined) return inspectedMeta;
+        const read = await readRequest();
+        if (!clientEncoding) {
+          const parsed = inspectRequestMetadata(read);
+          const sessionId = clientSessionId(provider, req.headers, read);
+          inspectedMeta = { ...parsed, ...(sessionId ? { sessionId } : {}) };
+          return inspectedMeta;
         }
-        return inspected!;
+        const decodeBudget = budget.reserveUpTo(decodeMax);
+        if (decodeBudget <= 0) {
+          const sessionId = clientSessionId(provider, req.headers, Buffer.alloc(0));
+          inspectedMeta = sessionId ? { sessionId } : {};
+          return inspectedMeta;
+        }
+        try {
+          const decoded = await decodeForInspection(read, clientEncoding, decodeBudget);
+          const source = decoded ?? Buffer.alloc(0);
+          const parsed = inspectRequestMetadata(source);
+          const sessionId = clientSessionId(provider, req.headers, source);
+          inspectedMeta = { ...parsed, ...(sessionId ? { sessionId } : {}) };
+          return inspectedMeta;
+        } finally {
+          budget.release(decodeBudget);
+        }
       };
-      const bodyMetadata = (): RequestMetadata => (bodyMetaCache ??= inspectRequestMetadata(inspected!));
       const recordOversized = (knownAccountId: string | undefined, error: HttpError) => {
         if (!knownAccountId || !deps.observer || tracking.handle) return;
         const coord = deps.coordinators.get(knownAccountId);
@@ -274,19 +311,21 @@ export function createRouter(deps: RouterDeps): RouterServer {
       if (decision.poolId === undefined) accountId = decision.accountId;
       else {
         const poolId = decision.poolId;
-        const headerSessionId = clientSessionId(provider, req.headers, Buffer.alloc(0));
-        const pinnedAccount = deps.pinnedSessionAccount?.({ client: decision.client, provider, poolId, sessionId: headerSessionId });
-        let read: Buffer;
+        let inspectedBody: InspectedBody;
         try {
-          read = await getInspected();
+          inspectedBody = await inspectBody();
         } catch (error) {
-          if (error instanceof HttpError && error.status === 413) recordOversized(pinnedAccount, error);
+          if (error instanceof HttpError && error.status === 413) {
+            const headerSessionId = clientSessionId(provider, req.headers, Buffer.alloc(0));
+            const pinnedAccount = deps.pinnedSessionAccount?.({ client: decision.client, provider, poolId, sessionId: headerSessionId });
+            recordOversized(pinnedAccount, error);
+          }
           throw error;
         }
         meta.poolId = poolId;
         assertEnabled();
         if (!deps.sessionAccount) throw new HttpError(503, "gateway pools are unavailable");
-        accountId = await deps.sessionAccount({ client: decision.client, provider, poolId, sessionId: clientSessionId(provider, req.headers, read), model: () => bodyMetadata().model })
+        accountId = await deps.sessionAccount({ client: decision.client, provider, poolId, sessionId: inspectedBody.sessionId, model: () => inspectedBody.model })
           .catch((error: unknown) => { assertEnabled(); throw new HttpError(statusOf(error) === 403 ? 403 : 503, error instanceof Error ? error.message : "pool selection failed"); });
       }
       meta.account = accountId;
@@ -305,17 +344,16 @@ export function createRouter(deps: RouterDeps): RouterServer {
       const needsBodyInspection =
         (provider === "codex" && route.path === "/responses") ||
         (deps.observer !== undefined && (antigravityInference || (provider === "claude" && !req.headers["x-claude-code-session-id"])));
-      if (needsBodyInspection) await getInspected();
-      const cyberAccess = provider === "codex" && route.path === "/responses" ? bodyMetadata().cyberAccess : undefined;
+      const inspectedBody = needsBodyInspection ? await inspectBody() : inspectedMeta;
+      const cyberAccess = provider === "codex" && route.path === "/responses" ? inspectedBody?.cyberAccess : undefined;
       const bodyLength = body.length;
-      const modelForObserver = antigravityInference ? bodyMetadata().model : undefined;
+      const modelForObserver = antigravityInference ? inspectedBody?.model : undefined;
       const sessionIdForObserver = antigravityInference
         ? undefined
-        : clientSessionId(provider, req.headers, inspected ?? Buffer.alloc(0));
+        : (inspectedBody?.sessionId ?? clientSessionId(provider, req.headers, Buffer.alloc(0)));
       const outgoing = await compressForUpstream(body, deps.requestCompression?.(provider) ?? "off", clientEncoding);
       // Release the original uncompressed buffer before upstream I/O so peak memory tracks only `outgoing`.
       body = undefined;
-      inspected = undefined;
       budget.adjust(outgoing.body.length);
 
       let clientClosed = false;

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { clientSessionId } from "../src/events.ts";
-import { FULL_JSON_INSPECT_MAX_BYTES, inspectFramedMetadata, inspectRequestMetadata, turnMetadataModel, turnMetadataSessionId } from "../src/inspect.ts";
+import { FULL_JSON_INSPECT_MAX_BYTES, inspectFramedMetadata, inspectOversizedError, inspectRequestMetadata, inspectTopLevelType, turnMetadataModel, turnMetadataSessionId } from "../src/inspect.ts";
 
 describe("bounded request metadata inspection", () => {
   test("extracts model and cyber access from small JSON bodies", () => {
@@ -99,5 +99,73 @@ describe("bounded request metadata inspection", () => {
     // Oversized or malformed turn metadata headers are ignored cleanly.
     assert.equal(turnMetadataModel({ "x-codex-turn-metadata": "x".repeat(9000) }), undefined);
     assert.equal(turnMetadataModel({ "x-codex-turn-metadata": "not-json" }), undefined);
+  });
+
+  test("duplicate top-level keys follow last-key-wins semantics including null and non-matching types", () => {
+    const pad = "X".repeat(FULL_JSON_INSPECT_MAX_BYTES + 4096);
+    // Small JSON (JSON.parse path) and large JSON (Buffer scanner path) must agree on duplicate keys.
+    const smallNullModel = Buffer.from('{"model":"a","model":null}', "utf8");
+    const largeNullModel = Buffer.from(`{"pad":"${pad}","model":"a","model":null}`, "utf8");
+    assert.ok(smallNullModel.length <= FULL_JSON_INSPECT_MAX_BYTES);
+    assert.ok(largeNullModel.length > FULL_JSON_INSPECT_MAX_BYTES);
+    assert.equal(inspectRequestMetadata(smallNullModel).model, undefined);
+    assert.equal(inspectRequestMetadata(largeNullModel).model, undefined);
+
+    const largeWrongType = Buffer.from(`{"model":"a","pad":"${pad}","model":123}`, "utf8");
+    assert.equal(inspectRequestMetadata(largeWrongType).model, undefined);
+
+    const largeClearedProgram = Buffer.from(
+      `{"model":"gpt-6.2-sol","access_programs":{"cyber":"daybreak_blue"},"pad":"${pad}","access_programs":null}`,
+      "utf8",
+    );
+    assert.deepEqual(inspectRequestMetadata(largeClearedProgram), { model: "gpt-6.2-sol" });
+
+    const largeOverwrittenModel = Buffer.from(`{"model":"old","pad":"${pad}","model":"new-model"}`, "utf8");
+    assert.deepEqual(inspectRequestMetadata(largeOverwrittenModel), { model: "new-model" });
+
+    // Framed head+tail: later null/invalid keys in tail clear earlier valid keys in head.
+    assert.deepEqual(
+      inspectFramedMetadata(
+        '{"type":"response.create","model":"a","access_programs":{"cyber":"daybreak_blue"},"input":["AAAA',
+        'ZZZZ"],"model":null,"type":123,"access_programs":null}',
+      ),
+      {},
+    );
+    assert.equal(
+      inspectTopLevelType('{"type":"response.completed","pad":"AAAA', 'ZZZZ","type":null}'),
+      undefined,
+    );
+    // Reverse scan inside tail itself also respects last-key-wins when later duplicate is null.
+    assert.deepEqual(
+      inspectFramedMetadata('{"input":["AAAA', 'ZZZZ"],"model":"a","model":null}'),
+      {},
+    );
+  });
+
+  test("inspectOversizedError reads only top-level error/response.error fields and ignores nested 429 decoys", () => {
+    // 403 error containing nested "status": 429 and rate_limit string inside message/details must NOT become 429.
+    assert.deepEqual(
+      inspectOversizedError(
+        '{"type":"error","status":403,"error":{"code":"forbidden","message":"upstream said {\\"status\\":429,\\"code\\":\\"rate_limit\\",\\"retry_after\\":60} AAAA',
+        'ZZZZ"},"debug":{"status":429,"retry_after":99}}',
+      ),
+      { status: 403 },
+    );
+    // response.failed with status_code 403 and nested decoy inside output array.
+    assert.deepEqual(
+      inspectOversizedError(
+        '{"type":"response.failed","response":{"status_code":403,"output":[{"text":"AAAA',
+        'ZZZZ","status":429,"retry_after":15}],"error":{"code":"permission_denied"}}}',
+      ),
+      { status: 403 },
+    );
+    // Genuine oversized response.failed with rate_limit_exceeded and retry_after inside response.error in tail.
+    assert.deepEqual(
+      inspectOversizedError(
+        '{"type":"response.failed","response":{"output":[{"text":"AAAA',
+        'ZZZZ"}],"error":{"code":"rate_limit_exceeded","retry_after":30}}}',
+      ),
+      { status: 429, retryAfter: "30" },
+    );
   });
 });

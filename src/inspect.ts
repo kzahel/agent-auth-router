@@ -77,10 +77,10 @@ export function inspectFramedMetadata(head: string, tail: string): RequestMetada
   }
   const fromHead = head ? scanTopLevelForward(Buffer.from(head, "utf8")) : {};
   const fromTail = tail ? scanTopLevelBackward(Buffer.from(tail, "utf8")) : {};
-  // Tail entries appear later in the JSON object, so they fill in or supersede head entries.
-  const type = fromTail.type ?? fromHead.type;
-  const model = fromTail.model ?? fromHead.model;
-  const program = fromTail.program ?? fromHead.program;
+  // Tail entries appear later in the JSON object, so they fill in or supersede head entries (including null/invalid clears).
+  const type = fromTail.hasType ? fromTail.type : fromHead.type;
+  const model = fromTail.hasModel ? fromTail.model : fromHead.model;
+  const program = fromTail.hasProgram ? fromTail.program : fromHead.program;
   return {
     ...(type ? { type } : {}),
     ...(model ? { model } : {}),
@@ -90,9 +90,57 @@ export function inspectFramedMetadata(head: string, tail: string): RequestMetada
 
 /** Extracts top-level `"type"` from a truncated prefix (head) or suffix (tail) of a JSON object. */
 export function inspectTopLevelType(head: string, tail = ""): string | undefined {
-  const fromTail = tail ? scanTopLevelBackward(Buffer.from(tail, "utf8")).type : undefined;
-  if (fromTail) return fromTail;
+  const fromTail = tail ? scanTopLevelBackward(Buffer.from(tail, "utf8")) : undefined;
+  if (fromTail?.hasType) return fromTail.type;
   return head ? scanTopLevelForward(Buffer.from(head, "utf8")).type : undefined;
+}
+
+export interface EventErrorMetadata {
+  status?: number;
+  retryAfter?: string;
+}
+
+/**
+ * Extracts HTTP-equivalent `status` and `retryAfter` strictly from top-level
+ * event fields, `"error"`, or `"response"` / `"response.error"` in a bounded
+ * head+tail pair of an oversized event. Never matches nested payload decoys.
+ */
+export function inspectOversizedError(head: string, tail: string): EventErrorMetadata {
+  const headBuf = head ? Buffer.from(head, "utf8") : Buffer.alloc(0);
+  const tailBuf = tail ? Buffer.from(tail, "utf8") : Buffer.alloc(0);
+  const headTop = scanEventErrorForward(headBuf);
+  const tailTop = scanEventErrorBackward(tailBuf, headTop.truncatedTopKey, headTop.truncatedResponseKey);
+
+  const statusRaw = tailTop.hasStatus ? tailTop.status : headTop.status;
+  const topCode = tailTop.hasCode ? tailTop.code : headTop.code;
+  const topRetry = tailTop.hasRetryAfter ? tailTop.retryAfter : headTop.retryAfter;
+
+  const mergedError = tailTop.hasError
+    ? tailTop.error
+    : tailTop.truncatedError
+      ? mergeErrorFields(headTop.error, tailTop.truncatedError)
+      : headTop.error;
+
+  const mergedResponse = tailTop.hasResponse
+    ? tailTop.response
+    : tailTop.truncatedResponse
+      ? mergeResponseFields(headTop.response, tailTop.truncatedResponse)
+      : headTop.response;
+
+  const errObj = mergedError ?? mergedResponse?.error;
+  const effectiveStatus = statusRaw ?? errObj?.status ?? mergedResponse?.statusCode;
+  const code = errObj?.code ?? errObj?.type ?? topCode;
+  let status: number | undefined;
+  if (effectiveStatus !== undefined && effectiveStatus >= 400 && effectiveStatus < 600) {
+    status = Math.trunc(effectiveStatus);
+  } else if (code && /rate_limit|too_many_requests|usage_limit/i.test(code)) {
+    status = 429;
+  }
+  const retryAfter = topRetry ?? errObj?.retryAfter;
+  return {
+    ...(status !== undefined ? { status } : {}),
+    ...(retryAfter !== undefined ? { retryAfter } : {}),
+  };
 }
 
 function parseTurnMetadataHeader(headers: IncomingHttpHeaders): Record<string, unknown> | undefined {
@@ -249,39 +297,55 @@ function decodeTopLevelKey(buf: Buffer, start: number, end: number): string {
 }
 
 interface ScannedFields {
-  type?: string;
-  model?: string;
-  program?: string;
+  type?: string | undefined;
+  model?: string | undefined;
+  program?: string | undefined;
+  hasType?: boolean;
+  hasModel?: boolean;
+  hasProgram?: boolean;
 }
 
 function recordField(target: ScannedFields, key: string, buf: Buffer, valStart: number, valEnd: number, overwrite: boolean): void {
   const valLen = valEnd - valStart;
-  if (key === "type" && valLen <= MAX_TYPE_VALUE_BYTES) {
-    if (!overwrite && target.type !== undefined) return;
-    try {
-      const parsed = validEventType(JSON.parse(buf.subarray(valStart, valEnd).toString("utf8")));
-      if (parsed !== undefined) target.type = parsed;
-    } catch { /* ignore */ }
-  } else if (key === "model" && valLen <= MAX_MODEL_VALUE_BYTES) {
-    if (!overwrite && target.model !== undefined) return;
-    try {
-      const parsed = validModel(JSON.parse(buf.subarray(valStart, valEnd).toString("utf8")));
-      if (parsed !== undefined) target.model = parsed;
-    } catch { /* ignore */ }
-  } else if (key === "access_programs" && valLen <= MAX_ACCESS_PROGRAMS_BYTES) {
-    if (!overwrite && target.program !== undefined) return;
-    try {
-      const parsed = JSON.parse(buf.subarray(valStart, valEnd).toString("utf8")) as { cyber?: unknown } | null;
-      const program = validCyberProgram(parsed?.cyber);
-      if (program !== undefined) target.program = program;
-    } catch { /* ignore */ }
+  if (key === "type") {
+    if (!overwrite && target.hasType) return;
+    target.hasType = true;
+    target.type = undefined;
+    if (valLen <= MAX_TYPE_VALUE_BYTES) {
+      try {
+        target.type = validEventType(JSON.parse(buf.subarray(valStart, valEnd).toString("utf8")));
+      } catch { /* invalid value clears earlier value */ }
+    }
+  } else if (key === "model") {
+    if (!overwrite && target.hasModel) return;
+    target.hasModel = true;
+    target.model = undefined;
+    if (valLen <= MAX_MODEL_VALUE_BYTES) {
+      try {
+        target.model = validModel(JSON.parse(buf.subarray(valStart, valEnd).toString("utf8")));
+      } catch { /* invalid value clears earlier value */ }
+    }
+  } else if (key === "access_programs") {
+    if (!overwrite && target.hasProgram) return;
+    target.hasProgram = true;
+    target.program = undefined;
+    if (valLen <= MAX_ACCESS_PROGRAMS_BYTES) {
+      try {
+        const parsed = JSON.parse(buf.subarray(valStart, valEnd).toString("utf8")) as { cyber?: unknown } | null;
+        target.program = validCyberProgram(parsed?.cyber);
+      } catch { /* invalid value clears earlier value */ }
+    }
   }
 }
 
-function scanTopLevelForward(buf: Buffer): ScannedFields {
-  const out: ScannedFields = {};
-  let pos = skipWs(buf, 0);
-  if (pos >= buf.length || buf[pos] !== 0x7b) return out;
+function walkObjectForward(
+  buf: Buffer,
+  openPos: number,
+  onComplete: (key: string, valStart: number, valEnd: number) => void,
+  onTruncated?: (key: string, valStart: number) => void,
+): void {
+  let pos = skipWs(buf, openPos);
+  if (pos >= buf.length || buf[pos] !== 0x7b) return;
   pos++;
   while (pos < buf.length) {
     pos = skipWs(buf, pos);
@@ -293,32 +357,38 @@ function scanTopLevelForward(buf: Buffer): ScannedFields {
     pos = skipWs(buf, keyEnd);
     if (pos >= buf.length || buf[pos] !== 0x3a) break;
     const valStart = skipWs(buf, pos + 1);
+    if (valStart >= buf.length) break;
     const valEnd = skipValue(buf, valStart);
-    if (valEnd < 0) break;
-
-    if (key === "type" || key === "model" || key === "access_programs") {
-      recordField(out, key, buf, valStart, valEnd, true);
+    if (valEnd < 0) {
+      onTruncated?.(key, valStart);
+      break;
     }
-
+    onComplete(key, valStart, valEnd);
     pos = skipWs(buf, valEnd);
     if (pos >= buf.length) break;
     if (buf[pos] === 0x2c) { pos++; continue; }
     break;
   }
-  return out;
 }
 
-function scanTopLevelBackward(buf: Buffer): ScannedFields {
-  const out: ScannedFields = {};
-  let pos = skipWsBackward(buf, buf.length - 1);
-  if (pos < 0 || buf[pos] !== 0x7d) return out;
+function walkObjectBackward(
+  buf: Buffer,
+  closePos: number,
+  onComplete: (key: string, valStart: number, valEnd: number) => void,
+  onTruncated?: (valEndBytePos: number) => void,
+): void {
+  let pos = skipWsBackward(buf, closePos);
+  if (pos < 0 || buf[pos] !== 0x7d) return;
   pos--;
   while (pos >= 0) {
     pos = skipWsBackward(buf, pos);
     if (pos < 0 || buf[pos] === 0x7b) break;
     const valEnd = pos + 1;
     const valStart = skipValueBackward(buf, pos);
-    if (valStart < 0) break;
+    if (valStart < 0) {
+      onTruncated?.(pos);
+      break;
+    }
     const colonPos = skipWsBackward(buf, valStart - 1);
     if (colonPos < 0 || buf[colonPos] !== 0x3a) break;
     const keyClose = skipWsBackward(buf, colonPos - 1);
@@ -329,12 +399,289 @@ function scanTopLevelBackward(buf: Buffer): ScannedFields {
     if (sepPos < 0 || (buf[sepPos] !== 0x2c && buf[sepPos] !== 0x7b)) break;
 
     const key = decodeTopLevelKey(buf, keyStart, keyClose + 1);
-    if (key === "type" || key === "model" || key === "access_programs") {
-      recordField(out, key, buf, valStart, valEnd, false);
-    }
+    onComplete(key, valStart, valEnd);
 
     if (buf[sepPos] === 0x2c) { pos = sepPos - 1; continue; }
     break;
   }
+}
+
+function scanTopLevelForward(buf: Buffer): ScannedFields {
+  const out: ScannedFields = {};
+  walkObjectForward(buf, 0, (key, valStart, valEnd) => {
+    if (key === "type" || key === "model" || key === "access_programs") {
+      recordField(out, key, buf, valStart, valEnd, true);
+    }
+  });
+  return out;
+}
+
+function scanTopLevelBackward(buf: Buffer): ScannedFields {
+  const out: ScannedFields = {};
+  walkObjectBackward(buf, buf.length - 1, (key, valStart, valEnd) => {
+    if (key === "type" || key === "model" || key === "access_programs") {
+      recordField(out, key, buf, valStart, valEnd, false);
+    }
+  });
+  return out;
+}
+
+// --- Structured oversized error/response.failed top-level scanner ---
+
+interface ErrorObjFields {
+  status?: number | undefined;
+  code?: string | undefined;
+  type?: string | undefined;
+  retryAfter?: string | undefined;
+  hasStatus?: boolean;
+  hasCode?: boolean;
+  hasType?: boolean;
+  hasRetryAfter?: boolean;
+}
+
+interface ResponseObjFields {
+  statusCode?: number | undefined;
+  error?: ErrorObjFields | undefined;
+  truncatedError?: ErrorObjFields | undefined;
+  hasStatusCode?: boolean;
+  hasError?: boolean;
+  truncatedResponseKey?: "error" | undefined;
+}
+
+interface TopEventErrorFields {
+  status?: number | undefined;
+  code?: string | undefined;
+  retryAfter?: string | undefined;
+  error?: ErrorObjFields | undefined;
+  response?: ResponseObjFields | undefined;
+  truncatedError?: ErrorObjFields | undefined;
+  truncatedResponse?: ResponseObjFields | undefined;
+  hasStatus?: boolean;
+  hasCode?: boolean;
+  hasRetryAfter?: boolean;
+  hasError?: boolean;
+  hasResponse?: boolean;
+  truncatedTopKey?: "error" | "response" | undefined;
+  truncatedResponseKey?: "error" | undefined;
+}
+
+function parseFiniteNonNegativeNumber(buf: Buffer, valStart: number, valEnd: number): number | undefined {
+  if (valEnd - valStart > 64) return undefined;
+  try {
+    const v = JSON.parse(buf.subarray(valStart, valEnd).toString("utf8"));
+    return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
+  } catch { return undefined; }
+}
+
+function parseShortString(buf: Buffer, valStart: number, valEnd: number): string | undefined {
+  if (valEnd - valStart > MAX_TYPE_VALUE_BYTES) return undefined;
+  try {
+    const v = JSON.parse(buf.subarray(valStart, valEnd).toString("utf8"));
+    return typeof v === "string" ? v : undefined;
+  } catch { return undefined; }
+}
+
+function parseRetryAfterValue(buf: Buffer, valStart: number, valEnd: number): string | undefined {
+  if (valEnd - valStart > 64) return undefined;
+  try {
+    const v = JSON.parse(buf.subarray(valStart, valEnd).toString("utf8"));
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) return String(Math.ceil(v));
+    if (typeof v === "string" && /^\d+$/.test(v.trim())) return v.trim();
+  } catch { /* ignore */ }
+  return undefined;
+}
+
+function recordErrorObjField(target: ErrorObjFields, key: string, buf: Buffer, valStart: number, valEnd: number, overwrite: boolean): void {
+  if (key === "status") {
+    if (!overwrite && target.hasStatus) return;
+    target.hasStatus = true;
+    target.status = parseFiniteNonNegativeNumber(buf, valStart, valEnd);
+  } else if (key === "code") {
+    if (!overwrite && target.hasCode) return;
+    target.hasCode = true;
+    target.code = parseShortString(buf, valStart, valEnd);
+  } else if (key === "type") {
+    if (!overwrite && target.hasType) return;
+    target.hasType = true;
+    target.type = parseShortString(buf, valStart, valEnd);
+  } else if (key === "retry_after") {
+    if (!overwrite && target.hasRetryAfter) return;
+    target.hasRetryAfter = true;
+    target.retryAfter = parseRetryAfterValue(buf, valStart, valEnd);
+  }
+}
+
+function scanErrorObjForward(buf: Buffer, openPos: number): ErrorObjFields {
+  const out: ErrorObjFields = {};
+  walkObjectForward(buf, openPos, (key, valStart, valEnd) => {
+    recordErrorObjField(out, key, buf, valStart, valEnd, true);
+  });
+  return out;
+}
+
+function scanErrorObjBackward(buf: Buffer, closePos: number): ErrorObjFields {
+  const out: ErrorObjFields = {};
+  walkObjectBackward(buf, closePos, (key, valStart, valEnd) => {
+    recordErrorObjField(out, key, buf, valStart, valEnd, false);
+  });
+  return out;
+}
+
+function mergeErrorFields(head: ErrorObjFields | undefined, tail: ErrorObjFields | undefined): ErrorObjFields {
+  const h = head ?? {};
+  const t = tail ?? {};
+  return {
+    status: t.hasStatus ? t.status : h.status,
+    code: t.hasCode ? t.code : h.code,
+    type: t.hasType ? t.type : h.type,
+    retryAfter: t.hasRetryAfter ? t.retryAfter : h.retryAfter,
+    hasStatus: Boolean(h.hasStatus || t.hasStatus),
+    hasCode: Boolean(h.hasCode || t.hasCode),
+    hasType: Boolean(h.hasType || t.hasType),
+    hasRetryAfter: Boolean(h.hasRetryAfter || t.hasRetryAfter),
+  };
+}
+
+function scanResponseObjForward(buf: Buffer, openPos: number): ResponseObjFields {
+  const out: ResponseObjFields = {};
+  walkObjectForward(
+    buf,
+    openPos,
+    (key, valStart, valEnd) => {
+      if (key === "status_code") {
+        out.hasStatusCode = true;
+        out.statusCode = parseFiniteNonNegativeNumber(buf, valStart, valEnd);
+      } else if (key === "error") {
+        out.hasError = true;
+        out.error = buf[valStart] === 0x7b ? scanErrorObjForward(buf.subarray(0, valEnd), valStart) : undefined;
+      }
+    },
+    (key, valStart) => {
+      if (key === "error" && buf[valStart] === 0x7b) {
+        out.hasError = true;
+        out.truncatedResponseKey = "error";
+        out.error = scanErrorObjForward(buf, valStart);
+      }
+    },
+  );
+  return out;
+}
+
+function scanResponseObjBackward(buf: Buffer, closePos: number, expectTruncatedError: boolean): ResponseObjFields {
+  const out: ResponseObjFields = {};
+  walkObjectBackward(
+    buf,
+    closePos,
+    (key, valStart, valEnd) => {
+      if (key === "status_code") {
+        if (out.hasStatusCode) return;
+        out.hasStatusCode = true;
+        out.statusCode = parseFiniteNonNegativeNumber(buf, valStart, valEnd);
+      } else if (key === "error") {
+        if (out.hasError) return;
+        out.hasError = true;
+        out.error = buf[valStart] === 0x7b ? scanErrorObjForward(buf.subarray(0, valEnd), valStart) : undefined;
+      }
+    },
+    (valEndBytePos) => {
+      if (expectTruncatedError && !out.hasError && buf[valEndBytePos] === 0x7d) {
+        out.truncatedError = scanErrorObjBackward(buf, valEndBytePos);
+      }
+    },
+  );
+  return out;
+}
+
+function mergeResponseFields(head: ResponseObjFields | undefined, tail: ResponseObjFields | undefined): ResponseObjFields {
+  const h = head ?? {};
+  const t = tail ?? {};
+  return {
+    statusCode: t.hasStatusCode ? t.statusCode : h.statusCode,
+    error: t.hasError ? t.error : t.truncatedError ? mergeErrorFields(h.error, t.truncatedError) : h.error,
+    hasStatusCode: Boolean(h.hasStatusCode || t.hasStatusCode),
+    hasError: Boolean(h.hasError || t.hasError || t.truncatedError),
+  };
+}
+
+function scanEventErrorForward(buf: Buffer): TopEventErrorFields {
+  const out: TopEventErrorFields = {};
+  walkObjectForward(
+    buf,
+    0,
+    (key, valStart, valEnd) => {
+      if (key === "status") {
+        out.hasStatus = true;
+        out.status = parseFiniteNonNegativeNumber(buf, valStart, valEnd);
+      } else if (key === "code") {
+        out.hasCode = true;
+        out.code = parseShortString(buf, valStart, valEnd);
+      } else if (key === "retry_after") {
+        out.hasRetryAfter = true;
+        out.retryAfter = parseRetryAfterValue(buf, valStart, valEnd);
+      } else if (key === "error") {
+        out.hasError = true;
+        out.error = buf[valStart] === 0x7b ? scanErrorObjForward(buf.subarray(0, valEnd), valStart) : undefined;
+      } else if (key === "response") {
+        out.hasResponse = true;
+        out.response = buf[valStart] === 0x7b ? scanResponseObjForward(buf.subarray(0, valEnd), valStart) : undefined;
+      }
+    },
+    (key, valStart) => {
+      if (key === "error" && buf[valStart] === 0x7b) {
+        out.truncatedTopKey = "error";
+        out.hasError = true;
+        out.error = scanErrorObjForward(buf, valStart);
+      } else if (key === "response" && buf[valStart] === 0x7b) {
+        out.truncatedTopKey = "response";
+        out.hasResponse = true;
+        const resp = scanResponseObjForward(buf, valStart);
+        out.response = resp;
+        out.truncatedResponseKey = resp.truncatedResponseKey;
+      }
+    },
+  );
+  return out;
+}
+
+function scanEventErrorBackward(
+  buf: Buffer,
+  truncatedTopKey: "error" | "response" | undefined,
+  truncatedResponseKey: "error" | undefined,
+): TopEventErrorFields {
+  const out: TopEventErrorFields = {};
+  walkObjectBackward(
+    buf,
+    buf.length - 1,
+    (key, valStart, valEnd) => {
+      if (key === "status") {
+        if (out.hasStatus) return;
+        out.hasStatus = true;
+        out.status = parseFiniteNonNegativeNumber(buf, valStart, valEnd);
+      } else if (key === "code") {
+        if (out.hasCode) return;
+        out.hasCode = true;
+        out.code = parseShortString(buf, valStart, valEnd);
+      } else if (key === "retry_after") {
+        if (out.hasRetryAfter) return;
+        out.hasRetryAfter = true;
+        out.retryAfter = parseRetryAfterValue(buf, valStart, valEnd);
+      } else if (key === "error") {
+        if (out.hasError) return;
+        out.hasError = true;
+        out.error = buf[valStart] === 0x7b ? scanErrorObjForward(buf.subarray(0, valEnd), valStart) : undefined;
+      } else if (key === "response") {
+        if (out.hasResponse) return;
+        out.hasResponse = true;
+        out.response = buf[valStart] === 0x7b ? scanResponseObjForward(buf.subarray(0, valEnd), valStart) : undefined;
+      }
+    },
+    (valEndBytePos) => {
+      if (truncatedTopKey === "error" && !out.hasError && buf[valEndBytePos] === 0x7d) {
+        out.truncatedError = scanErrorObjBackward(buf, valEndBytePos);
+      } else if (truncatedTopKey === "response" && !out.hasResponse && buf[valEndBytePos] === 0x7d) {
+        out.truncatedResponse = scanResponseObjBackward(buf, valEndBytePos, truncatedResponseKey === "error");
+      }
+    },
+  );
   return out;
 }

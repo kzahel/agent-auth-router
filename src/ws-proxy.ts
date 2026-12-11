@@ -21,6 +21,7 @@ import { UsageTap } from "./usage.ts";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_RELAYED_ERROR_BYTES = 64 * 1024;
+const MAX_PRE_UPGRADE_HEAD_BYTES = 64 * 1024;
 const CLOSE_GRACE_MS = 2_000;
 const CLIENT_META_HEAD_BYTES = 64 * 1024;
 const CLIENT_META_TAIL_BYTES = 64 * 1024;
@@ -224,18 +225,18 @@ function dialUpstreamWs(
     upstreamReq.on("error", (error) => done(() => reject(error)));
     upstreamReq.on("upgrade", (upstreamRes, upstreamSocket, upstreamHead) => {
       const expected = wsAcceptKey(upstreamKey);
-      const extHeader = upstreamRes.headers["sec-websocket-extensions"];
-      const hasUnsolicitedExt = Array.isArray(extHeader)
-        ? extHeader.some((v) => v.trim().length > 0)
-        : typeof extHeader === "string" && extHeader.trim().length > 0;
+      const upgrade = String(upstreamRes.headers.upgrade ?? "").trim().toLowerCase();
+      const connectionTokens = String(upstreamRes.headers.connection ?? "").toLowerCase().split(/,\s*/).map((s) => s.trim());
+      const hasValidUpgrade = upgrade === "websocket" && connectionTokens.includes("upgrade");
+      const hasUnsolicitedExt = upstreamRes.headers["sec-websocket-extensions"] !== undefined;
       const protoHeader = upstreamRes.headers["sec-websocket-protocol"];
       const hasInvalidProto = (() => {
         if (protoHeader === undefined) return false;
-        if (Array.isArray(protoHeader)) return true;
+        if (protocols.length === 0 || Array.isArray(protoHeader)) return true;
         const trimmed = protoHeader.trim();
         return trimmed.length === 0 || !protocols.includes(trimmed);
       })();
-      if (upstreamRes.headers["sec-websocket-accept"] !== expected || hasUnsolicitedExt || hasInvalidProto) {
+      if (!hasValidUpgrade || upstreamRes.headers["sec-websocket-accept"] !== expected || hasUnsolicitedExt || hasInvalidProto) {
         done(() => reject(new UpgradeHttpError(502, "invalid upstream websocket handshake")));
         upstreamSocket.destroy();
         return;
@@ -250,6 +251,12 @@ function dialUpstreamWs(
     upstreamReq.on("response", (upstreamRes) => {
       activeRes = upstreamRes;
       const status = upstreamRes.statusCode ?? 502;
+      if (status < 200) {
+        done(() => reject(new UpgradeHttpError(502, "invalid upstream websocket handshake")));
+        upstreamRes.destroy();
+        upstreamReq.destroy();
+        return;
+      }
       if (status >= 300 && status < 400) {
         done(() => reject(new UpgradeHttpError(502, "upstream redirect refused")));
         upstreamRes.destroy();
@@ -685,32 +692,34 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     deps.leaveActive();
   };
 
-  // Track client disconnects BEFORE pool selection / credential work so abandoned pending upgrades never leak.
-  // Keep the socket flowing (buffering any premature bytes) so TCP FIN ("end") fires immediately even while awaiting pool/dial.
+  // Keep clientSocket paused during auth/pool/credential/dial so premature frames cannot
+  // accumulate unbounded memory before 101 Switching Protocols. Node still emits "end"/"close"
+  // on TCP FIN while paused; on pre-bridge disconnect we immediately drop buffered head bytes,
+  // destroy clientSocket, and abort any pending upstream dial.
+  clientSocket.pause();
   let clientGoneBeforeBridge = clientSocket.destroyed || clientSocket.readableEnded;
-  const earlyClientChunks: Buffer[] = clientHead.length ? [clientHead] : [];
-  let earlyClientBytes = clientHead.length;
-  const onPreBridgeData = (chunk: Buffer) => {
-    if (earlyClientBytes + chunk.length <= deps.limits.maxBodyBytes) {
-      earlyClientChunks.push(chunk);
-      earlyClientBytes += chunk.length;
-    } else {
-      clientGoneBeforeBridge = true;
-      clientSocket.destroy();
-    }
+  const headTooLarge = clientHead.length > MAX_PRE_UPGRADE_HEAD_BYTES;
+  let earlyClientHead: Buffer = headTooLarge ? Buffer.alloc(0) : clientHead;
+  const onClientGoneBeforeBridge = () => {
+    clientGoneBeforeBridge = true;
+    earlyClientHead = Buffer.alloc(0);
+    if (!clientSocket.destroyed) clientSocket.destroy();
   };
-  const onClientGoneBeforeBridge = () => { clientGoneBeforeBridge = true; };
-  clientSocket.on("data", onPreBridgeData);
-  clientSocket.once("close", onClientGoneBeforeBridge);
-  clientSocket.once("end", onClientGoneBeforeBridge);
+  if (clientGoneBeforeBridge) {
+    onClientGoneBeforeBridge();
+  } else {
+    clientSocket.once("close", onClientGoneBeforeBridge);
+    clientSocket.once("end", onClientGoneBeforeBridge);
+  }
   const detachPreBridgeListeners = () => {
-    clientSocket.off("data", onPreBridgeData);
     clientSocket.off("close", onClientGoneBeforeBridge);
     clientSocket.off("end", onClientGoneBeforeBridge);
   };
 
   const abandonUpgrade = () => {
     detachPreBridgeListeners();
+    earlyClientHead = Buffer.alloc(0);
+    if (!clientSocket.destroyed) clientSocket.destroy();
     meta.outcome = "client_closed";
     meta.durationMs = Date.now() - started;
     log("ws.upgrade", meta);
@@ -719,6 +728,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
 
   const failUpgrade = (error: unknown) => {
     detachPreBridgeListeners();
+    earlyClientHead = Buffer.alloc(0);
     if (clientGoneBeforeBridge && !(error instanceof UpgradeHttpError)) {
       meta.outcome = "client_closed";
       meta.durationMs = Date.now() - started;
@@ -747,6 +757,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
   };
 
   (async () => {
+    if (headTooLarge) throw new UpgradeHttpError(400, "unexpected data before websocket upgrade");
     const decision = authorize(deps.clients(), req.headers, matchedProvider);
     if (!decision.ok) throw new UpgradeHttpError(decision.status, decision.message);
     meta.client = decision.client.name;
@@ -814,6 +825,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
           deps.onProviderResponse?.(accountId, 401, typeof attempt.headers["retry-after"] === "string" ? attempt.headers["retry-after"] : undefined, attempt.headers, upgradeRequestId);
         }
         detachPreBridgeListeners();
+        earlyClientHead = Buffer.alloc(0);
         meta.status = 401;
         meta.upstreamStatus = 401;
         meta.durationMs = Date.now() - started;
@@ -833,6 +845,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
 
     if (attempt.kind === "http") {
       detachPreBridgeListeners();
+      earlyClientHead = Buffer.alloc(0);
       deps.onProviderResponse?.(accountId, attempt.status, typeof attempt.headers["retry-after"] === "string" ? attempt.headers["retry-after"] : undefined, attempt.headers, upgradeRequestId);
       meta.status = attempt.status;
       meta.upstreamStatus = attempt.status;
@@ -851,6 +864,10 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
       upstreamSocket.destroy();
       abandonUpgrade();
       return;
+    }
+    if (earlyClientHead.length + clientSocket.readableLength > MAX_PRE_UPGRADE_HEAD_BYTES) {
+      upstreamSocket.destroy();
+      throw new UpgradeHttpError(400, "unexpected data before websocket upgrade");
     }
     detachPreBridgeListeners();
     deps.onProviderResponse?.(accountId, 101, undefined, upstreamRes.headers, upgradeRequestId);
@@ -1071,7 +1088,14 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
                 clientHeadBytes += remain;
               }
               clientOverflow = true;
-              clientTail = Buffer.from(plain.subarray(Math.max(0, plain.length - CLIENT_META_TAIL_BYTES)));
+              if (plain.length >= CLIENT_META_TAIL_BYTES) {
+                clientTail = Buffer.from(plain.subarray(plain.length - CLIENT_META_TAIL_BYTES));
+              } else {
+                const combined = Buffer.concat([...clientHeadChunks, plain.subarray(remain)]);
+                clientTail = combined.length > CLIENT_META_TAIL_BYTES
+                  ? Buffer.from(combined.subarray(combined.length - CLIENT_META_TAIL_BYTES))
+                  : combined;
+              }
             }
           } else {
             if (plain.length >= CLIENT_META_TAIL_BYTES) {
@@ -1236,12 +1260,9 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
       cleanup(clientClosedClean || upstreamClosedClean ? "closed" : "upstream_closed");
     });
 
-    const initialClientHead = earlyClientChunks.length === 0
-      ? Buffer.alloc(0)
-      : earlyClientChunks.length === 1
-        ? earlyClientChunks[0]!
-        : Buffer.concat(earlyClientChunks);
-    earlyClientChunks.length = 0;
+    const initialClientHead = earlyClientHead;
+    earlyClientHead = Buffer.alloc(0);
+    clientSocket.resume();
     if (initialClientHead.length) c2u.push(initialClientHead);
     if (upstreamHead.length) u2c.push(upstreamHead);
   })().catch(failUpgrade);

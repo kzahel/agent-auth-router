@@ -4,9 +4,9 @@ import { mkdirSync } from "node:fs";
 import http from "node:http";
 import { connect, type AddressInfo } from "node:net";
 import { join } from "node:path";
-import type { Duplex } from "node:stream";
+import { Duplex } from "node:stream";
 import { after, describe, test } from "node:test";
-import { zstdDecompressSync } from "node:zlib";
+import { gzipSync, zstdDecompressSync } from "node:zlib";
 import { CredentialCoordinator } from "../src/coordinator.ts";
 import { credentialReaderFor } from "../src/credentials.ts";
 import { generateGatewayToken, hashGatewayToken } from "../src/gateway-auth.ts";
@@ -510,6 +510,146 @@ describe("large HTTP body limits and 413 observability", () => {
     });
     assert.equal(req3.status, 200);
   });
+
+  test("compressed body inspection caps decompression against BodyBudget and releases decoded copy before sessionAccount/forward", async () => {
+    captureLogs();
+    let holdUpstream = false;
+    let upstreamArrived!: () => void;
+    let releaseUpstream!: () => void;
+    const upstream = await mockUpstream((_req, res) => {
+      if (holdUpstream) {
+        holdUpstream = false;
+        upstreamArrived();
+        new Promise<void>((r) => { releaseUpstream = r; }).then(() => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end("{}");
+        });
+      } else {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end("{}");
+      }
+    });
+
+    const pickedModels: (string | undefined)[] = [];
+    let holdPool = false;
+    let poolEntered!: () => void;
+    let releasePool!: () => void;
+    const h = await codexHarness(upstream.origin, {
+      poolId: "pool-gzip",
+      limits: { maxBodyBytes: 8192, maxTotalBodyBytes: 8192 },
+      sessionAccount: async ({ model }) => {
+        pickedModels.push(model());
+        if (holdPool) {
+          holdPool = false;
+          poolEntered();
+          await new Promise<void>((r) => { releasePool = r; });
+        }
+        return "codex-a";
+      },
+    });
+
+    const largeJson = Buffer.from(JSON.stringify({ model: "gpt-6.2-sol", pad: "a".repeat(6000) }), "utf8");
+    const gzipped = gzipSync(largeJson);
+    assert.ok(gzipped.length < 300, `expected small gzipped body, got ${gzipped.length}`);
+
+    // 1. Decoded buffer and decode budget are dropped immediately BEFORE sessionAccount:
+    // while the gzipped request (~100 B wire, 6 KiB decoded) is paused inside sessionAccount,
+    // a concurrent 7500-byte upload succeeds within the 8192-byte maxTotalBodyBytes budget.
+    holdPool = true;
+    const poolReady = new Promise<void>((r) => { poolEntered = r; });
+    const rGzip = fetch(`${h.origin}/codex/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.token}`, "content-type": "application/json", "content-encoding": "gzip" },
+      body: gzipped,
+    });
+    await poolReady;
+    assert.deepEqual(pickedModels, ["gpt-6.2-sol"]);
+
+    const rConcurrent = await fetch(`${h.origin}/codex/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", pad: "b".repeat(7400) }),
+    });
+    assert.equal(rConcurrent.status, 200, "decode budget was released before sessionAccount");
+    releasePool();
+    assert.equal((await rGzip).status, 200);
+
+    // 2. While a 7500-byte upload is in flight (leaving < 700 bytes of BodyBudget),
+    // a concurrent gzipped upload that expands to 6 KiB cannot bypass BodyBudget to allocate 6 KiB.
+    holdUpstream = true;
+    const upReady = new Promise<void>((r) => { upstreamArrived = r; });
+    const rBig = fetch(`${h.origin}/codex/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", pad: "c".repeat(7400) }),
+    });
+    await upReady;
+
+    const rCappedGzip = await fetch(`${h.origin}/codex/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.token}`, "content-type": "application/json", "content-encoding": "gzip" },
+      body: gzipped,
+    });
+    assert.equal(rCappedGzip.status, 200);
+    // Decompression was capped below 6 KiB so model extraction could not allocate past maxTotalBodyBytes.
+    assert.equal(pickedModels.at(-1), undefined);
+    releaseUpstream();
+    assert.equal((await rBig).status, 200);
+  });
+
+  test("pooled chunked 413 resolves session pin at rejection time (reflecting mid-upload pin add/removal)", async () => {
+    captureLogs();
+    const upstream = await mockUpstream((_req, res) => res.end("{}"));
+    const poolMetrics = new Metrics();
+    closers.push(() => poolMetrics.close());
+    let currentPin: string | undefined = "codex-b";
+    const hp = await codexHarness(upstream.origin, {
+      poolId: "pool-dynamic-413",
+      extraAccount: true,
+      limits: { maxBodyBytes: 1024 },
+      observer: poolMetrics,
+      pinnedSessionAccount: () => currentPin,
+      sessionAccount: async () => "codex-a",
+    });
+
+    const sendSlowChunked413 = (sid: string, onFirstChunkSent: () => void) =>
+      new Promise<number>((resolve) => {
+        const u = new URL(hp.origin);
+        const req = http.request({
+          hostname: u.hostname,
+          port: u.port,
+          path: "/codex/responses",
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${hp.token}`,
+            "content-type": "application/json",
+            "transfer-encoding": "chunked",
+            "session-id": sid,
+          },
+        }, (r) => { r.resume(); r.on("end", () => resolve(r.statusCode ?? 0)); });
+        req.on("error", () => {});
+        req.write("a".repeat(600), () => {
+          setTimeout(() => {
+            onFirstChunkSent();
+            req.write("b".repeat(700));
+            req.end();
+          }, 25);
+        });
+      });
+
+    // 1. Pin existed before upload started, but was removed mid-upload -> must NOT attribute to stale codex-b.
+    currentPin = "codex-b";
+    assert.equal(await sendSlowChunked413("01a26633-7c46-7b13-8448-1b726fa25601", () => { currentPin = undefined; }), 413);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(poolMetrics.recentRequests().length, 0);
+
+    // 2. Pin did not exist before upload started, but was created mid-upload -> MUST attribute to codex-b.
+    currentPin = undefined;
+    assert.equal(await sendSlowChunked413("01a26633-7c46-7b13-8448-1b726fa25602", () => { currentPin = "codex-b"; }), 413);
+    await waitFor(() => poolMetrics.recentRequests().length === 1);
+    assert.equal(poolMetrics.recentRequests()[0]!.accountId, "codex-b");
+    assert.equal(poolMetrics.recentRequests()[0]!.status, 413);
+  });
 });
 
 describe("Codex WebSocket proxy", () => {
@@ -997,34 +1137,41 @@ describe("Codex WebSocket proxy", () => {
     assert.equal(upstream.upgrades.length, upgradesBefore, "abandoned pending upgrade never dialed upstream");
   });
 
-  test("upstream 101 with unsolicited extensions or unoffered subprotocol fails 502 and destroys upstream socket", async () => {
+  test("upstream 101 with missing/invalid Upgrade/Connection, empty extensions, or unoffered subprotocol fails 502 and destroys upstream socket", async () => {
     captureLogs();
-    let mode: "ext" | "proto" | "okProto" = "ext";
+    let mode: "ext" | "emptyExt" | "proto" | "emptyProto" | "badUpgrade" | "badConn" | "okProto" = "ext";
     let upstreamDestroyed = false;
     const upstream = await mockWsUpstream((req, socket, head) => {
       upstreamDestroyed = false;
       socket.once("end", () => { upstreamDestroyed = true; socket.end(); });
       socket.once("close", () => { upstreamDestroyed = true; });
+      const accept = wsAcceptKey(String(req.headers["sec-websocket-key"]));
       if (mode === "ext") {
         acceptUpstreamWs(req, socket, head, { "Sec-WebSocket-Extensions": "permessage-deflate" });
+      } else if (mode === "emptyExt") {
+        acceptUpstreamWs(req, socket, head, { "Sec-WebSocket-Extensions": "" });
       } else if (mode === "proto") {
         acceptUpstreamWs(req, socket, head, { "Sec-WebSocket-Protocol": "unoffered-proto" });
+      } else if (mode === "emptyProto") {
+        acceptUpstreamWs(req, socket, head, { "Sec-WebSocket-Protocol": "" });
+      } else if (mode === "badUpgrade") {
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      } else if (mode === "badConn") {
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
       } else {
         acceptUpstreamWs(req, socket, head, { "Sec-WebSocket-Protocol": "codex-v1" });
       }
     });
     const h = await codexHarness(upstream.origin);
 
-    mode = "ext";
-    const rExt = await connectWs(h.origin, "/codex/responses", { authorization: `Bearer ${h.token}` });
-    assert.equal(rExt.status, 502);
-    await waitFor(() => upstreamDestroyed);
+    for (const badMode of ["ext", "emptyExt", "proto", "emptyProto", "badUpgrade", "badConn"] as const) {
+      mode = badMode;
+      const res = await connectWs(h.origin, "/codex/responses", { authorization: `Bearer ${h.token}` });
+      assert.equal(res.status, 502, `mode ${badMode} must fail 502`);
+      await waitFor(() => upstreamDestroyed);
+    }
 
     mode = "proto";
-    const rProto = await connectWs(h.origin, "/codex/responses", { authorization: `Bearer ${h.token}` });
-    assert.equal(rProto.status, 502);
-    await waitFor(() => upstreamDestroyed);
-
     const rProtoMismatch = await connectWs(h.origin, "/codex/responses", {
       authorization: `Bearer ${h.token}`,
       "sec-websocket-protocol": "codex-v1",
@@ -1041,6 +1188,57 @@ describe("Codex WebSocket proxy", () => {
     assert.equal(rOk.headers["sec-websocket-protocol"], "codex-v1");
     rOk.ws!.socket.destroy();
     await waitFor(() => h.router.activeRequests() === 0);
+  });
+
+  test("oversized pre-101 head fails 400 without dialing and pre-bridge TCP FIN immediately aborts pending upstream dial", async () => {
+    captureLogs();
+    let upstreamDialSeen!: () => void;
+    let upstreamDialClosed = false;
+    const dialSeen = new Promise<void>((r) => { upstreamDialSeen = r; });
+    const upstream = await mockWsUpstream((_req, socket) => {
+      upstreamDialSeen();
+      socket.once("close", () => { upstreamDialClosed = true; });
+      socket.once("end", () => { upstreamDialClosed = true; socket.end(); });
+      // Intentionally stall the 101 response to test pre-bridge client disconnect.
+    });
+    const h = await codexHarness(upstream.origin);
+
+    // 1. Pre-101 head > 64 KiB -> immediate 400 without dialing upstream.
+    const chunks: Buffer[] = [];
+    const syntheticSock = new Duplex({
+      read() {},
+      write(chunk, _enc, cb) { chunks.push(Buffer.from(chunk)); cb(); },
+    });
+    const key = randomBytes(16).toString("base64");
+    const fakeReq = {
+      method: "GET",
+      url: "/codex/responses",
+      headers: {
+        host: "127.0.0.1",
+        connection: "Upgrade",
+        upgrade: "websocket",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": key,
+        authorization: `Bearer ${h.token}`,
+      },
+    } as unknown as http.IncomingMessage;
+    h.router.handleUpgrade(fakeReq, syntheticSock, Buffer.alloc(65 * 1024, 0x41));
+    await waitFor(() => Buffer.concat(chunks).toString("utf8").includes("400 Bad Request"));
+    assert.equal(upstream.upgrades.length, 0, "oversized pre-101 head must never dial upstream");
+    assert.equal(h.router.activeRequests(), 0);
+
+    // 2. Client TCP FIN ("end") while upstream dial is stalled -> immediately aborts upstream dial and releases active count.
+    const { port } = new URL(h.origin);
+    const rawClient = connect(Number(port), "127.0.0.1", () => {
+      rawClient.write(
+        `GET /codex/responses HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nsec-websocket-key: ${key}\r\nauthorization: Bearer ${h.token}\r\n\r\n`,
+      );
+    });
+    await dialSeen;
+    rawClient.end();
+    await waitFor(() => upstreamDialClosed);
+    await waitFor(() => h.router.activeRequests() === 0);
+    rawClient.destroy();
   });
 
   test("RFC 6455 frame validation rejects non-minimal lengths, MSB bit 63, invalid close payloads, and invalid UTF-8", async () => {
@@ -1323,5 +1521,40 @@ describe("Codex WebSocket proxy", () => {
     const idleEntry = metrics.recentRequests()[0]!;
     assert.equal(idleEntry.status, 504);
     assert.equal(idleEntry.outcome, "error");
+  });
+
+  test("oversized WS 403 error containing nested status: 429 does not trigger 429 cooldown", async () => {
+    captureLogs();
+    const upstream = await mockWsUpstream((req, socket, head) => {
+      const ws = acceptUpstreamWs(req, socket, head);
+      ws.nextMessage(0, 3_000).then(() => {
+        ws.sendText(JSON.stringify({
+          type: "error",
+          status: 403,
+          error: {
+            code: "permission_denied",
+            message: `nested {"status": 429, "retry_after": 60} ${"x".repeat(1_100_000)}`,
+          },
+          nested: { status: 429, code: "rate_limit_exceeded", retry_after: 60 },
+        }));
+      }).catch(() => {});
+    });
+    const metrics = new Metrics();
+    closers.push(() => metrics.close());
+    const providerResponses: { status: number; retryAfter?: string | undefined }[] = [];
+    const h = await codexHarness(upstream.origin, {
+      observer: metrics,
+      onProviderResponse: (_acct, status, retryAfter) => providerResponses.push({ status, retryAfter }),
+    });
+
+    const conn = await connectWs(h.origin, "/codex/responses", { authorization: `Bearer ${h.token}` });
+    assert.equal(conn.status, 101);
+    conn.ws!.sendText(JSON.stringify({ type: "response.create", model: "gpt-6.2-sol" }));
+    await conn.ws!.nextMessage(0);
+    conn.ws!.socket.destroy();
+    await waitFor(() => h.router.activeRequests() === 0);
+
+    assert.deepEqual(providerResponses, [{ status: 101, retryAfter: undefined }]);
+    assert.equal(metrics.recentRequests()[0]!.status, 403);
   });
 });
