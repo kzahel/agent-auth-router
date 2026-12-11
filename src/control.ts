@@ -21,7 +21,7 @@ import { fetchAccountQuotas, readAccountQuotas, remainingCapacityUnits, type Quo
 import { PoolEvidence, burnWithCeiling, eligibility, withCeiling, windowScope, QUOTA_FRESH_MS, POOL_POLICIES, POLICY_LIST, isPoolPolicy, isSessionSize, policyVersion, rankCandidates, selectionEvidence, selectionReason, type CreditPolicy, type Observation, type SelectionEvidence, type SelectionOptions, type SessionSize, type Pool, type PoolPolicy } from "./pools.ts";
 import { CredentialUnavailable, LOGIN_IN_PROGRESS, ProviderTurnedOff, type CredentialCoordinator } from "./coordinator.ts";
 import type { StateStore } from "./state.ts";
-import { EXPERIMENTAL_PROVIDERS, isProvider, providerDisabledMessage, type AccountConfig, type GatewayClientRecord, type Provider, type UsageCeiling } from "./types.ts";
+import { EXPERIMENTAL_PROVIDERS, isProvider, providerDisabledMessage, type AccountConfig, type GatewayClientRecord, type Provider, type UpstreamCredential, type UsageCeiling } from "./types.ts";
 
 interface Integration { id: string; name: string; tokenHash: string; accountIds: string[]; poolIds: string[]; grantAll?: boolean; revision: number; revoked: boolean }
 interface Binding {
@@ -715,6 +715,24 @@ export class ControlRegistry {
   }
 }
 
+type CatalogFetchResult = { kind: "ok"; value: unknown } | { kind: "unauthorized" };
+
+function fetchCatalogJson(url: URL, adapter: (typeof ADAPTERS)[Provider], credential: UpstreamCredential): Promise<CatalogFetchResult> {
+  return new Promise<CatalogFetchResult>((resolve, rejectPromise) => {
+    const request = (url.protocol === "https:" ? https : http).get(url, { headers: { ...adapter.upstreamHeaders(credential, {}), accept: "application/json" } }, (response) => {
+      if (response.statusCode === 401) { response.destroy(); resolve({ kind: "unauthorized" }); return; }
+      if (response.statusCode !== 200) { response.destroy(); rejectPromise(new ControlError(502, "account catalog unavailable")); return; }
+      let size = 0; const chunks: Buffer[] = [];
+      response.on("data", (chunk: Buffer) => { size += chunk.length; if (size > 1024 * 1024) response.destroy(new Error("catalog too large")); else chunks.push(chunk); });
+      response.on("error", () => rejectPromise(new ControlError(502, "catalog read failed")));
+      response.on("end", () => { try { resolve({ kind: "ok", value: JSON.parse(Buffer.concat(chunks).toString()) }); } catch { rejectPromise(new ControlError(502, "invalid catalog")); } });
+    });
+    const timeout = setTimeout(() => request.destroy(new Error("deadline")), 15_000);
+    request.on("close", () => clearTimeout(timeout));
+    request.on("error", () => rejectPromise(new ControlError(502, "catalog unavailable")));
+  });
+}
+
 export async function readCatalog(coordinator: CredentialCoordinator, origin?: string, options: AntigravityProbeOptions = {}): Promise<CatalogModel[]> {
   const provider = coordinator.account.provider, adapter = ADAPTERS[provider];
   if (provider === "antigravity") {
@@ -724,21 +742,33 @@ export async function readCatalog(coordinator: CredentialCoordinator, origin?: s
       reject(502, "account catalog unavailable");
     }
   }
-  const credential = await coordinator.credential();
+  let credential = await coordinator.credential();
   const url = new URL(provider === "claude" ? "/v1/models" : "/backend-api/codex/models?client_version=0.169.0", parseUpstreamOrigin(origin ?? adapter.defaultOrigin));
-  const value = await new Promise<unknown>((resolve, rejectPromise) => {
-    const request = (url.protocol === "https:" ? https : http).get(url, { headers: { ...adapter.upstreamHeaders(credential, {}), accept: "application/json" } }, (response) => {
-      if (response.statusCode !== 200) { response.destroy(); rejectPromise(new ControlError(502, "account catalog unavailable")); return; }
-      let size = 0; const chunks: Buffer[] = [];
-      response.on("data", (chunk: Buffer) => { size += chunk.length; if (size > 1024 * 1024) response.destroy(new Error("catalog too large")); else chunks.push(chunk); });
-      response.on("error", () => rejectPromise(new ControlError(502, "catalog read failed")));
-      response.on("end", () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString())); } catch { rejectPromise(new ControlError(502, "invalid catalog")); } });
-    });
-    const timeout = setTimeout(() => request.destroy(new Error("deadline")), 15_000);
-    request.on("close", () => clearTimeout(timeout));
-    request.on("error", () => rejectPromise(new ControlError(502, "catalog unavailable")));
-  });
-  const raw = record(value), rows = raw.data ?? raw.models;
+  let attempt = await fetchCatalogJson(url, adapter, credential);
+  if (attempt.kind === "unauthorized") {
+    // An upstream 401 (for example after an account plan change invalidates an
+    // unexpired JWT early) recovers through one coordinated renewal and retry.
+    const recovered = await coordinator.recoverFromUnauthorized(credential);
+    if (recovered) {
+      coordinator.assertEnabled();
+      if (!coordinator.isAccountEnabled()) reject(409, "account disabled");
+      credential = recovered;
+      attempt = await fetchCatalogJson(url, adapter, credential);
+      if (attempt.kind === "unauthorized") {
+        coordinator.markRejected("upstream rejected the account credential", credential);
+        throw new CredentialUnavailable("login_required", "upstream rejected the account credential");
+      }
+    } else {
+      coordinator.assertEnabled();
+      if (!coordinator.isAccountEnabled()) reject(409, "account disabled");
+      const status = coordinator.status();
+      if (status.state === "login_required") {
+        throw new CredentialUnavailable("login_required", status.lastError ?? "interactive login required");
+      }
+      return reject(502, "account catalog unavailable");
+    }
+  }
+  const raw = record(attempt.value), rows = raw.data ?? raw.models;
   if (!Array.isArray(rows)) reject(502, "invalid catalog");
   return (rows as unknown[]).slice(0, 512).flatMap((value) => {
     const row = record(value), id = row.id ?? row.slug;
@@ -809,7 +839,11 @@ export async function startControl(store: StateStore, origin: string, coordinato
     }
     return job;
   };
-  const evidence = new PoolEvidence(id => catalog(id, true), id => readAccountQuotas(store.loadAccounts().find(a => a.id === id)!, store.workDir, readOptions(id)));
+  const evidence = new PoolEvidence(
+    id => catalog(id, true),
+    id => readAccountQuotas(store.loadAccounts().find(a => a.id === id)!, store.workDir, readOptions(id)),
+    id => coordinators.get(id)?.status().lastRenewedAt,
+  );
   evidence.onQuota = (id, observation, observed) => {
     metrics.quota(id, observation.quota?.windows ?? []);
     const q = observation.quota;

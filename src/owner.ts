@@ -110,7 +110,8 @@ export function ownerRequest(
         });
       },
     );
-    const timer = setTimeout(() => request.destroy(new Error("owner request timed out")), 20_000);
+    const timeoutMs = ["accounts/quotas", "accounts/refresh", "accounts/renew", "diagnostics"].includes(operation) ? 45_000 : 20_000;
+    const timer = setTimeout(() => request.destroy(new Error("owner request timed out")), timeoutMs);
     request.once("close", () => clearTimeout(timer));
     request.on("error", reject);
     request.end(JSON.stringify(body));
@@ -780,6 +781,7 @@ export class OwnerService {
         // Replaces a pending idle restart, which must not fire during the check and wait on streams.
         clearInterval(this.restartTimer); this.restartTimer = undefined;
         await this.checkRestart(restart);
+        if (this.credentialWork()) throw new ControlError(409, "a renewal or sign-in is running; try again when it finishes");
         restart.note("restarting now; open requests are cut off");
         // Reply first; the caller waits for the new router to answer.
         setImmediate(() => restart.now(true));
@@ -849,9 +851,9 @@ export class OwnerService {
   private busy(excludingCaller: boolean): boolean {
     return !!this.lifecycle.active() || !!this.lifecycle.busy?.(excludingCaller) || this.credentialWork();
   }
-  /** Renewals, sign-ins and terminal logins: work an immediate restart must not cut off. */
+  /** Renewals, profile probes, sign-ins and terminal logins: work an immediate restart must not cut off. */
   private credentialWork(): boolean {
-    return [...this.coordinators.values()].some((c) => c.status().state === "renewing") ||
+    return [...this.coordinators.values()].some((c) => c.authenticationBusy()) ||
       [...this.logins.values()].some((l) => l.status === "running") ||
       [...this.terminals.values()].some(t => t.busy());
   }

@@ -5,7 +5,7 @@ import { desktopStartupError } from "./desktop-lifecycle.ts";
 import { stopManagedProcesses } from "./process.ts";
 import { terminalLogin } from "./terminal-login.ts";
 import { diagnose, diagnosticOptions, type DiagnosticReport } from "./diagnostics.ts";
-import { assertPrivatePath } from "./control.ts";
+import { assertPrivatePath, ControlError } from "./control.ts";
 import { loginCommand, ownerRequest } from "./owner.ts";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -25,7 +25,7 @@ const DEFAULT_PUBLIC_PORT = 8420;
 import { fetchAccountQuotas } from "./quotas.ts";
 import { startRouter } from "./runtime.ts";
 import { defaultStateDir, StateStore } from "./state.ts";
-import { isProvider, providerDisabledMessage, PROVIDERS, type GatewayClientRecord, type Provider } from "./types.ts";
+import { isProvider, providerDisabledMessage, PROVIDERS, type AccountConfig, type GatewayClientRecord, type Provider } from "./types.ts";
 
 const USAGE = `usage: aar [--state DIR] <command>
 
@@ -309,13 +309,22 @@ async function main(argv: string[]): Promise<void> {
         const selected = arg ? [accounts.find((account) => account.id === arg) ?? fail(`unknown account ${arg}`)] : accounts;
         store.init();
         const snapshots = [];
+        const readLocal = (account: AccountConfig) => fetchAccountQuotas(account, store.workDir, {
+          limitResets: store.loadSettings().limitResets === true,
+          providerDisabled: () => store.providerEnabled(account.provider, true) ? undefined : providerDisabledMessage(account.provider),
+        });
+        let routerReachable = existsSync(join(store.dir, "control.sock"));
         for (const account of selected) {
-          if (account.provider === "antigravity" && existsSync(join(store.dir, "control.sock"))) {
-            snapshots.push(await ownerRequest(store, "accounts/quotas", { id: account.id }));
-          } else {
-            snapshots.push(await fetchAccountQuotas(account, store.workDir, { limitResets: store.loadSettings().limitResets === true,
-              providerDisabled: () => store.providerEnabled(account.provider, true) ? undefined : providerDisabledMessage(account.provider) }));
+          if (routerReachable) {
+            try {
+              snapshots.push(await ownerRequest(store, "accounts/quotas", { id: account.id }));
+              continue;
+            } catch (error) {
+              if (error instanceof ControlError) throw error;
+              routerReachable = false;
+            }
           }
+          snapshots.push(await readLocal(account));
         }
         process.stdout.write(JSON.stringify(snapshots, null, 2) + "\n");
         if (snapshots.some((snapshot) => snapshot.status !== "ok")) process.exitCode = 2;

@@ -490,11 +490,24 @@ describe("sign-in state", () => {
     captureLogs();
     const account = claudeCliAccount("state-rejected", "renew");
     writeClaudeCredentials(account.home, "rejected", Date.now() + 3600_000);
-    const coordinator = coordinatorFor(account);
-    coordinator.markRejected("synthetic rejection", await coordinator.credential());
+    let clock = Date.now();
+    let runs = 0;
+    const coordinator = coordinatorFor(account, async () => {
+      runs++;
+      writeClaudeCredentials(account.home, `renewed-${runs}`, clock + 3600_000);
+      return { outcome: "completed" };
+    }, () => clock);
+    const rejected = await coordinator.credential();
+    coordinator.markRejected("synthetic rejection", rejected);
     assert.equal((await coordinator.signIn()).state, "login_required");
-    writeClaudeCredentials(account.home, "replacement", Date.now() + 3600_000);
+    assert.equal(await coordinator.recoverFromUnauthorized(rejected), undefined, "markRejected backs off immediate re-renewal of the same rejected revision");
+    assert.equal(runs, 0);
+    writeClaudeCredentials(account.home, "replacement", clock + 3600_000);
     assert.equal((await coordinator.signIn()).state, "ready");
+    const replacement = await coordinator.credential();
+    const recovered = await coordinator.recoverFromUnauthorized(replacement);
+    assert.ok(recovered && recovered.revision !== replacement.revision, "a newly replaced credential is not suppressed by the earlier revision's backoff");
+    assert.equal(runs, 1);
   });
 });
 

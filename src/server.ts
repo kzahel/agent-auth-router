@@ -219,7 +219,16 @@ export function createRouter(deps: RouterDeps): RouterServer {
         attempt = await forward(adapter, route, origins.get(provider)!, credential, req, outgoing, res, meta, observed, cyberAccess);
       }
       if (attempt.kind === "unauthorized") {
-        coordinator.markRejected("upstream rejected the account credential", credential);
+        if (!clientGone()) {
+          // Preserve a transient renewal failure ("unavailable") rather than
+          // falsely escalating it to login_required.
+          if (recovered || coordinator.status().state !== "unavailable") {
+            coordinator.markRejected("upstream rejected the account credential", credential);
+          }
+          if (typeof meta.account === "string") {
+            deps.onProviderResponse?.(meta.account, 401, typeof attempt.headers["retry-after"] === "string" ? attempt.headers["retry-after"] : undefined, attempt.headers, String(meta.requestId));
+          }
+        }
         meta.upstreamStatus = 401;
         const headers = relayableResponseHeaders(attempt.headers);
         delete headers["content-length"];
@@ -321,7 +330,9 @@ export function createRouter(deps: RouterDeps): RouterServer {
         if (cyberAccess && typeof meta.account === "string") {
           deps.onCyberAccessResponse?.({ accountId: meta.account, ...cyberAccess, status, requestId: String(meta.requestId) });
         }
-        if (typeof meta.account === "string") deps.onProviderResponse?.(meta.account, status, typeof upstreamRes.headers["retry-after"] === "string" ? upstreamRes.headers["retry-after"] : undefined, upstreamRes.headers, String(meta.requestId));
+        if (status !== 401 && typeof meta.account === "string") {
+          deps.onProviderResponse?.(meta.account, status, typeof upstreamRes.headers["retry-after"] === "string" ? upstreamRes.headers["retry-after"] : undefined, upstreamRes.headers, String(meta.requestId));
+        }
         if (res.destroyed) {
           upstreamRes.destroy();
           done(() => resolve({ kind: "abandoned" }));
@@ -334,7 +345,12 @@ export function createRouter(deps: RouterDeps): RouterServer {
               res.off("close", onClientClose);
               resolve({ kind: "unauthorized", headers: upstreamRes.headers, body: errorBody });
             }),
-            (error) => done(() => reject(error)),
+            (error) => done(() => {
+              if (!res.destroyed && typeof meta.account === "string") {
+                deps.onProviderResponse?.(meta.account, 401, typeof upstreamRes.headers["retry-after"] === "string" ? upstreamRes.headers["retry-after"] : undefined, upstreamRes.headers, String(meta.requestId));
+              }
+              reject(error);
+            }),
           );
           return;
         }

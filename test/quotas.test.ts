@@ -4,9 +4,12 @@ import { join } from "node:path";
 import { test } from "node:test";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { CredentialCoordinator } from "../src/coordinator.ts";
+import { credentialReaderFor } from "../src/credentials.ts";
+import { accountHelper } from "../src/helpers.ts";
 import { claudePlanCapacityUnits, cliVersion, fetchAccountQuotas, normalizeClaudeLimitResets, normalizeClaudeProbeMeta, normalizeClaudeQuotas, normalizeCodexLimitResets, readAccountQuotas, normalizeCodexQuotas, normalizeResponseHeaderMeta, normalizeResponseHeaderQuotas } from "../src/quotas.ts";
 import type { AccountConfig } from "../src/types.ts";
-import { captureLogs, FIXTURES, tempDir, writeClaudeCredentials } from "./support.ts";
+import { captureLogs, fakeJwt, FIXTURES, tempDir, writeClaudeCredentials, writeCodexAuth } from "./support.ts";
 
 function profile(provider: "claude" | "codex"): AccountConfig {
   return { id: `synthetic-${provider}`, provider, home: tempDir() };
@@ -439,4 +442,54 @@ test("the installed CLI's version is read once per binary; failures and odd outp
   for (const odd of ["Claude Code", "v2.1.330", "2.1.330; rm -rf /", ""]) {
     assert.equal(await cliVersion(process.execPath, [script, odd]), null, JSON.stringify(odd));
   }
+});
+
+test("Codex quota read with coordinator renews expired or 401-rejected tokens once, and ignores non-auth failures", async () => {
+  captureLogs();
+  const makeAccount = (id: string, helperMode = "renew"): AccountConfig => ({
+    id,
+    provider: "codex",
+    home: tempDir(),
+    helper: { kind: "codex-app-server", command: process.execPath, args: [join(FIXTURES, "fake-codex-app-server.ts"), helperMode] },
+  });
+  const makeCoordinator = (account: AccountConfig) => new CredentialCoordinator({
+    account,
+    read: credentialReaderFor("codex", account.home),
+    helper: accountHelper(account),
+    helperContext: { workDir: tempDir("aar-cwd-") },
+  });
+
+  // 1. Locally expired token is proactively renewed before the quota probe runs.
+  const expired = makeAccount("codex-expired");
+  writeCodexAuth(expired.home, fakeJwt(Math.floor(Date.now() / 1000) - 60, "expired"));
+  const expiredCoord = makeCoordinator(expired);
+  const expiredSnap = await fetchAccountQuotas(expired, tempDir(), { ...fakeCodex("auth-file"), coordinator: expiredCoord });
+  assert.equal(expiredSnap.status, "ok");
+  assert.equal(expiredSnap.planType, "pro");
+  assert.equal(expiredCoord.status().helperRuns, 1);
+
+  // 2. Locally unexpired token rejected with 401 (RPC error OR stderr) triggers one renewal and succeeds on retry.
+  for (const mode of ["auth-file", "auth-stderr"] as const) {
+    const account = makeAccount(`codex-${mode}`);
+    writeCodexAuth(account.home, fakeJwt(Math.floor(Date.now() / 1000) + 3600, "stale"));
+    const coordinator = makeCoordinator(account);
+    const snap = await fetchAccountQuotas(account, tempDir(), { ...fakeCodex(mode), coordinator });
+    assert.equal(snap.status, "ok", mode);
+    assert.equal(snap.planType, "pro", mode);
+    assert.equal(coordinator.status().helperRuns, 1, mode);
+  }
+
+  // 3. Non-auth RPC error (including bare "line 401") does NOT trigger renewal and never leaks provider error text or JWT fragments.
+  const logs = captureLogs();
+  for (const mode of ["error", "line-401"] as const) {
+    const nonAuth = makeAccount(`codex-non-auth-${mode}`);
+    writeCodexAuth(nonAuth.home, fakeJwt(Math.floor(Date.now() / 1000) + 3600, "fresh"));
+    const nonAuthCoord = makeCoordinator(nonAuth);
+    const failedSnap = await fetchAccountQuotas(nonAuth, tempDir(), { ...fakeCodex(mode), coordinator: nonAuthCoord });
+    assert.equal(failedSnap.status, "unavailable", mode);
+    assert.equal(nonAuthCoord.status().helperRuns, 0, mode);
+    assert.notEqual(nonAuthCoord.status().state, "login_required", mode);
+    assert.doesNotMatch(JSON.stringify(failedSnap), /SECRET/, mode);
+  }
+  assert.doesNotMatch(logs.join("\n"), /SECRETJWTFRAGMENTTAIL/, "JWT at stderr slice boundary is redacted before slicing");
 });

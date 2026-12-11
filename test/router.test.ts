@@ -322,7 +322,9 @@ describe("upstream authentication failures", () => {
       res.end('{"ok":true}');
     });
     let h!: Harness;
+    const statuses: number[] = [];
     h = await harness(upstream, {
+      onProviderResponse: (_accountId, status) => { statuses.push(status); },
       claudeHelper: async () => {
         writeClaudeCredentials(h.claude.home, "SECRET-CLAUDE-ACCESS-2", Date.now() + 3600_000);
         return { outcome: "completed" };
@@ -334,6 +336,7 @@ describe("upstream authentication failures", () => {
     assert.equal(upstream.requests.length, 2);
     assert.equal(upstream.requests[1]!.headers.authorization, "Bearer SECRET-CLAUDE-ACCESS-2");
     assert.equal(upstream.requests[1]!.body, '{"n":1}');
+    assert.deepEqual(statuses, [200], "a recovered 401 does not report a provider rejection");
   });
 
   test("a client that leaves during 401 recovery gets no retry and the router keeps serving", async () => {
@@ -386,7 +389,9 @@ describe("upstream authentication failures", () => {
     });
     let h!: Harness;
     let n = 0;
+    const statuses: number[] = [];
     h = await harness(upstream, {
+      onProviderResponse: (_accountId, status) => { statuses.push(status); },
       claudeHelper: async () => {
         writeClaudeCredentials(h.claude.home, `SECRET-CLAUDE-ACCESS-R${++n}`, Date.now() + 3600_000);
         return { outcome: "completed" };
@@ -397,6 +402,7 @@ describe("upstream authentication failures", () => {
     assert.match(response.text, /authentication_error/);
     assert.equal(upstream.requests.length, 2);
     assert.equal(h.helperRuns(), 1);
+    assert.deepEqual(statuses, [401], "an unrecovered 401 reports one provider rejection");
     assert.equal(h.coordinators.get("claude-a")!.status().state, "login_required");
     assert.ok(!logs.join("\n").includes("SECRET-CLAUDE-ACCESS"));
     assert.ok(!logs.join("\n").includes(h.token));

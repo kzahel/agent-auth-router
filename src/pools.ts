@@ -120,7 +120,7 @@ export interface Observation {
 }
 export interface QuotaObserved { source: "inference" | "probe"; windows: QuotaWindow[]; requestId?: string | undefined; meta?: QuotaHeaderMeta | undefined }
 export const emptyObservation = (): Observation => ({ quota: null, models: [], catalogAt: null, attemptedAt: null, error: null });
-const snapshotOf = ({ cliModels: _cliModels, probeMeta: _probeMeta, ...snapshot }: QuotaRead): QuotaSnapshot => snapshot;
+const snapshotOf = ({ cliModels: _cliModels, probeMeta: _probeMeta, loginRequired: _loginRequired, ...snapshot }: QuotaRead): QuotaSnapshot => snapshot;
 const cliModelsFresh = (o: Observation, now: number): boolean =>
   !!o.cliModelsAt && now - Date.parse(o.cliModelsAt) < CLI_MODELS_FRESH_MS && now >= Date.parse(o.cliModelsAt);
 
@@ -472,7 +472,12 @@ export class PoolEvidence {
   private readonly retryAt = new Map<string, number>();
   private readonly catalog: (id: string) => Promise<CatalogModel[]>;
   private readonly quota: (id: string) => Promise<QuotaRead>;
-  constructor(catalog: (id: string) => Promise<CatalogModel[]>, quota: (id: string) => Promise<QuotaRead>) { this.catalog = catalog; this.quota = quota; }
+  private readonly credentialVersion: ((id: string) => string | undefined) | undefined;
+  constructor(catalog: (id: string) => Promise<CatalogModel[]>, quota: (id: string) => Promise<QuotaRead>, credentialVersion?: (id: string) => string | undefined) {
+    this.catalog = catalog;
+    this.quota = quota;
+    this.credentialVersion = credentialVersion;
+  }
   reject(id: string, status: number, retryAfter?: string): void {
     if (![401, 403, 429].includes(status)) return;
     const seconds = retryAfter && /^\d{1,6}$/.test(retryAfter) ? Math.min(Number(retryAfter), 3600) : 60;
@@ -609,7 +614,18 @@ export class PoolEvidence {
     if ((this.retryAt.get(id) ?? 0) > Date.now()) return Promise.resolve(this.get(id));
     const before = this.get(id), generation = this.generations.get(id);
     const job = (async () => {
-      const [catalog, quota] = await Promise.allSettled([this.catalog(id), this.quota(id)]);
+      let quotaVersion: string | undefined;
+      const quotaRead = this.quota(id).then(
+        value => { quotaVersion = this.credentialVersion?.(id); return value; },
+        error => { quotaVersion = this.credentialVersion?.(id); throw error; },
+      );
+      let [catalog, quota] = await Promise.allSettled([this.catalog(id), quotaRead]);
+      // If catalog recovery renewed the credential after quota finished on the
+      // prior token (e.g. after a plan upgrade), re-read quota once on the new token.
+      const afterVersion = this.credentialVersion?.(id);
+      if (generation === this.generations.get(id) && catalog.status === "fulfilled" && afterVersion && afterVersion !== quotaVersion) {
+        [quota] = await Promise.allSettled([this.quota(id)]);
+      }
       if (generation !== this.generations.get(id)) return this.get(id);
       const previous = this.get(id), attemptedAt = new Date(Date.now()).toISOString();
       const snapshot = quota.status === "fulfilled" && quota.value.status === "ok" ? snapshotOf(quota.value) : null;
@@ -617,7 +633,8 @@ export class PoolEvidence {
       // The reader's error is fixed text plus an already-scrubbed excerpt.
       const reason = quota.status === "fulfilled" ? quota.value.error : undefined;
       const refusal = catalog.status === "rejected" ? catalog.reason as { message?: unknown; details?: { code?: unknown } } | undefined : undefined;
-      const loginEnded = refusal?.details?.code === "login_required";
+      const quotaLoginEnded = quota.status === "fulfilled" && quota.value.loginRequired === true;
+      const loginEnded = refusal?.details?.code === "login_required" || quotaLoginEnded;
       const error = loginEnded ? "Login expired or was cleared; sign in again"
         // The owner left this provider off, so neither read was sent; say so, not that the account failed.
         : refusal?.details?.code === "provider_disabled" && typeof refusal.message === "string" ? refusal.message
@@ -628,10 +645,11 @@ export class PoolEvidence {
         quota: snapshot ? { ...snapshot, source: "probe" } : previous.quota,
         ...(claudeUsageObservedAt ? { claudeUsageObservedAt } : {}),
         models: catalog.status === "fulfilled" ? catalog.value : previous.models,
-        catalogAt: catalog.status === "fulfilled" ? attemptedAt : null,
+        catalogAt: catalog.status === "fulfilled" && !quotaLoginEnded ? attemptedAt : null,
         attemptedAt, error,
         ...(cliModels ? { cliModels, cliModelsAt: attemptedAt } : previous.cliModels ? { cliModels: previous.cliModels, cliModelsAt: previous.cliModelsAt! } : {}),
-        ...(previous.blocked && (previous !== before || error || Date.parse(previous.cooldownUntil!) > Date.now()) ? { blocked: previous.blocked, cooldownUntil: previous.cooldownUntil } : {}),
+        ...(quotaLoginEnded ? { blocked: "auth-unavailable" as const, cooldownUntil: new Date(Date.now() + 60_000).toISOString() }
+          : previous.blocked && (previous !== before || error || Date.parse(previous.cooldownUntil!) > Date.now()) ? { blocked: previous.blocked, cooldownUntil: previous.cooldownUntil } : {}),
       };
       this.values.set(id, result);
       const probeMeta = quota.status === "fulfilled" ? quota.value.probeMeta : undefined;

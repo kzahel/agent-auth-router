@@ -38,12 +38,16 @@ const SECRET_PATTERNS: Array<[RegExp, string]> = [
   ],
 ];
 
-export function sanitize(text: string): string {
+export function redact(text: string): string {
   let out = text;
   for (const [pattern, replacement] of SECRET_PATTERNS) {
     out = out.replace(pattern, replacement);
   }
-  out = out.replace(/[\r\n\t]+/g, " ");
+  return out.replace(/[\r\n\t]+/g, " ");
+}
+
+export function sanitize(text: string): string {
+  const out = redact(text);
   return out.length > MAX_TEXT ? out.slice(0, MAX_TEXT) + "…" : out;
 }
 

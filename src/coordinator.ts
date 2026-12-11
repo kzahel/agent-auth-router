@@ -94,6 +94,7 @@ export class CredentialCoordinator {
   beginLogin(): boolean { if (this.authenticationBusy()) return false; this.externalLogin = true; return true; }
   endLogin(): void { this.externalLogin = false; this.retryAt = 0; this.failures = 0; }
   authenticationBusy(): boolean { return !!this.inflight || !!this.profileProbe || this.externalLogin; }
+  isAccountEnabled(): boolean { return this.account.enabled !== false; }
   private inflight: Promise<UpstreamCredential> | undefined;
 
   constructor(options: CoordinatorOptions) {
@@ -133,7 +134,7 @@ export class CredentialCoordinator {
     if (this.inflight) return this.inflight;
     const current = await this.readUsable();
     if (!this.isDue(current)) {
-      this.markReady(current);
+      if (current.revision !== this.failedRevision) this.markReady(current);
       return current;
     }
     return this.renew(current, false);
@@ -145,9 +146,10 @@ export class CredentialCoordinator {
    * Returns undefined when no different credential could be obtained.
    */
   async recoverFromUnauthorized(rejected: UpstreamCredential): Promise<UpstreamCredential | undefined> {
-    if (this.externalLogin || !this.enabled()) return undefined;
+    if (this.externalLogin || !this.enabled() || !this.isAccountEnabled()) return undefined;
     try {
       const current = this.inflight ? await this.inflight : await this.readUsable();
+      if (!this.isAccountEnabled() || !this.enabled()) return undefined;
       if (current.revision !== rejected.revision) return current;
       const renewed = await this.renew(current, true);
       return renewed.revision !== rejected.revision ? renewed : undefined;
@@ -221,9 +223,13 @@ export class CredentialCoordinator {
   markRejected(detail: string, rejected?: UpstreamCredential): void {
     // No recovery was tried for a rejection that arrives after the provider was turned off, so it proves nothing about the login.
     if (!this.enabled()) return;
+    const sameRevision = rejected?.revision !== undefined && rejected.revision === this.failedRevision;
     this.failedRevision = rejected?.revision;
     this.state = "login_required";
     this.lastError = sanitize(detail);
+    this.failures = sameRevision ? this.failures + 1 : 1;
+    const delay = Math.min(this.backoffInitialMs * 2 ** (this.failures - 1), this.backoffMaxMs);
+    this.retryAt = Math.max(this.retryAt, this.now() + delay);
     log("account.rejected", { account: this.account.id, provider: this.account.provider, detail });
   }
 
@@ -283,15 +289,27 @@ export class CredentialCoordinator {
       throw new CredentialUnavailable(state, message, retryAfterMs);
     };
 
+    // Another managed helper (or an earlier run) may already have renewed.
+    const reread = await this.readUsable();
+    if (reread.revision !== previous.revision && !this.isDue(reread)) {
+      this.failures = 0;
+      this.retryAt = 0;
+      this.markReady(reread);
+      return reread;
+    }
+
+    if (this.failedRevision !== undefined && reread.revision !== this.failedRevision) {
+      this.failures = 0;
+      this.retryAt = 0;
+      this.failedRevision = undefined;
+    }
+
     if (this.retryAt > this.now()) {
       return fallback(this.state === "login_required" ? "login_required" : "unavailable", "renewal is backing off");
     }
 
-    // Another managed helper (or an earlier run) may already have renewed.
-    const reread = await this.readUsable();
-    if (reread.revision !== previous.revision && !this.isDue(reread)) {
-      this.markReady(reread);
-      return reread;
+    if (this.account.enabled === false) {
+      return fallback("unavailable", "account disabled");
     }
 
     if (!this.helper) {

@@ -498,3 +498,125 @@ test("grantAll gives ongoing access to current and future pools and accounts, re
   assert.equal((registry.transition(integration, poolBindId, "inspect") as { state: string }).state, "committed");
   assert.throws(() => registry.prepare(integration, { id: randomUUID(), accountId: "a2", provider: "claude", model: "m1", tokenHash: hashGatewayToken(generateGatewayToken()) }), /direct account access not granted/);
 });
+
+test("pool admission self-recovers when an unexpired Codex token is rejected with 401 on catalog and quota probes", { skip: process.platform === "win32" }, async () => {
+  const store = storeFixture();
+  const home = join(store.dir, "profiles", "work-codex");
+  mkdirSync(home, { recursive: true });
+  const staleToken = fakeJwt(Math.floor(Date.now() / 1000) + 3600, "stale");
+  writeCodexAuth(home, staleToken);
+  store.saveAccounts([{
+    id: "work-codex-acct",
+    provider: "codex",
+    home,
+    helper: { kind: "codex-app-server", command: process.execPath, args: [join(FIXTURES, "fake-codex-app-server.ts"), "renew"] },
+  }]);
+  const upstream = await mockUpstream((req, res) => {
+    if (req.headers.authorization === `Bearer ${staleToken}`) {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end('{"detail":"Your authentication token has expired"}');
+      return;
+    }
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ models: [{ slug: "gpt-6.2-sol", display_name: "GPT-6.2-Sol" }] }));
+  });
+  writePrivateJson(store.configPath, { listen: { host: "127.0.0.1", port: 0 }, upstreams: { codex: upstream.origin } });
+  const router = await startRouter(store, {
+    codexCommand: process.execPath,
+    codexArgs: [join(FIXTURES, "fake-codex-quotas.ts"), "auth-file"],
+  });
+  after(() => router.close());
+  const socket = router.controlSocket!, token = ctlToken(), id = randomUUID();
+  await request(socket, "/v1/pair", undefined, { id, name: "Recovery", tokenHash: hashGatewayToken(token) });
+  const pool = await ownerRequest(store, "pools/save", { id: randomUUID(), name: "work-codex", provider: "codex", policy: "weekly-pace", accountIds: ["work-codex-acct"], revision: 0 }) as { id: string };
+  await ownerRequest(store, "grants/save", { id, revision: 1, poolIds: [pool.id], accountIds: [] });
+
+  const prepared = await request(socket, "/v1/pools/prepare", token, {
+    id: randomUUID(), poolId: pool.id, provider: "codex", model: "gpt-6.2-sol", tokenHash: hashGatewayToken(generateGatewayToken()),
+  });
+  assert.equal(prepared.status, 200, "admission recovers without manual renew");
+  assert.equal(prepared.value.accountId, "work-codex-acct");
+  assert.equal(router.coordinators.get("work-codex-acct")!.status().helperRuns, 1, "concurrent catalog and quota probes share one renewal");
+  assert.equal(upstream.requests.length, 2, "initial 401 catalog read retried once with renewed token");
+  assert.equal(upstream.requests[0]!.headers.authorization, `Bearer ${staleToken}`);
+  assert.notEqual(upstream.requests[1]!.headers.authorization, `Bearer ${staleToken}`);
+  const overview = await ownerRequest(store, "overview") as { accounts: Array<{ id: string; error: string | null; quota?: { planType?: string } }> };
+  const acct = overview.accounts.find((a) => a.id === "work-codex-acct");
+  assert.equal(acct?.error, null);
+  assert.equal(acct?.quota?.planType, "pro");
+});
+
+test("catalog 401 distinguishes persistent rejection (login_required) from transient helper failure", { skip: process.platform === "win32" }, async () => {
+  for (const scenario of ["persistent-401", "transient-helper"] as const) {
+    const store = storeFixture();
+    const home = join(store.dir, "profiles", "acct");
+    mkdirSync(home, { recursive: true });
+    writeCodexAuth(home, fakeJwt(Math.floor(Date.now() / 1000) + 3600, "stale"));
+    store.saveAccounts([{
+      id: "acct",
+      provider: "codex",
+      home,
+      helper: { kind: "codex-app-server", command: process.execPath, args: [join(FIXTURES, "fake-codex-app-server.ts"), scenario === "persistent-401" ? "renew" : "refresh-failed"] },
+    }]);
+    const upstream = await mockUpstream((_req, res) => {
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end('{"detail":"invalid"}');
+    });
+    writePrivateJson(store.configPath, { listen: { host: "127.0.0.1", port: 0 }, upstreams: { codex: upstream.origin } });
+    const router = await startRouter(store, { codexCommand: process.execPath, codexArgs: [join(FIXTURES, "fake-codex-quotas.ts"), "ok"] });
+    after(() => router.close());
+    const overview = await ownerRequest(store, "accounts/refresh", { id: "acct" }) as { accounts: Array<{ id: string; error: string | null }> };
+    const acct = overview.accounts.find((a) => a.id === "acct");
+    const status = router.coordinators.get("acct")!.status();
+    assert.equal(status.helperRuns, 1, scenario);
+    if (scenario === "persistent-401") {
+      assert.equal(upstream.requests.length, 2, "retried once with renewed token before giving up");
+      assert.equal(status.state, "login_required");
+      assert.match(acct?.error ?? "", /Login expired or was cleared/);
+    } else {
+      assert.equal(upstream.requests.length, 1, "no retry when helper failed transiently");
+      assert.equal(status.state, "unavailable", "transient helper failure does not falsely mark login_required");
+      assert.equal(acct?.error, "Account catalog unavailable");
+    }
+  }
+});
+
+test("persistent Codex quota 401 blocks cold Manual admission and disabled accounts skip catalog recovery", { skip: process.platform === "win32" }, async () => {
+  const store = storeFixture();
+  const home = join(store.dir, "profiles", "manual-codex");
+  mkdirSync(home, { recursive: true });
+  writeCodexAuth(home, fakeJwt(Math.floor(Date.now() / 1000) + 3600, "stale"));
+  store.saveAccounts([{
+    id: "manual-codex",
+    provider: "codex",
+    home,
+    helper: { kind: "codex-app-server", command: process.execPath, args: [join(FIXTURES, "fake-codex-app-server.ts"), "renew"] },
+  }]);
+  const upstream = await mockUpstream((_req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ models: [{ slug: "gpt-6.2-sol", display_name: "GPT-6.2-Sol" }] }));
+  });
+  writePrivateJson(store.configPath, { listen: { host: "127.0.0.1", port: 0 }, upstreams: { codex: upstream.origin } });
+  const router = await startRouter(store, {
+    codexCommand: process.execPath,
+    codexArgs: [join(FIXTURES, "fake-codex-quotas.ts"), "always-401"],
+  });
+  after(() => router.close());
+  const socket = router.controlSocket!, token = ctlToken(), id = randomUUID();
+  await request(socket, "/v1/pair", undefined, { id, name: "Manual", tokenHash: hashGatewayToken(token) });
+  const pool = await ownerRequest(store, "pools/save", { id: randomUUID(), name: "work-codex", provider: "codex", policy: "manual", accountIds: ["manual-codex"], revision: 0 }) as { id: string };
+  await ownerRequest(store, "grants/save", { id, revision: 1, poolIds: [pool.id], accountIds: [] });
+
+  const prepared = await request(socket, "/v1/pools/prepare", token, {
+    id: randomUUID(), poolId: pool.id, policy: "manual", accountId: "manual-codex", provider: "codex", model: "gpt-6.2-sol", tokenHash: hashGatewayToken(generateGatewayToken()),
+  });
+  assert.equal(prepared.status, 409, "cold Manual pool refuses admission after retried quota probe marked login_required");
+  assert.equal(router.coordinators.get("manual-codex")!.status().state, "login_required");
+  assert.equal(router.coordinators.get("manual-codex")!.status().helperRuns, 1);
+
+  // Disabling the account prevents further recovery attempts.
+  router.coordinators.get("manual-codex")!.account.enabled = false;
+  const cred = await router.coordinators.get("manual-codex")!.credential();
+  assert.equal(await router.coordinators.get("manual-codex")!.recoverFromUnauthorized(cred), undefined);
+  assert.equal(router.coordinators.get("manual-codex")!.status().helperRuns, 1);
+});

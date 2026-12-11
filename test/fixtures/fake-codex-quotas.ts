@@ -1,4 +1,4 @@
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -18,6 +18,36 @@ rl.on("line", (line) => {
     if (mode === "oversized") { process.stdout.write("x".repeat(300 * 1024)); return; }
     if (mode === "malformed") { process.stdout.write("SECRET-invalid-json\n"); return; }
     if (mode === "error") { process.stderr.write("SECRET-stderr"); send({ id: request.id, error: { message: "SECRET-provider-error" } }); return; }
+    if (mode === "line-401") {
+      const jwt = `eyJhbGciOiJub25lIn0.${"a".repeat(260)}.SECRETJWTFRAGMENTTAIL`;
+      process.stderr.write(`prefix ${jwt} ${"z".repeat(220)} configuration error at line 401\n`);
+      send({ id: request.id, error: { message: "configuration error at line 401" } });
+      return;
+    }
+    if (mode === "always-401") {
+      send({ id: request.id, error: { code: -32000, message: "unexpected status 401 Unauthorized: token_expired" } });
+      return;
+    }
+    if (mode === "auth-file" || mode === "auth-stderr") {
+      let renewed = false;
+      try {
+        const auth = JSON.parse(readFileSync(join(home, "auth.json"), "utf8"));
+        const payload = String(auth?.tokens?.access_token ?? "").split(".")[1] ?? "";
+        renewed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"))?.nonce === "renewed";
+      } catch {}
+      if (!renewed) {
+        if (mode === "auth-stderr") {
+          process.stderr.write("authorized: Your authentication token has expired, auth error: 401, auth error code: token_expired\n");
+          send({ id: request.id, error: { message: "failed" } });
+        } else {
+          send({ id: request.id, error: { code: -32000, message: "unexpected status 401 Unauthorized: token_expired" } });
+        }
+        return;
+      }
+      send({ id: request.id, result: { ordinaryUsageAllowed: true, rateLimits: { limitId: "codex", planType: "pro",
+        primary: { usedPercent: 3, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 86400 } } } });
+      return;
+    }
     if (mode === "server-request") { send({ id: "server", method: "account/chatgptAuthTokens/refresh", params: { token: "SECRET-server" } }); return; }
     if (mode === "allowed-at-limit" || mode === "denied-with-headroom") {
       send({

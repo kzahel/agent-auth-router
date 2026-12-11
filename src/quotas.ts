@@ -9,7 +9,7 @@ import { AntigravityProbeError, readAntigravityCliUsage, type AntigravityProbeOp
 import { CredentialUnavailable, type CredentialCoordinator } from "./coordinator.ts";
 import { credentialReaderFor } from "./credentials.ts";
 import { directProviderProblem, probeClaudeCli, type HelperContext } from "./helpers.ts";
-import { log, sanitize } from "./log.ts";
+import { log, redact, sanitize } from "./log.ts";
 import { providerExecutable } from "./platform.ts";
 import { helperEnv, startBounded } from "./process.ts";
 import type { AccountConfig, Provider } from "./types.ts";
@@ -503,13 +503,27 @@ function getJson(origin: string, path: string, headers: http.OutgoingHttpHeaders
   });
 }
 
-type ReadResponse = { value: unknown } | { error: string; retryAfterSeconds?: number };
+type ReadResponse = { value: unknown } | { error: string; retryAfterSeconds?: number; unauthorized?: boolean };
 
-async function codexUsage(account: AccountConfig, workDir: string, options: QuotaReadOptions): Promise<ReadResponse> {
+function isCodexUnauthorized(rpcError: unknown, stderr: string): boolean {
+  const parts: string[] = [stderr];
+  const err = object(rpcError);
+  if (typeof err?.message === "string") parts.push(err.message);
+  if (typeof err?.data === "string") parts.push(err.data);
+  else if (err?.data && typeof err.data === "object") {
+    try { parts.push(JSON.stringify(err.data)); } catch {}
+  }
+  return /(?:(?:status|http|auth\s+error)\s*[:=]?\s*401\b|\b401\s+unauthorized\b|\btoken_expired\b|\binvalid_token\b|authentication token has expired)/i.test(parts.join("\n"));
+}
+
+async function codexUsage(account: AccountConfig, workDir: string, options: QuotaReadOptions, signal?: AbortSignal): Promise<ReadResponse> {
   if (await directProviderProblem({ account, workDir })) return { error: "profile overrides the provider endpoint" };
+  if (signal?.aborted) return { error: "app-server quota read cancelled" };
   const proc = startBounded({ command: options.codexCommand ?? "codex", args: options.codexArgs ?? ["app-server"],
     env: helperEnv("codex", account.home, options.env), cwd: workDir,
     timeoutMs: options.timeoutMs ?? 15_000, maxStderrBytes: 2048, killGraceMs: 100 });
+  const stop = () => proc.terminate();
+  signal?.addEventListener("abort", stop, { once: true });
   const { child } = proc;
   child.stdin?.on("error", () => {});
   const send = (message: unknown) => { if (child.stdin?.writable) child.stdin.write(JSON.stringify(message) + "\n"); };
@@ -548,12 +562,16 @@ async function codexUsage(account: AccountConfig, workDir: string, options: Quot
     send({ id, method, params });
   });
   let response: ReadResponse = { error: "app-server quota read failed" };
+  let rpcError: unknown;
   const initialized = await request(1, "initialize", { clientInfo: { name: "agent-auth-router", version: "0.0.0" } });
   if (initialized && !initialized.error) {
     send({ method: "initialized" });
     // No account/read refreshToken request, no model session, no inference.
     const read = await request(2, "account/rateLimits/read", {});
     if (read && !read.error) response = { value: read.result };
+    else if (read?.error) rpcError = read.error;
+  } else if (initialized?.error) {
+    rpcError = initialized.error;
   }
   child.stdin?.end();
   // A complete read is kept when only our own shutdown grace stopped the
@@ -562,20 +580,23 @@ async function codexUsage(account: AccountConfig, workDir: string, options: Quot
   const grace = setTimeout(() => { shutdownKilled = true; proc.terminate(); }, 1000);
   const exit = await proc.done;
   clearTimeout(grace);
-  const failed = (error: string): ReadResponse => {
+  signal?.removeEventListener("abort", stop);
+  const failed = (error: string, unauthorized = false): ReadResponse => {
     log("quota.codex_read_failed", { account: account.id, error, code: exit.code, signal: exit.signal,
-      stderr: exit.stderrTail.slice(-280) || undefined });
-    return { error };
+      stderr: exit.stderrTail ? redact(exit.stderrTail).slice(-280) : undefined });
+    return { error, ...(unauthorized ? { unauthorized: true } : {}) };
   };
+  if (signal?.aborted) return failed("app-server quota read cancelled");
   if (protocolError) return failed(protocolError);
   if (exit.timedOut) return failed("app-server quota read timed out");
   if ("value" in response && (exit.code === 0 || shutdownKilled)) return response;
-  if (exit.code === 0 && "error" in response) return failed(response.error);
+  const unauthorized = isCodexUnauthorized(rpcError, exit.stderrTail);
+  if (exit.code === 0 && "error" in response) return failed(response.error, unauthorized);
   // A crashed app-server is diagnosed from its last stderr line, shown to
   // owners and integrations, so it is scrubbed of secrets and paths.
   const how = exit.signal ? `killed by ${exit.signal}` : `exit ${exit.code}`;
   const excerpt = stderrExcerpt(exit.stderrTail);
-  return failed(`app-server quota process failed (${how})${excerpt ? `: ${excerpt}` : ""}`);
+  return failed(`app-server quota process failed (${how})${excerpt ? `: ${excerpt}` : ""}`, unauthorized);
 }
 
 /** The last non-empty stderr line, without secrets, paths or long text. */
@@ -586,10 +607,10 @@ export function stderrExcerpt(stderr: string): string {
 }
 
 /** A quota read plus the model rows and probe metadata reported during it. */
-export type QuotaRead = QuotaSnapshot & { cliModels?: CliModel[]; probeMeta?: QuotaHeaderMeta };
+export type QuotaRead = QuotaSnapshot & { cliModels?: CliModel[]; probeMeta?: QuotaHeaderMeta; loginRequired?: boolean };
 
 export async function fetchAccountQuotas(account: AccountConfig, workDir: string, options: QuotaReadOptions = {}): Promise<QuotaSnapshot> {
-  const { cliModels: _cliModels, probeMeta: _probeMeta, ...snapshot } = await readAccountQuotas(account, workDir, options);
+  const { cliModels: _cliModels, probeMeta: _probeMeta, loginRequired: _loginRequired, ...snapshot } = await readAccountQuotas(account, workDir, options);
   return snapshot;
 }
 
@@ -618,22 +639,59 @@ export async function readAccountQuotas(account: AccountConfig, workDir: string,
       if (!windows.length) return unavailable("provider returned no recognized quota windows");
       return { ...base, observedAt: new Date().toISOString(), status: "ok", windows };
     } catch (error) {
-      if (error instanceof CredentialUnavailable || error instanceof AntigravityProbeError) return unavailable(turnedOff() ?? error.message);
+      if (error instanceof CredentialUnavailable) {
+        return { ...unavailable(turnedOff() ?? error.message), ...(error.state === "login_required" ? { loginRequired: true } : {}) };
+      }
+      if (error instanceof AntigravityProbeError) return unavailable(turnedOff() ?? error.message);
       return unavailable("quota read failed");
     }
   }
   let cliModels: CliModel[] | undefined;
   let claudePlanType: string | undefined;
   let claudeRateLimitTier: string | undefined;
+  let loginRequired = false;
   const read = (snapshot: QuotaSnapshot, probeMeta?: QuotaHeaderMeta): QuotaRead => ({
     ...snapshot,
     ...(cliModels ? { cliModels } : {}),
     ...(probeMeta ? { probeMeta } : {}),
+    ...(loginRequired ? { loginRequired: true } : {}),
   });
   try {
     let response: ReadResponse;
-    if (account.provider === "codex") response = await codexUsage(account, workDir, options);
-    else {
+    if (account.provider === "codex") {
+      if (options.coordinator) {
+        const coordinator = options.coordinator;
+        const runCodex = () => coordinator.withProfileProbe<ReadResponse>((context, signal) => {
+          context.beforeSpawn?.();
+          const disabled = turnedOff();
+          if (disabled) return Promise.resolve({ error: disabled });
+          const env = options.env ?? context.env;
+          return codexUsage(account, context.workDir, { ...options, ...(env ? { env } : {}) }, signal);
+        });
+        let credential = await coordinator.credential();
+        response = await runCodex();
+        if ("error" in response && response.unauthorized && coordinator.isAccountEnabled()) {
+          const recovered = await coordinator.recoverFromUnauthorized(credential);
+          if (recovered) {
+            coordinator.assertEnabled();
+            if (!coordinator.isAccountEnabled()) {
+              response = { error: "account disabled" };
+            } else {
+              credential = recovered;
+              response = await runCodex();
+              if ("error" in response && response.unauthorized) {
+                coordinator.markRejected("upstream rejected the account credential", credential);
+                loginRequired = true;
+              }
+            }
+          } else if (coordinator.status().state === "login_required") {
+            loginRequired = true;
+          }
+        }
+      } else {
+        response = await codexUsage(account, workDir, options);
+      }
+    } else {
       // A signed-out profile never starts the CLI. An expired access token
       // with a refresh token is fine: the CLI renews it before reading usage.
       const credential = await credentialReaderFor("claude", account.home, account.credentialStore)();
@@ -672,7 +730,11 @@ export async function readAccountQuotas(account: AccountConfig, workDir: string,
       ...(credits ? { credits } : {}),
       ...(resets ? { limitResets: resets } : {})
     }, probeMeta);
-  } catch {
+  } catch (error) {
+    if (error instanceof CredentialUnavailable) {
+      if (error.state === "login_required") loginRequired = true;
+      return read(unavailable(turnedOff() ?? error.message));
+    }
     // Process/network/credential errors may contain private data. No raw errors.
     return read(unavailable("quota read failed"));
   }
