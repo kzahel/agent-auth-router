@@ -84,9 +84,15 @@ export async function startRouter(store: StateStore, quotaOptions: QuotaReadOpti
     return closing ??= (async () => {
       // Stop admission synchronously before waiting for accepted streams.
       const stopped = new Promise<void>(resolve => { router.server.close(() => resolve()); router.server.closeIdleConnections(); });
+      // Refuses new upgrades on both listeners and sends Close 1001 to idle WebSockets
+      // (busy ones after their running turn). The public listener delegates inference
+      // upgrades to the router, so this covers them too; it must start before the public
+      // listener closes, which destroys only the dashboard sockets it owns.
+      const upgradesDrained = router.drainUpgrades();
       const publicStopped = publicListener?.close();
       await dashboard?.close();
       await control?.close();
+      await upgradesDrained;
       await stopped;
       await publicStopped;
       await cancelling;

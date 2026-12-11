@@ -13,7 +13,7 @@ import { compressForUpstream, contentEncoding, decodeForInspection, type Request
 import { tapsUsage, UsageTap } from "./usage.ts";
 import { ADAPTERS, ANTIGRAVITY_INFERENCE_ROUTE, parseUpstreamOrigin, relayableResponseHeaders, type ProviderAdapter, type Route } from "./providers.ts";
 import { DEFAULT_LIMITS, isProvider, providerDisabledMessage, type GatewayClientRecord, type Limits, type Provider, type RouterConfig, type UpstreamCredential } from "./types.ts";
-import { handleInferenceUpgrade } from "./ws-proxy.ts";
+import { handleInferenceUpgrade, type WsConnectionSlot, type WsProxyDeps } from "./ws-proxy.ts";
 
 export interface RouterDeps {
   config: RouterConfig;
@@ -41,9 +41,19 @@ export interface RouterDeps {
 
 export interface RouterServer {
   server: http.Server;
+  /** In-flight work: HTTP requests, WebSocket upgrade handshakes and running WebSocket turns. Idle open WebSockets do not count. */
   activeRequests(): number;
-  /** Destroys active upgraded WebSocket sockets tracked by the router (for forced shutdown). */
+  /** Open upgraded WebSocket connections, idle or not. */
+  openWebSockets(): number;
+  /** Stops admitting upgrades and destroys every tracked upgrade socket at once (forced shutdown). */
   closeUpgrades(): void;
+  /**
+   * Graceful counterpart of `closeUpgrades`: refuses new upgrades with 503, sends
+   * Close 1001 Going Away on each idle WebSocket (and on a busy one right after its
+   * running turn ends), and resolves once every upgrade socket has closed. A peer
+   * that does not finish the closing handshake within the close grace is destroyed.
+   */
+  drainUpgrades(): Promise<void>;
   /** The inference request handler, also mounted by the public listener. */
   handleRequest: http.RequestListener;
   /** The inference WebSocket upgrade handler, also mounted by the public listener. */
@@ -88,8 +98,13 @@ export function createRouter(deps: RouterDeps): RouterServer {
     origins.set(provider, parseUpstreamOrigin(deps.config.upstreams?.[provider] ?? ADAPTERS[provider].defaultOrigin));
   }
   let active = 0;
+  let openWebSockets = 0;
+  let draining = false;
   let bufferedBodyBytes = 0;
   const upgradeSockets = new Set<Duplex>();
+  /** Drain hooks of bridged WebSockets, keyed by client socket. */
+  const drainHooks = new Map<Duplex, () => void>();
+  const upgradesClosedWaiters = new Set<() => void>();
 
   interface BodyBudget {
     reserve(bytes: number): void;
@@ -195,9 +210,46 @@ export function createRouter(deps: RouterDeps): RouterServer {
   server.headersTimeout = Math.min(limits.clientRequestTimeoutMs, 60_000);
   server.requestTimeout = limits.clientRequestTimeoutMs;
 
+  const admitUpgrade = (socket: Duplex): ReturnType<WsProxyDeps["admitUpgrade"]> => {
+    if (draining) return { ok: false, message: "router is shutting down" };
+    if (active >= limits.maxActiveRequests) return { ok: false, message: "router is at its active request limit" };
+    if (openWebSockets >= limits.maxWebSocketConnections) return { ok: false, message: "router is at its WebSocket connection limit" };
+    active++;
+    openWebSockets++;
+    let handshaking = true, turn = false, open = true;
+    const handshakeDone = () => { if (handshaking) { handshaking = false; active--; } };
+    const turnEnded = () => { if (turn) { turn = false; active--; } };
+    const release = () => {
+      handshakeDone();
+      turnEnded();
+      if (open) { open = false; openWebSockets--; }
+      drainHooks.delete(socket);
+    };
+    // A socket that closes without the proxy noticing still gives its units back.
+    socket.once("close", release);
+    const slot: WsConnectionSlot = {
+      handshakeDone,
+      draining: () => draining,
+      bridged: (onDrain) => {
+        if (!open) return;
+        drainHooks.set(socket, onDrain);
+        if (draining) onDrain();
+      },
+      // A running turn is in-flight work; it cannot be refused mid-connection, and
+      // each connection runs at most one, so the connection limit bounds turns.
+      turnStarted: () => { if (open && !turn) { turn = true; active++; } },
+      turnEnded,
+      release,
+    };
+    return { ok: true, slot };
+  };
   const handleUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     upgradeSockets.add(socket);
-    socket.once("close", () => upgradeSockets.delete(socket));
+    socket.once("close", () => {
+      upgradeSockets.delete(socket);
+      drainHooks.delete(socket);
+      if (upgradeSockets.size === 0) for (const waiter of [...upgradesClosedWaiters]) waiter();
+    });
     handleInferenceUpgrade({
       limits,
       origins,
@@ -211,17 +263,22 @@ export function createRouter(deps: RouterDeps): RouterServer {
       sessionAccount: deps.sessionAccount,
       poolHasMember: deps.poolHasMember,
       errorBody,
-      enterActive: () => {
-        if (active >= limits.maxActiveRequests) return false;
-        active++;
-        return true;
-      },
-      leaveActive: () => { active--; },
+      admitUpgrade: () => admitUpgrade(socket),
     }, req, socket, head);
   };
   server.on("upgrade", handleUpgrade);
   const closeUpgrades = () => {
+    draining = true;
     for (const socket of upgradeSockets) socket.destroy();
+  };
+  const drainUpgrades = (): Promise<void> => {
+    draining = true;
+    for (const onDrain of [...drainHooks.values()]) onDrain();
+    if (upgradeSockets.size === 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const done = () => { upgradesClosedWaiters.delete(done); resolve(); };
+      upgradesClosedWaiters.add(done);
+    });
   };
 
   async function handle(req: IncomingMessage, res: ServerResponse, meta: Record<string, string | number | undefined>, tracking: { handle?: RequestHandle }) {
@@ -604,7 +661,7 @@ export function createRouter(deps: RouterDeps): RouterServer {
     });
   }
 
-  return { server, activeRequests: () => active, closeUpgrades, handleRequest, handleUpgrade, limits };
+  return { server, activeRequests: () => active, openWebSockets: () => openWebSockets, closeUpgrades, drainUpgrades, handleRequest, handleUpgrade, limits };
 }
 
 function observe(upstreamRes: IncomingMessage, observed: RequestHandle, provider: Provider, route: string, status: number): void {

@@ -83,8 +83,8 @@ export async function startPublic(options: { origin: string; port: number; surfa
     if (req.headers.host?.toLowerCase() !== host) return refuse(421, "Misdirected Request");
     const kind = surface(req.url ?? "");
     if (kind === "inference" && options.surfaces.inferenceUpgrade) {
-      sockets.add(socket);
-      socket.once("close", () => sockets.delete(socket));
+      // The router tracks inference upgrades itself: graceful close drains them with
+      // Close 1001 and forced close destroys them, so close() here leaves them alone.
       return options.surfaces.inferenceUpgrade(req, socket, head);
     }
     if (!options.surfaces.dashboard || kind !== "dashboard") return refuse(501, "Not Implemented");

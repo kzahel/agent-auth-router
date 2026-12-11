@@ -192,6 +192,27 @@ request's quiet period.
   command then asks for one manual restart. A new child that exits before it
   is serving ends `serve`, so the router checks the code first (see below).
 
+- **WebSockets** (Codex `/codex/responses`, on the loopback and public
+  listeners; 2026-12-11): an upgrade handshake and each running turn count
+  as proxied requests. A turn runs from a client text message such as
+  `response.create` until the upstream's `response.completed`,
+  `response.failed`, `response.incomplete` or `error`, a superseding client
+  message, or a disconnect. An open WebSocket with no running turn does not
+  count, so warm idle Codex connections no longer hold an idle restart back
+  indefinitely. `limits.maxWebSocketConnections` (default 64) caps open
+  connections separately so idle sockets cannot exhaust descriptors; past
+  it an upgrade gets `503`. A graceful close (idle restart, or `stop`
+  without force) answers new upgrades with `503 retry-after: 1`. It refuses
+  a handshake still in progress at its upstream `101`. Each idle connection
+  gets an RFC 6455 Close `1001 Going Away` in both directions, unmasked to
+  the client and masked upstream. A busy connection gets it right after its
+  running turn's terminal event. A side that is partway through relaying a
+  frame is cut instead, because a Close cannot be spliced into a frame. A
+  peer that does not finish the closing handshake within 2 seconds is
+  destroyed. `--now` and signals still destroy WebSockets without a Close.
+  `test/ws-proxy.test.ts` covers the accounting, the drain, the handshake
+  race, both listeners and an idle restart deferred by a running turn.
+
 `test/cli.test.ts` covers a restart held by an open stream and then completed
 through the parent, identity and state carrying over, cancel, argument
 validation, refusal under `desktop-serve`, Ctrl-C, and a killed parent taking

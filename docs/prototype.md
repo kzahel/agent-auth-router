@@ -454,7 +454,13 @@ All automated cases use fixtures:
   verified with synthetic tests and with real Codex CLI 0.175.0 against a local
   fake WebSocket upstream (multi-turn incremental `previous_response_id` turns
   avoiding image re-uploads, credential substitution, per-turn usage metering
-  and clean teardown). Non-Codex routes continue refusing WebSocket upgrades
+  and clean teardown). The router refuses client messages over
+  `limits.maxBodyBytes` with Close `1009`, so it clamps a larger upstream
+  `x-codex-websocket-max-message-bytes` on the relayed `101` to that limit.
+  Values that are not plain decimal integers are relayed unchanged. For how
+  open WebSockets interact with restart and shutdown, see
+  [owner management](owner-management.md#restarting-aar-serve-2026-10-11).
+  Non-Codex routes continue refusing WebSocket upgrades
   with `501`. Live `wss://chatgpt.com/backend-api/codex/responses` proxying is
   not yet verified. Claude Code has also completed one real streamed turn using
   the OAuth beta flag. Multi-turn, tool-call forwarding, token counting and

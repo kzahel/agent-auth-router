@@ -136,7 +136,10 @@ export interface Limits {
   /** Aggregate in-flight HTTP upload buffer budget across concurrent requests. */
   maxTotalBodyBytes: number;
   maxHeaderBytes: number;
+  /** In-flight work: HTTP requests, WebSocket upgrade handshakes and running WebSocket turns. */
   maxActiveRequests: number;
+  /** Open upgraded WebSocket connections, idle or not, so warm idle sockets cannot exhaust descriptors. */
+  maxWebSocketConnections: number;
   /** Time to receive upstream response headers. */
   upstreamHeadersTimeoutMs: number;
   /** Socket inactivity bound while streaming. */
@@ -150,6 +153,7 @@ export const DEFAULT_LIMITS: Limits = {
   maxTotalBodyBytes: 256 * 1024 * 1024,
   maxHeaderBytes: 32 * 1024,
   maxActiveRequests: 64,
+  maxWebSocketConnections: 64,
   upstreamHeadersTimeoutMs: 120_000,
   streamIdleTimeoutMs: 10 * 60_000,
   clientRequestTimeoutMs: 120_000,

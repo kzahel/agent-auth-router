@@ -27,6 +27,22 @@ const CLIENT_META_HEAD_BYTES = 64 * 1024;
 const CLIENT_META_TAIL_BYTES = 64 * 1024;
 const VALID_SUBPROTOCOL = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const FINAL_WS_EVENTS = new Set(["response.completed", "response.failed", "response.incomplete", "error"]);
+const MAX_MESSAGE_BYTES_HEADER = "x-codex-websocket-max-message-bytes";
+/** RFC 6455 §7.4.1: the endpoint is going away (server shutdown or restart). */
+export const WS_CLOSE_GOING_AWAY = 1001;
+
+/**
+ * The router refuses client frames larger than `maxBodyBytes` with 1009, so an
+ * upstream that advertises a larger per-message limit is clamped to ours. A
+ * value that is not a plain decimal integer is relayed unchanged: it is not a
+ * limit this router can compare, and the client parses it as it would without
+ * the router.
+ */
+export function clampMaxMessageBytesHeader(value: string, maxBodyBytes: number): string {
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return value;
+  return Number(trimmed) > maxBodyBytes ? String(maxBodyBytes) : value;
+}
 
 export interface WsProxyDeps {
   limits: Limits;
@@ -41,8 +57,33 @@ export interface WsProxyDeps {
   sessionAccount?: ((input: { client: GatewayClientRecord; provider: Provider; poolId: string; sessionId: string | undefined; model: () => string | undefined; requireModel?: boolean }) => Promise<string>) | undefined;
   poolHasMember?: ((poolId: string, provider: Provider, accountId: string) => boolean) | undefined;
   errorBody: (provider: Provider | undefined, status: number, message: string) => string;
-  enterActive: () => boolean;
-  leaveActive: () => void;
+  /**
+   * Admits a new upgrade. On success the slot holds one active-request unit for
+   * the handshake and one open-connection unit; otherwise `message` explains the
+   * 503 (draining, active request limit or WebSocket connection limit).
+   */
+  admitUpgrade: () => { ok: true; slot: WsConnectionSlot } | { ok: false; message: string };
+}
+
+/**
+ * Router-side accounting for one upgraded connection. Active work
+ * (`activeRequests()`) covers the handshake and each running turn; an idle open
+ * connection holds only its connection-capacity unit, so it never blocks an idle
+ * `aar restart`. All methods are idempotent.
+ */
+export interface WsConnectionSlot {
+  /** Releases the handshake's active-request unit once bridged or failed. */
+  handshakeDone(): void;
+  /** True once the router drains or closes; a pending handshake is then refused. */
+  draining(): boolean;
+  /** Registers the bridged connection's drain hook; it runs at once if already draining. */
+  bridged(onDrain: () => void): void;
+  /** A client turn-start message began; counts as active until `turnEnded`. */
+  turnStarted(): void;
+  /** The turn reached a terminal event, was superseded, or the socket closed. */
+  turnEnded(): void;
+  /** Releases every unit the slot still holds. */
+  release(): void;
 }
 
 class UpgradeHttpError extends Error {
@@ -87,7 +128,17 @@ function writeSocketHttpResponse(socket: Duplex, status: number, headers: Outgoi
   lines.push("", "");
   socket.write(lines.join("\r\n"));
   if (payload.length) socket.write(payload);
-  socket.end();
+  endRefusedSocket(socket);
+}
+
+/**
+ * Ends a socket refused before any bridge. The listener allows half-open sockets,
+ * so a client that never closes its side is destroyed after CLOSE_GRACE_MS; that
+ * keeps a graceful drain bounded without risking a reset before the reply is read.
+ */
+function endRefusedSocket(socket: Duplex, data?: string): void {
+  socket.once("finish", () => setTimeout(() => socket.destroy(), CLOSE_GRACE_MS).unref());
+  socket.end(data);
 }
 
 function parseSubprotocols(header: string | string[] | undefined): string[] {
@@ -501,6 +552,8 @@ class StreamRelay {
           this.fail(abortCode);
           return;
         }
+        // A hook may stop the relay (for example a graceful drain); forward nothing more.
+        if (this.stopped) return;
 
         this.inMask = masked ? Buffer.from(combined.subarray(2 + extBytes, totalHeader)) : undefined;
         this.frameFin = fin;
@@ -627,6 +680,7 @@ function turnResultForClose(outcome: string): { status: number; outcome?: string
     return { status: 499, outcome: "client_closed" };
   }
   if (outcome === "idle_timeout") return { status: 504 };
+  if (outcome === "going_away") return { status: 503 };
   if (outcome === "client_protocol_1008") return { status: 403 };
   if (outcome === "client_protocol_1009") return { status: 413 };
   if (outcome.startsWith("client_protocol_")) return { status: 400 };
@@ -662,7 +716,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     adapter = provider ? ADAPTERS[provider] : undefined;
     route = adapter?.routes.find((candidate) => candidate.path === subpath && candidate.websocket === true);
     if (!provider || !adapter || !route) {
-      clientSocket.end("HTTP/1.1 501 Not Implemented\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+      endRefusedSocket(clientSocket, "HTTP/1.1 501 Not Implemented\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
       return;
     }
   } catch (error) {
@@ -680,17 +734,18 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
   meta.provider = matchedProvider;
   meta.route = matchedRoute.path;
 
-  if (!deps.enterActive()) {
-    writeSocketHttpResponse(clientSocket, 503, { "content-type": "application/json", "retry-after": "1" }, deps.errorBody(matchedProvider, 503, "router is at its active request limit"));
+  const admission = deps.admitUpgrade();
+  if (!admission.ok) {
+    meta.status = 503;
+    meta.error = admission.message;
+    meta.durationMs = Date.now() - started;
+    log("ws.upgrade", meta);
+    writeSocketHttpResponse(clientSocket, 503, { "content-type": "application/json", "retry-after": "1" }, deps.errorBody(matchedProvider, 503, admission.message));
     return;
   }
-
-  let activeReleased = false;
-  const releaseActive = () => {
-    if (activeReleased) return;
-    activeReleased = true;
-    deps.leaveActive();
-  };
+  const slot = admission.slot;
+  // Every pre-bridge exit releases both the handshake and the connection unit.
+  const releaseActive = () => slot.release();
 
   // Keep clientSocket paused during auth/pool/credential/dial so premature frames cannot
   // accumulate unbounded memory before 101 Switching Protocols. Node still emits "end"/"close"
@@ -869,6 +924,11 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
       upstreamSocket.destroy();
       throw new UpgradeHttpError(400, "unexpected data before websocket upgrade");
     }
+    if (slot.draining()) {
+      // Drain began during the handshake: refuse rather than bridge a socket about to be closed.
+      upstreamSocket.destroy();
+      throw new UpgradeHttpError(503, "router is shutting down", { "retry-after": "1" });
+    }
     detachPreBridgeListeners();
     deps.onProviderResponse?.(accountId, 101, undefined, upstreamRes.headers, upgradeRequestId);
 
@@ -884,7 +944,10 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     }
     for (const [name, raw] of Object.entries(relayableResponseHeaders(upstreamRes.headers))) {
       if (raw === undefined || name.startsWith("sec-websocket-")) continue;
-      const values = Array.isArray(raw) ? raw : [String(raw)];
+      const original = Array.isArray(raw) ? raw : [String(raw)];
+      // Advertise no larger per-message limit than the router's own 1009 bound.
+      const values = name === MAX_MESSAGE_BYTES_HEADER ? original.map((v) => clampMaxMessageBytesHeader(v, deps.limits.maxBodyBytes)) : original;
+      if (values.some((v, i) => v !== original[i])) meta.maxMessageBytesClamped = deps.limits.maxBodyBytes;
       for (const v of values) responseLines.push(`${name}: ${sanitizeHeaderValue(v)}`);
     }
     responseLines.push("", "");
@@ -893,6 +956,8 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
     meta.status = 101;
     meta.upstreamStatus = 101;
     log("ws.upgrade", meta);
+    // The handshake is done; an idle bridged connection keeps only its connection unit.
+    slot.handshakeDone();
 
     // Bridge frames bidirectionally with passive per-turn metering.
     const described = deps.describeClient?.(decision.client) ?? { name: decision.client.name };
@@ -925,6 +990,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
       const turn = currentTurn;
       if (!turn) return;
       currentTurn = undefined;
+      slot.turnEnded();
       if (turn.cyberAccess) {
         deps.onCyberAccessResponse?.({ accountId, ...turn.cyberAccess, status, requestId: turn.requestId });
       }
@@ -961,6 +1027,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
       });
       turn.tap = tap;
       currentTurn = turn;
+      slot.turnStarted();
       return turn;
     };
 
@@ -1049,6 +1116,32 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
       ensureCloseTimer("close_timeout");
     };
 
+    // Graceful drain (idle `aar restart`, unforced shutdown). An idle connection gets
+    // Close 1001 Going Away at once; a running turn finishes first and the Close
+    // follows its terminal event. gracefulEnd bounds the closing handshake by
+    // CLOSE_GRACE_MS and then destroys both sockets.
+    let drainRequested = false;
+    const goAway = () => {
+      if (cleanedUp || ending) return;
+      c2u.stop();
+      u2c.stop();
+      // A Close frame is never spliced into a partly relayed frame; that side is cut
+      // instead. A Close already relayed in a direction is not sent twice (RFC 6455 §5.5.1).
+      if (!upstreamClosedClean) {
+        if (!u2c.isMidFrame()) sendCloseFrame(clientSocket, WS_CLOSE_GOING_AWAY, false);
+        else if (!clientSocket.destroyed) clientSocket.destroy();
+      }
+      if (!clientClosedClean) {
+        if (!c2u.isMidFrame()) sendCloseFrame(upstreamSocket, WS_CLOSE_GOING_AWAY, true);
+        else if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+      }
+      gracefulEnd("going_away");
+    };
+    const onDrain = () => {
+      drainRequested = true;
+      if (!currentTurn) goAway();
+    };
+
     const c2u = new StreamRelay({
       src: clientSocket,
       dest: upstreamSocket,
@@ -1060,6 +1153,8 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
           if (opcode === 0x1 || opcode === 0x2) {
             if (!checkStillAllowed()) return 1008;
             if (opcode === 0x2) return 1003;
+            // No new turn starts once the router is draining.
+            if (drainRequested) { goAway(); return undefined; }
             clientTextMessage = true;
             clientMsgActive = true;
             clientHeadChunks = [];
@@ -1186,6 +1281,7 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
                 deps.onProviderResponse?.(accountId, 429, inBandRetryAfter, undefined, currentTurn?.requestId ?? upgradeRequestId);
               }
               finishTurn(turnStatus);
+              if (drainRequested) goAway();
             }
           } catch (error) {
             if (currentTurn) currentTurn.tap = undefined;
@@ -1262,6 +1358,8 @@ export function handleInferenceUpgrade(deps: WsProxyDeps, req: IncomingMessage, 
 
     const initialClientHead = earlyClientHead;
     earlyClientHead = Buffer.alloc(0);
+    slot.bridged(onDrain);
+    if (cleanedUp || ending) return;
     clientSocket.resume();
     if (initialClientHead.length) c2u.push(initialClientHead);
     if (upstreamHead.length) u2c.push(upstreamHead);
