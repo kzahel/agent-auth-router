@@ -3,7 +3,7 @@
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { readCacheHealthReadOnly, worstCacheHealthWindow, type CacheHealthReport } from "./cache-health.ts";
+import { readCacheHealthReadOnly, selectCacheHealthWindow, type CacheHealthReport } from "./cache-health.ts";
 import { credentialReaderFor, LOGIN_EXPIRY_WARNING_MS } from "./credentials.ts";
 import type { AccountStatus, SignInState } from "./coordinator.ts";
 import { accountHelper, directProviderProblem } from "./helpers.ts";
@@ -264,7 +264,7 @@ export async function diagnose(store: StateStore, options: DiagnosticOptions = {
   if (!options.accountId) {
     const report = runtime?.cacheHealth ? runtime.cacheHealth() : readCacheHealthReadOnly(store.dir);
     for (const { provider, windows } of report?.providers ?? []) {
-      const warmPeriod = worstCacheHealthWindow(windows, "warmStatus");
+      const warmPeriod = selectCacheHealthWindow(windows, "warmStatus");
       if (warmPeriod) {
         const { warmStatus, warmHitRate, warmTurns, invalidationRate, accountSwitches } = windows[warmPeriod];
         if (warmStatus !== "insufficient_data" && warmHitRate !== null && invalidationRate !== null) {
@@ -272,7 +272,7 @@ export async function diagnose(store: StateStore, options: DiagnosticOptions = {
           add("cache-health", warmStatus, provider, `${CACHE_HEALTH_MESSAGES[warmStatus]} (${percent(warmHitRate)} hit rate across ${warmTurns} turns in ${warmPeriod}, ${percent(invalidationRate)} mid-session drops${switches}).`);
         }
       }
-      const usagePeriod = worstCacheHealthWindow(windows, "usageTapStatus");
+      const usagePeriod = selectCacheHealthWindow(windows, "usageTapStatus");
       if (usagePeriod) {
         const { usageTapStatus, zeroTokenCompleted, completedInference } = windows[usagePeriod];
         if (usageTapStatus === "warning" || usageTapStatus === "error") {

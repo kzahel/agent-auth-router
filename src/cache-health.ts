@@ -42,7 +42,7 @@ export interface CacheHealthProvider {
 
 export interface CacheHealthReport { providers: CacheHealthProvider[] }
 
-export type CacheHealthRow = Pick<StoredRequest, "provider" | "route" | "sessionId" | "accountId" | "startedAt" | "endedAt" | "status" | "outcome">
+export type CacheHealthRow = Pick<StoredRequest, "provider" | "route" | "sessionId" | "accountId" | "model" | "startedAt" | "endedAt" | "status" | "outcome">
   & Pick<StoredRequest["usage"], "input" | "cacheRead" | "cacheWrite">;
 
 type Counts = Pick<CacheHealthWindow, "warmTurns" | "warmPromptTokens" | "warmCacheReadTokens" | "invalidationCount" | "accountSwitches" | "completedInference" | "zeroTokenCompleted">;
@@ -75,11 +75,14 @@ function summarize(counts: Counts): CacheHealthWindow {
   return { ...counts, warmHitRate, invalidationRate, zeroTokenRate, warmStatus, usageTapStatus, reasons, status: worst(warmStatus, usageTapStatus) };
 }
 
-/** Select the worst evaluated window, preferring the shorter one on ties. */
-export function worstCacheHealthWindow(windows: CacheHealthProvider["windows"], check: "status" | "warmStatus" | "usageTapStatus"): CacheHealthPeriod | null {
-  const short = windows["6h"][check], long = windows["24h"][check];
-  if (short === "insufficient_data" && long === "insufficient_data") return null;
-  return worst(short, long) === short ? "6h" : "24h";
+/**
+ * Prefer the recent 6h window whenever it meets the sample floor so recoveries
+ * clear promptly, falling back to 24h on quieter hosts.
+ */
+export function selectCacheHealthWindow(windows: CacheHealthProvider["windows"], check: "warmStatus" | "usageTapStatus"): CacheHealthPeriod | null {
+  if (windows["6h"][check] !== "insufficient_data") return "6h";
+  if (windows["24h"][check] !== "insufficient_data") return "24h";
+  return null;
 }
 
 /** Evaluate finished requests without mutating the caller's rows. */
@@ -97,16 +100,20 @@ function evaluateOrdered(rows: Iterable<CacheHealthRow>, now: number): CacheHeal
     const state = providers.get(row.provider);
     if (!state || row.endedAt < since["24h"] - MAX_GAP_MS || !tapsUsage(row.provider, row.route)) continue;
     const uncached = row.input + row.cacheWrite, prompt = uncached + row.cacheRead;
-    const prev = row.sessionId === null ? undefined : state.previous.get(row.sessionId);
-    if (row.sessionId !== null) state.previous.set(row.sessionId, { prompt, endedAt: row.endedAt, accountId: row.accountId });
+    const ok = row.status === 200 && row.outcome === "ok";
+    const chainKey = row.sessionId === null ? null : `${row.sessionId}\0${row.model ?? ""}`;
+    const prev = ok && prompt > 0 && chainKey !== null ? state.previous.get(chainKey) : undefined;
+    if (ok && prompt > 0 && chainKey !== null) {
+      state.previous.set(chainKey, { prompt, endedAt: row.endedAt, accountId: row.accountId });
+    }
     for (const period of WINDOWS) {
       if (row.endedAt < since[period]) continue;
       const counts = state.counts[period];
-      if (row.status === 200 && row.outcome === "ok") {
+      if (ok) {
         counts.completedInference++;
         if (prompt === 0) counts.zeroTokenCompleted++;
       }
-      if (!prev || prev.prompt < MIN_PROMPT || prompt < prev.prompt * 0.75) continue;
+      if (!ok || !prev || prev.prompt < MIN_PROMPT || prompt < prev.prompt * 0.75) continue;
       const gap = row.startedAt - prev.endedAt;
       if (gap < -500 || gap > MAX_GAP_MS) continue;
       counts.warmTurns++;
@@ -118,16 +125,32 @@ function evaluateOrdered(rows: Iterable<CacheHealthRow>, now: number): CacheHeal
   }
   return { providers: [...providers].map(([provider, { counts }]) => {
     const windows = { "6h": summarize(counts["6h"]), "24h": summarize(counts["24h"]) };
-    const activeWindow = worstCacheHealthWindow(windows, "status");
-    return { provider, status: activeWindow ? windows[activeWindow].status : "insufficient_data", activeWindow,
-      reasons: [...new Set([...windows["6h"].reasons, ...windows["24h"].reasons])], windows };
+    const warmPeriod = selectCacheHealthWindow(windows, "warmStatus");
+    const usagePeriod = selectCacheHealthWindow(windows, "usageTapStatus");
+    const warmStatus = warmPeriod ? windows[warmPeriod].warmStatus : "insufficient_data";
+    const usageStatus = usagePeriod ? windows[usagePeriod].usageTapStatus : "insufficient_data";
+    const status = worst(warmStatus, usageStatus);
+    let activeWindow: CacheHealthPeriod | null = null;
+    if (status !== "insufficient_data") {
+      if (warmPeriod && usagePeriod) {
+        if (SEVERITY[warmStatus] > SEVERITY[usageStatus]) activeWindow = warmPeriod;
+        else if (SEVERITY[usageStatus] > SEVERITY[warmStatus]) activeWindow = usagePeriod;
+        else activeWindow = warmPeriod === "6h" || usagePeriod === "6h" ? "6h" : "24h";
+      } else {
+        activeWindow = warmPeriod ?? usagePeriod;
+      }
+    }
+    const reasons: CacheHealthReason[] = [];
+    if (warmPeriod) for (const r of windows[warmPeriod].reasons) if (r !== "usage-tap-blind") reasons.push(r);
+    if (usagePeriod && windows[usagePeriod].reasons.includes("usage-tap-blind")) reasons.push("usage-tap-blind");
+    return { provider, status, activeWindow, reasons, windows };
   }) };
 }
 
 /** Both windows share one range scan on requests_ended, including boundary predecessors. */
 export function queryCacheHealth(db: DatabaseSync, now: number): CacheHealthReport {
   const rows = db.prepare(`
-    SELECT provider, session_id AS sessionId, account_id AS accountId, route, started_at AS startedAt, ended_at AS endedAt,
+    SELECT provider, session_id AS sessionId, account_id AS accountId, model, route, started_at AS startedAt, ended_at AS endedAt,
       status, outcome, input, cache_read AS cacheRead, cache_write AS cacheWrite
     FROM requests WHERE ended_at >= ? ORDER BY provider, session_id, started_at, request_id
   `).iterate(now - WINDOW_MS["24h"] - MAX_GAP_MS);

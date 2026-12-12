@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import type { CacheHealthProvider } from "../protocol/types.ts";
 import { AccountsTab } from "../accounts/AccountsTab.tsx";
 import { ConnectionsTab } from "../connections/ConnectionsTab.tsx";
 import { PanelBoundary } from "../components/PanelBoundary.tsx";
@@ -131,7 +132,9 @@ function CacheHealthBanner() {
   const available = report !== undefined;
   useEffect(() => {
     if (!available) return;
-    const timer = setInterval(() => { if (client.connected) router.changed(); }, 30_000);
+    const timer = setInterval(() => {
+      if (client.connected && document.visibilityState !== "hidden") router.changed();
+    }, 60_000);
     return () => clearInterval(timer);
   }, [available, client, router]);
 
@@ -139,22 +142,28 @@ function CacheHealthBanner() {
   if (!affected?.length) return null;
   const error = affected.some(({ status }) => status === "error");
   const percent = (rate: number) => `${(rate * 100).toFixed(1)}%`;
+  const activePeriod = (windows: CacheHealthProvider["windows"], check: "warmStatus" | "usageTapStatus") =>
+    windows["6h"][check] !== "insufficient_data" ? "6h" : windows["24h"][check] !== "insufficient_data" ? "24h" : null;
   return (
-    <div id="cache-health" className={`${styles.cacheHealthBanner} ${error ? styles.cacheHealthError : ""}`} role="alert">
+    <div id="cache-health" className={`${styles.cacheHealthBanner} ${error ? styles.cacheHealthError : ""}`} role={error ? "alert" : "status"}>
       <strong>Prompt cache health {error ? "error" : "warning"}</strong>
-      {affected.map(({ provider, activeWindow, windows }) => {
-        if (!activeWindow) return null;
-        const window = windows[activeWindow];
-        const warmAlert = window.warmStatus === "warning" || window.warmStatus === "error";
+      {affected.map(({ provider, windows }) => {
+        const warmPeriod = activePeriod(windows, "warmStatus");
+        const warmWindow = warmPeriod ? windows[warmPeriod] : null;
+        const warmAlert = warmWindow && (warmWindow.warmStatus === "warning" || warmWindow.warmStatus === "error");
+        const usagePeriod = activePeriod(windows, "usageTapStatus");
+        const usageWindow = usagePeriod ? windows[usagePeriod] : null;
+        const usageAlert = usageWindow && (usageWindow.usageTapStatus === "warning" || usageWindow.usageTapStatus === "error");
+        if (!warmAlert && !usageAlert) return null;
         return (
           <div key={provider} className={styles.cacheHealthDetail}>
-            {provider} ({activeWindow})
-            {warmAlert && window.warmHitRate !== null && window.invalidationRate !== null &&
-              <> · {percent(window.warmHitRate)} warm hit rate · {percent(window.invalidationRate)} invalidations
-                {window.accountSwitches > 0 && <> · {window.accountSwitches} account {window.accountSwitches === 1 ? "switch" : "switches"}</>}
+            {provider}
+            {warmAlert && warmWindow.warmHitRate !== null && warmWindow.invalidationRate !== null &&
+              <> ({warmPeriod}) · {percent(warmWindow.warmHitRate)} warm hit rate · {percent(warmWindow.invalidationRate)} mid-session drops
+                {warmWindow.accountSwitches > 0 && <> · {warmWindow.accountSwitches} account {warmWindow.accountSwitches === 1 ? "switch" : "switches"}</>}
               </>}
-            {window.reasons.includes("usage-tap-blind") &&
-              <> · {window.zeroTokenCompleted} of {window.completedInference} completed requests reported zero tokens</>}
+            {usageAlert &&
+              <> {!warmAlert || usagePeriod !== warmPeriod ? `(${usagePeriod}) ` : ""}· {usageWindow.zeroTokenCompleted} of {usageWindow.completedInference} completed requests reported zero tokens</>}
           </div>
         );
       })}

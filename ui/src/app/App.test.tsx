@@ -105,8 +105,13 @@ describe("prompt cache health banner", () => {
     warmTurns: 0, warmPromptTokens: 0, warmCacheReadTokens: 0, warmHitRate: null, invalidationRate: null,
     completedInference: 40, zeroTokenCompleted: 24, zeroTokenRate: 0.60,
   };
+  const insufficient: CacheHealthWindow = {
+    ...healthy, status: "insufficient_data", warmStatus: "insufficient_data", usageTapStatus: "insufficient_data", reasons: [],
+    warmTurns: 0, warmPromptTokens: 0, warmCacheReadTokens: 0, warmHitRate: null, invalidationRate: null,
+    completedInference: 0, zeroTokenCompleted: 0, zeroTokenRate: null,
+  };
   const claude: CacheHealthProvider = {
-    provider: "claude", status: "warning", activeWindow: "24h", reasons: degraded.reasons, windows: { "6h": healthy, "24h": degraded },
+    provider: "claude", status: "warning", activeWindow: "24h", reasons: degraded.reasons, windows: { "6h": insufficient, "24h": degraded },
   };
 
   async function renderWithHealth(providers: CacheHealthProvider[]) {
@@ -115,8 +120,11 @@ describe("prompt cache health banner", () => {
     app.render(<App />);
   }
 
-  it("is hidden when prompt cache health is ok", async () => {
-    await renderWithHealth([{ ...claude, status: "ok", activeWindow: "6h", reasons: [], windows: { "6h": healthy, "24h": healthy } }]);
+  it("is hidden when prompt cache health is ok or insufficient_data", async () => {
+    await renderWithHealth([
+      { ...claude, status: "ok", activeWindow: "6h", reasons: [], windows: { "6h": healthy, "24h": healthy } },
+      { provider: "codex", status: "insufficient_data", activeWindow: null, reasons: [], windows: { "6h": insufficient, "24h": insufficient } },
+    ]);
     expect(screen.queryByText(/Prompt cache health/)).toBeNull();
   });
 
@@ -130,22 +138,22 @@ describe("prompt cache health banner", () => {
       expect(screen.queryByText(/Prompt cache health/)).toBeNull();
 
       providers = [claude];
-      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
       expect(screen.getByText("Prompt cache health warning")).toBeTruthy();
 
       providers = [];
-      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
       expect(screen.queryByText(/Prompt cache health/)).toBeNull();
       view.unmount();
     } finally { vi.useRealTimers(); }
   });
 
-  it("shows warning severity, the active window and the warm-cache metrics", async () => {
+  it("shows warning severity with role=status, the active window and the warm-cache metrics", async () => {
     await renderWithHealth([claude]);
-    const banner = screen.getByText("Prompt cache health warning").closest('[role="alert"]')!;
+    const banner = screen.getByText("Prompt cache health warning").closest('[role="status"]')!;
     expect(banner.classList.contains(styles.cacheHealthBanner!)).toBe(true);
     expect(banner.classList.contains(styles.cacheHealthError!)).toBe(false);
-    expect(banner.textContent).toContain("claude (24h) · 90.0% warm hit rate · 10.0% invalidations");
+    expect(banner.textContent).toContain("claude (24h) · 90.0% warm hit rate · 10.0% mid-session drops");
     expect(within(banner as HTMLElement).getByText("aar doctor")).toBeTruthy();
   });
 

@@ -11,7 +11,7 @@ const NOW = 3_000_000_000_000;
 const HOUR = 3_600_000;
 const row = (startedAt: number, fields: Partial<CacheHealthRow> = {}): CacheHealthRow => ({
   startedAt, endedAt: startedAt + 500, provider: "claude", route: "/v1/messages", accountId: "account-a", sessionId: "session-a",
-  status: 200, outcome: "ok", input: 1_000, cacheRead: 19_000, cacheWrite: 0, ...fields,
+  model: "claude-opus-5-5", status: 200, outcome: "ok", input: 1_000, cacheRead: 19_000, cacheWrite: 0, ...fields,
 });
 const provider = (rows: CacheHealthRow[], name: CacheHealthRow["provider"] = "claude") =>
   evaluateCacheHealth(rows, NOW).providers.find(entry => entry.provider === name)!;
@@ -23,6 +23,10 @@ test("warm turns use the immediately previous inference in the same provider and
     row(start + 600, { provider: "codex", route: "/responses", input: 1, cacheRead: 0 }),
     row(start + 700, { route: "/v1/messages/count_tokens", cacheRead: 0, input: 0 }),
     row(start + 800, { sessionId: "other", cacheRead: 0, input: 0 }),
+    // Failed and zero-token turns must not break the warm chain for the next successful turn.
+    row(start + 900, { status: 429, outcome: "error", input: 0, cacheRead: 0 }),
+    // Interleaved helper/subagent model in the same session must not compare against the primary model.
+    row(start + 950, { model: "claude-haiku-5-5", input: 20_000, cacheRead: 0 }),
     row(start + 1_000, { input: 14_000, cacheRead: 0, cacheWrite: 1_000, accountId: "account-b" }),
     row(start + 2_000, { input: 14_000, cacheRead: 0 }),
     row(start + 3_000),
@@ -34,12 +38,13 @@ test("warm turns use the immediately previous inference in the same provider and
     row(start + 600_001 + 6_000),
   ];
   const result = provider(rows.toReversed()).windows["6h"];
-  assert.equal(result.warmTurns, 3);
-  assert.equal(result.warmPromptTokens, 49_000);
-  assert.equal(result.warmCacheReadTokens, 19_000);
-  assert.equal(result.warmHitRate, 19_000 / 49_000);
+  // Turns counted: +1000 (15k, invalidation + switch), +2000 (14k, switch), +5000 (20k, prior was +3000 because +4000 had 0 prompt), +305500 (20k, gap=300s).
+  assert.equal(result.warmTurns, 4);
+  assert.equal(result.warmPromptTokens, 69_000);
+  assert.equal(result.warmCacheReadTokens, 38_000);
+  assert.equal(result.warmHitRate, 38_000 / 69_000);
   assert.equal(result.invalidationCount, 1);
-  assert.equal(result.invalidationRate, 1 / 3);
+  assert.equal(result.invalidationRate, 1 / 4);
   assert.equal(result.accountSwitches, 2);
   assert.equal(result.warmStatus, "insufficient_data");
   assert.deepEqual(result.reasons, []);
@@ -80,10 +85,13 @@ test("short and long window floors, predecessor lookback and severity ties", () 
 
   const recent = Array.from({ length: 26 }, (_, i) => row(NOW - 6 * HOUR + i * 1_000, { input: 1_600, cacheRead: 18_400 }));
   assert.equal(provider(recent).status, "ok");
-  const mixed = provider([...older, ...recent]);
-  assert.equal(mixed.status, "warning");
-  assert.equal(mixed.activeWindow, "24h");
-  assert.equal(mixed.windows["6h"].warmHitRate, 0.92);
+  // Once 6h meets the sample floor and recovers to ok, it clears an older 24h error/warning.
+  const recovered = provider([...older, ...recent]);
+  assert.equal(recovered.status, "ok");
+  assert.equal(recovered.activeWindow, "6h");
+  assert.deepEqual(recovered.reasons, []);
+  assert.equal(recovered.windows["6h"].warmHitRate, 0.92);
+  assert.equal(recovered.windows["24h"].warmStatus, "warning");
   assert.equal(provider([...older, ...recent.map(r => ({ ...r, input: 4_000, cacheRead: 16_000 }))]).activeWindow, "6h");
 
   const shortBoundary = provider([row(NOW - 6 * HOUR - 300_500), row(NOW - 6 * HOUR, { endedAt: NOW - 6 * HOUR })]);
@@ -105,9 +113,10 @@ test("warm-cache status uses token-weighted hit rate with a 25-turn floor", () =
     [25, 18_400, "ok"],
   ] as const) {
     const rows = Array.from({ length: warmTurns + 1 }, (_, i) =>
-      row(NOW - HOUR + i * 1_000, { input: 20_000 - hitTokens, cacheRead: hitTokens, status: 201 }));
+      row(NOW - HOUR + i * 1_000, { input: 20_000 - hitTokens, cacheRead: hitTokens }));
     const result = provider(rows);
-    assert.equal(result.status, status);
+    assert.equal(result.windows["6h"].warmStatus, status);
+    assert.equal(result.status, status === "insufficient_data" ? "ok" : status);
     assert.deepEqual(result.reasons, status === "warning" || status === "error" ? ["low-hit-rate"] : []);
   }
   const result = provider([row(NOW - 3_000), row(NOW - 2_000), row(NOW - 1_000, { input: 50_000, cacheRead: 50_000 })]).windows["6h"];
@@ -179,7 +188,7 @@ test("indexed SQLite history and the read-only reader agree with pure evaluation
   const history = new HistoryStore(path);
   try {
     for (const [i, r] of rows.entries()) history.putRequest({
-      ...r, requestId: String(i), client: "fixture", poolId: null, bindingId: null, model: null, bytesUp: 0, bytesDown: 0,
+      ...r, requestId: String(i), client: "fixture", poolId: null, bindingId: null, bytesUp: 0, bytesDown: 0,
       usage: { input: r.input, cacheRead: r.cacheRead, cacheWrite: r.cacheWrite, output: 20, reasoning: 0, cacheWrite1h: 0, webSearches: 0 },
       estimated: false, cacheSplit: false, speed: null, inferenceGeo: null, serviceTier: null,
     }, { cost: null, flags: 0, low: null });
