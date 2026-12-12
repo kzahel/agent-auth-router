@@ -6,6 +6,7 @@
 
 import { chmodSync, existsSync, lstatSync } from "node:fs";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import { queryCacheHealth, type CacheHealthReport } from "./cache-health.ts";
 import { ANTIGRAVITY_INFERENCE_ROUTE, BACKGROUND_ROUTE_SQL } from "./providers.ts";
 import type { QuotaWindow } from "./quotas.ts";
 import type { Provider } from "./types.ts";
@@ -221,6 +222,8 @@ export class HistoryStore {
       r.usage.input, r.usage.cacheRead, r.usage.cacheWrite, r.usage.output, r.usage.reasoning, r.estimated ? 1 : 0,
       r.cacheSplit ? r.usage.cacheWrite1h : null, r.usage.webSearches, r.speed, r.inferenceGeo, r.serviceTier, cost.cost, cost.flags, cost.low);
   }
+  cacheHealth(now = Date.now()): CacheHealthReport { return queryCacheHealth(this.db, now); }
+
   /** The price-table version the stored costs were computed with, if any. */
   pricesVersion(): string | null { return this.meta("pricesVersion"); }
   /** Recomputes every stored cost, as when the price table changes. */

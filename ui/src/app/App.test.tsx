@@ -1,8 +1,10 @@
-import { screen, within } from "@testing-library/react";
+import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import type { CacheHealthProvider, CacheHealthWindow } from "../protocol/types.ts";
 import { account, fakeApp, overview } from "../test/fake-app.tsx";
 import { App } from "./App.tsx";
+import styles from "./app.module.css";
 
 const snapshots = {
   live: () => ({ at: Date.now(), scopes: {} }),
@@ -84,6 +86,75 @@ describe("crash banner", () => {
     await app.router.reload();
     app.render(<App />);
     expect(screen.queryByText(/The router crashed/)).toBeNull();
+  });
+});
+
+describe("prompt cache health banner", () => {
+  const healthy: CacheHealthWindow = {
+    status: "ok", warmStatus: "ok", usageTapStatus: "ok", reasons: [],
+    warmTurns: 30, warmPromptTokens: 600_000, warmCacheReadTokens: 594_000, warmHitRate: 0.99,
+    invalidationCount: 0, invalidationRate: 0, accountSwitches: 0,
+    completedInference: 31, zeroTokenCompleted: 0, zeroTokenRate: 0,
+  };
+  const degraded: CacheHealthWindow = {
+    ...healthy, status: "warning", warmStatus: "warning", reasons: ["low-hit-rate", "invalidations"],
+    warmCacheReadTokens: 540_000, warmHitRate: 0.90, invalidationCount: 3, invalidationRate: 0.10,
+  };
+  const blind: CacheHealthWindow = {
+    ...healthy, status: "error", warmStatus: "insufficient_data", usageTapStatus: "error", reasons: ["usage-tap-blind"],
+    warmTurns: 0, warmPromptTokens: 0, warmCacheReadTokens: 0, warmHitRate: null, invalidationRate: null,
+    completedInference: 40, zeroTokenCompleted: 24, zeroTokenRate: 0.60,
+  };
+  const claude: CacheHealthProvider = {
+    provider: "claude", status: "warning", activeWindow: "24h", reasons: degraded.reasons, windows: { "6h": healthy, "24h": degraded },
+  };
+
+  async function renderWithHealth(providers: CacheHealthProvider[]) {
+    const app = await fakeApp({ overview: () => overview({ cacheHealth: { providers } }) }, { snapshots });
+    await app.router.reload();
+    app.render(<App />);
+  }
+
+  it("is hidden when prompt cache health is ok", async () => {
+    await renderWithHealth([{ ...claude, status: "ok", activeWindow: "6h", reasons: [], windows: { "6h": healthy, "24h": healthy } }]);
+    expect(screen.queryByText(/Prompt cache health/)).toBeNull();
+  });
+
+  it("shows and clears new alerts while the dashboard stays open", async () => {
+    vi.useFakeTimers();
+    try {
+      let providers: CacheHealthProvider[] = [];
+      const app = await fakeApp({ overview: () => overview({ cacheHealth: { providers } }) }, { snapshots });
+      await app.router.reload();
+      const view = app.render(<App />);
+      expect(screen.queryByText(/Prompt cache health/)).toBeNull();
+
+      providers = [claude];
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(screen.getByText("Prompt cache health warning")).toBeTruthy();
+
+      providers = [];
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(screen.queryByText(/Prompt cache health/)).toBeNull();
+      view.unmount();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("shows warning severity, the active window and the warm-cache metrics", async () => {
+    await renderWithHealth([claude]);
+    const banner = screen.getByText("Prompt cache health warning").closest('[role="alert"]')!;
+    expect(banner.classList.contains(styles.cacheHealthBanner!)).toBe(true);
+    expect(banner.classList.contains(styles.cacheHealthError!)).toBe(false);
+    expect(banner.textContent).toContain("claude (24h) · 90.0% warm hit rate · 10.0% invalidations");
+    expect(within(banner as HTMLElement).getByText("aar doctor")).toBeTruthy();
+  });
+
+  it("uses error severity and shows the usage-tap count alongside another affected provider", async () => {
+    await renderWithHealth([claude, { provider: "codex", status: "error", activeWindow: "6h", reasons: blind.reasons, windows: { "6h": blind, "24h": blind } }]);
+    const banner = screen.getByText("Prompt cache health error").closest('[role="alert"]')!;
+    expect(banner.classList.contains(styles.cacheHealthError!)).toBe(true);
+    expect(banner.textContent).toContain("codex (6h) · 24 of 40 completed requests reported zero tokens");
+    expect(banner.textContent).toContain("claude (24h)");
   });
 });
 

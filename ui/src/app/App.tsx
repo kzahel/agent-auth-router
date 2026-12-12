@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { AccountsTab } from "../accounts/AccountsTab.tsx";
 import { ConnectionsTab } from "../connections/ConnectionsTab.tsx";
 import { PanelBoundary } from "../components/PanelBoundary.tsx";
@@ -43,6 +43,7 @@ export function App({ signedOut, loginCommand = "aar dashboard url" }: { signedO
         <header><h1>Agent Auth Router</h1></header>
         <StatusBanner />
         <CrashBanner readOnly={readOnly} />
+        {signedOut === undefined && <CacheHealthBanner />}
         {signedOut !== undefined ? (
           <section id="signed-out" className={styles.signedOut}>
             <SignInGuide command={loginCommand} detail={signedOut} />
@@ -119,6 +120,45 @@ function CrashBanner({ readOnly }: { readOnly: boolean }) {
         await api("crashes/acknowledge", { id: latest.id });
         await router.reload();
       })}>Dismiss</button>}
+    </div>
+  );
+}
+
+function CacheHealthBanner() {
+  const { client, router } = useApp();
+  const { overview } = useRouterView();
+  const report = overview?.cacheHealth;
+  const available = report !== undefined;
+  useEffect(() => {
+    if (!available) return;
+    const timer = setInterval(() => { if (client.connected) router.changed(); }, 30_000);
+    return () => clearInterval(timer);
+  }, [available, client, router]);
+
+  const affected = report?.providers.filter(({ status }) => status === "error" || status === "warning");
+  if (!affected?.length) return null;
+  const error = affected.some(({ status }) => status === "error");
+  const percent = (rate: number) => `${(rate * 100).toFixed(1)}%`;
+  return (
+    <div id="cache-health" className={`${styles.cacheHealthBanner} ${error ? styles.cacheHealthError : ""}`} role="alert">
+      <strong>Prompt cache health {error ? "error" : "warning"}</strong>
+      {affected.map(({ provider, activeWindow, windows }) => {
+        if (!activeWindow) return null;
+        const window = windows[activeWindow];
+        const warmAlert = window.warmStatus === "warning" || window.warmStatus === "error";
+        return (
+          <div key={provider} className={styles.cacheHealthDetail}>
+            {provider} ({activeWindow})
+            {warmAlert && window.warmHitRate !== null && window.invalidationRate !== null &&
+              <> · {percent(window.warmHitRate)} warm hit rate · {percent(window.invalidationRate)} invalidations
+                {window.accountSwitches > 0 && <> · {window.accountSwitches} account {window.accountSwitches === 1 ? "switch" : "switches"}</>}
+              </>}
+            {window.reasons.includes("usage-tap-blind") &&
+              <> · {window.zeroTokenCompleted} of {window.completedInference} completed requests reported zero tokens</>}
+          </div>
+        );
+      })}
+      <div className={styles.cacheHealthDetail}>Run <code>aar doctor</code> for details.</div>
     </div>
   );
 }

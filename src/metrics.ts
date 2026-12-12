@@ -4,6 +4,7 @@
 // Metadata only: no request content, credentials or profile paths.
 
 import { randomUUID } from "node:crypto";
+import type { CacheHealthReport } from "./cache-health.ts";
 import type { CostSummary, HistoryStore, SessionSummary } from "./history.ts";
 import { log, errorText } from "./log.ts";
 import { PRICES_VERSION, priceRequest } from "./pricing.ts";
@@ -410,6 +411,7 @@ export class Metrics {
   sessions(since: number, filter: { accountId?: string; poolId?: string } = {}): SessionSummary[] {
     return this.store?.sessions(since, filter) ?? [];
   }
+  cacheHealth(now = this.now()): CacheHealthReport | undefined { return this.store?.cacheHealth(now); }
   /** Whether history is stored at all; without it there is no retention to set. */
   historyStored(): boolean { return this.store !== undefined; }
   /** Days of stored history kept, or null for forever (and without a store). */

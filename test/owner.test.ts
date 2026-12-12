@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { ControlRegistry } from "../src/control.ts";
 import { hashGatewayToken, generateGatewayToken } from "../src/gateway-auth.ts";
+import { HistoryStore } from "../src/history.ts";
+import { Metrics } from "../src/metrics.ts";
 import { DISPLAY_QUOTA_STALE_MS, OwnerService, ownerRequest } from "../src/owner.ts";
 import { PoolEvidence } from "../src/pools.ts";
 import { startRouter } from "../src/runtime.ts";
@@ -219,6 +221,44 @@ test("an open dashboard probes unknown or stale quota once per interval, one acc
     await wait();
   } finally { Date.now = realNow; }
   assert.deepEqual(probes.slice(2).sort(), ["failing", "fresh", "unknown"], "fresh inference cannot postpone a stale Claude CLI reading");
+});
+
+test("owner overview caches cache health for 30 seconds and the explicit operation refreshes it", async t => {
+  const { store, registry, evidence } = fixture();
+  const owner = new OwnerService(store, registry, new Map(), evidence, () => {}, "http://127.0.0.1",
+    { active: () => 0, stop: () => {} });
+  assert.deepEqual(await owner.operation("cache/health", {}), { available: false });
+
+  const history = new HistoryStore(join(store.dir, "history.db"));
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const metrics = new Metrics({ history, now: Date.now });
+  owner.extensions.metrics = metrics;
+  t.after(() => { metrics.close(); history.close(); });
+  const overviewHealth = async () => {
+    const overview = await owner.operation("overview", {});
+    assert.ok("cacheHealth" in overview);
+    return overview.cacheHealth;
+  };
+
+  const empty = await owner.operation("cache/health", {});
+  assert.deepEqual(await overviewHealth(), empty);
+  for (let i = 0; i < 20; i++) {
+    metrics.begin({ provider: "claude", route: "/v1/messages", accountId: "a", client: "c", tapped: true }).end(200);
+  }
+  now += 29_999;
+  assert.deepEqual(await overviewHealth(), empty);
+  now += 1;
+  const updated = await overviewHealth();
+  assert.notDeepEqual(updated, empty);
+  assert.deepEqual(updated, history.cacheHealth(now));
+
+  metrics.begin({ provider: "codex", route: "/responses", accountId: "a", client: "c", tapped: true }).end(200);
+  assert.deepEqual(await overviewHealth(), updated);
+  const fresh = await owner.operation("cache/health", {});
+  assert.notDeepEqual(fresh, updated);
+  assert.deepEqual(fresh, history.cacheHealth(now));
+  assert.deepEqual(await overviewHealth(), fresh);
 });
 
 test("an open dashboard rereads Fable quotas after reset even with fresh shared headers", async () => {

@@ -3,6 +3,7 @@
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readCacheHealthReadOnly, worstCacheHealthWindow, type CacheHealthReport } from "./cache-health.ts";
 import { credentialReaderFor, LOGIN_EXPIRY_WARNING_MS } from "./credentials.ts";
 import type { AccountStatus, SignInState } from "./coordinator.ts";
 import { accountHelper, directProviderProblem } from "./helpers.ts";
@@ -36,6 +37,7 @@ export interface DiagnosticRuntime {
   refresh(account: AccountConfig): Promise<void>;
   observation(id: string): Observation;
   status(id: string): AccountStatus | undefined;
+  cacheHealth?: () => CacheHealthReport | undefined;
 }
 export interface ProviderVersion { provider: Provider; available: boolean; version?: string }
 
@@ -73,6 +75,13 @@ function privateFile(path: string): boolean {
     throw new Error("Unsafe or unreadable state file");
   }
 }
+
+const CACHE_HEALTH_MESSAGES = {
+  ok: "Warm prompt cache is healthy",
+  warning: "Warm prompt cache is degraded",
+  error: "Warm prompt cache regression detected",
+} as const;
+const percent = (rate: number) => `${(rate * 100).toFixed(1)}%`;
 
 const LOGIN_MESSAGES: Record<SignInState, string> = {
   ready: "Stored credentials are usable locally; provider access has not been checked.",
@@ -251,6 +260,26 @@ export async function diagnose(store: StateStore, options: DiagnosticOptions = {
     if (client.revokedAt) continue;
     if (accounts && Object.entries(client.accounts).some(([provider, id]) => !accounts.some(a => a.id === id && a.provider === provider))) add("client-account-invalid", "error", "router", "An active gateway client references a missing or wrong-provider account.", "integrations");
     if (client.pools && Object.values(client.pools).some(id => !poolIds?.includes(id))) add("client-pool-invalid", "error", "router", "An active gateway client references a missing pool.", "integrations");
+  }
+  if (!options.accountId) {
+    const report = runtime?.cacheHealth ? runtime.cacheHealth() : readCacheHealthReadOnly(store.dir);
+    for (const { provider, windows } of report?.providers ?? []) {
+      const warmPeriod = worstCacheHealthWindow(windows, "warmStatus");
+      if (warmPeriod) {
+        const { warmStatus, warmHitRate, warmTurns, invalidationRate, accountSwitches } = windows[warmPeriod];
+        if (warmStatus !== "insufficient_data" && warmHitRate !== null && invalidationRate !== null) {
+          const switches = accountSwitches > 0 ? `, ${accountSwitches} account ${accountSwitches === 1 ? "switch" : "switches"}` : "";
+          add("cache-health", warmStatus, provider, `${CACHE_HEALTH_MESSAGES[warmStatus]} (${percent(warmHitRate)} hit rate across ${warmTurns} turns in ${warmPeriod}, ${percent(invalidationRate)} mid-session drops${switches}).`);
+        }
+      }
+      const usagePeriod = worstCacheHealthWindow(windows, "usageTapStatus");
+      if (usagePeriod) {
+        const { usageTapStatus, zeroTokenCompleted, completedInference } = windows[usagePeriod];
+        if (usageTapStatus === "warning" || usageTapStatus === "error") {
+          add("usage-tap-blind", usageTapStatus, provider, `Completed inference requests reported zero tokens (${zeroTokenCompleted} of ${completedInference} in ${usagePeriod}). The usage tap may be blind.`);
+        }
+      }
+    }
   }
   return finish();
 }

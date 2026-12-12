@@ -2,6 +2,7 @@
 import { discoverProfiles, inspectProfile, physicalHome, profileHome, profileStore } from "./profiles.ts";
 import { deleteProfile, profileRemoval } from "./profile-removal.ts";
 import { TerminalLogin } from "./terminal-login.ts";
+import type { CacheHealthReport } from "./cache-health.ts";
 import { diagnose, diagnosticOptions } from "./diagnostics.ts";
 import { BUILD_INFO } from "./build-info.ts";
 import { acknowledgeCrashes, summarize, unacknowledgedCrashes } from "./crash.ts";
@@ -130,6 +131,7 @@ export interface OwnerLifecycle {
 /** A requested restart waits for this long with no work of any kind. */
 export const RESTART_QUIET_MS = 5_000;
 const RESTART_POLL_MS = 500;
+const CACHE_HEALTH_TTL_MS = 30_000;
 /** An open dashboard reprobes an account's quota at most this often. */
 export const DISPLAY_QUOTA_STALE_MS = 15 * 60_000;
 
@@ -144,6 +146,7 @@ export class OwnerService {
   private readonly invalidate: (id: string) => void;
   private readonly origin: string;
   private readonly lifecycle: OwnerLifecycle;
+  private cacheHealthSnapshot: { at: number; report: CacheHealthReport | undefined } | undefined;
   private restartTimer: NodeJS.Timeout | undefined;
   private displayRefresh: Promise<void> | undefined;
   private displayChecking: string | undefined;
@@ -191,6 +194,16 @@ export class OwnerService {
   private metrics(): Metrics {
     return this.extensions.metrics ?? (() => { throw new ControlError(409, "traffic metrics unavailable"); })();
   }
+  private cacheHealth(force = false): CacheHealthReport | undefined {
+    const now = Date.now();
+    const cached = this.cacheHealthSnapshot;
+    if (!force && cached && now >= cached.at && now - cached.at < CACHE_HEALTH_TTL_MS) return cached.report;
+    let report: CacheHealthReport | undefined;
+    try { report = this.extensions.metrics?.cacheHealth(now); }
+    catch { /* History is best effort and its failure must not break overview. */ }
+    this.cacheHealthSnapshot = { at: now, report };
+    return report;
+  }
   private nickname(value: unknown): string {
     if (typeof value !== "string" || value.length > 80 || /[\x00-\x1f\x7f]/.test(value)) throw new ControlError(400, "nickname must be at most 80 characters without control characters");
     return value.trim();
@@ -221,6 +234,7 @@ export class OwnerService {
         },
         observation: id => this.evidence.get(id),
         status: id => this.coordinators.get(id)?.status(),
+        cacheHealth: () => this.cacheHealth(),
       });
     }
     if (operation === "providers") {
@@ -284,6 +298,7 @@ export class OwnerService {
       this.store.saveClients(clients);
       return { revoked: true };
     }
+    if (operation === "cache/health") return this.cacheHealth(true) ?? { available: false };
     if (operation === "overview")
       return {
         ...this.registry.overview(undefined, this.evidence),
@@ -298,6 +313,7 @@ export class OwnerService {
         pairings: this.registry.pendingPairings(),
         ...(this.extensions.publicOrigin ? { publicOrigin: this.extensions.publicOrigin } : {}),
         logins: [...this.logins, ...this.terminals].map(([id, login]) => ({ id, status: login.status })),
+        cacheHealth: this.cacheHealth(),
         crashes: unacknowledgedCrashes(this.store.dir).map(summarize),
       };
     if (operation === "crashes/acknowledge") {

@@ -95,6 +95,37 @@ export interface PendingPairing {
   expiresAt: string;
 }
 
+type CacheHealthStatus = "ok" | "warning" | "error" | "insufficient_data";
+type CacheHealthPeriod = "6h" | "24h";
+type CacheHealthReason = "low-hit-rate" | "invalidations" | "account-switches" | "usage-tap-blind";
+
+export interface CacheHealthWindow {
+  status: CacheHealthStatus;
+  warmStatus: CacheHealthStatus;
+  usageTapStatus: CacheHealthStatus;
+  reasons: CacheHealthReason[];
+  warmTurns: number;
+  warmPromptTokens: number;
+  warmCacheReadTokens: number;
+  warmHitRate: number | null;
+  invalidationCount: number;
+  invalidationRate: number | null;
+  accountSwitches: number;
+  completedInference: number;
+  zeroTokenCompleted: number;
+  zeroTokenRate: number | null;
+}
+
+export interface CacheHealthProvider {
+  provider: Provider;
+  status: CacheHealthStatus;
+  activeWindow: CacheHealthPeriod | null;
+  reasons: CacheHealthReason[];
+  windows: Record<CacheHealthPeriod, CacheHealthWindow>;
+}
+
+export interface CacheHealthReport { providers: CacheHealthProvider[] }
+
 export interface Overview {
   routerId: string;
   build?: { version?: string; source?: string };
@@ -110,6 +141,7 @@ export interface Overview {
   logins: { id: string; status: string }[];
   /** Crashes the owner has not acknowledged, oldest first. Older routers omit it. */
   crashes?: Crash[];
+  cacheHealth?: CacheHealthReport;
 }
 
 export interface Crash {

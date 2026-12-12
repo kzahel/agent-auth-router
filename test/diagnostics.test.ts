@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import http from "node:http";
 import { diagnose, diagnosticOptions, type DiagnosticReport, type DiagnosticRuntime } from "../src/diagnostics.ts";
+import { HistoryStore } from "../src/history.ts";
+import { Metrics } from "../src/metrics.ts";
 import { emptyObservation } from "../src/pools.ts";
 import { ownerRequest } from "../src/owner.ts";
 import { startRouter } from "../src/runtime.ts";
@@ -111,6 +113,56 @@ test("pool, grant and physical-profile consistency checks are passive and never 
   assert.deepEqual(fingerprint(store.dir), before);
 });
 
+test("router-wide diagnostics report the worst warm-cache and usage-tap windows independently", async () => {
+  const store = fixture();
+  const history = new HistoryStore(join(store.dir, "history.db"));
+  let now = Date.now() - 8 * 3_600_000;
+  const metrics = new Metrics({ history, now: () => now });
+  for (const [provider, route, cacheRead] of [["claude", "/v1/messages", 18_000], ["codex", "/responses", 19_800]] as const) {
+    for (let i = 0; i < 26; i++) {
+      const handle = metrics.begin({ provider, route, accountId: i ? "SECRET-B" : "SECRET-A", sessionId: "SECRET-SESSION", client: "SECRET-CLIENT", tapped: true });
+      handle.usage({ input: 20_000 - cacheRead, cacheRead, cacheWrite: 0, output: 0, reasoning: 0, cacheWrite1h: 0, webSearches: 0 }, false, true);
+      handle.end(200);
+      now += 1_000;
+    }
+  }
+  now = Date.now() - 1_000;
+  for (let i = 0; i < 20; i++) {
+    metrics.begin({ provider: "claude", route: "/v1/messages", accountId: "SECRET-B", client: "SECRET-CLIENT", tapped: true }).end(200);
+  }
+  const runtime: DiagnosticRuntime = {
+    signIn: async () => "ready", refresh: async () => {}, observation: () => emptyObservation(), status: () => undefined,
+    cacheHealth: () => history.cacheHealth(),
+  };
+  const cacheFindings = (report: DiagnosticReport) => report.findings.filter(f => ["cache-health", "usage-tap-blind"].includes(f.code))
+    .map(({ code, subject, status, message }) => ({ code, subject, status, message }));
+  let online: DiagnosticReport;
+  try {
+    const scoped = await diagnose(store, { accountId: "work" }, { ...runtime, cacheHealth: () => { throw new Error("history read"); } }, versions);
+    assert.deepEqual(cacheFindings(scoped), []);
+    online = await diagnose(store, {}, runtime, versions);
+    assert.deepEqual(cacheFindings(online), [
+      { code: "cache-health", subject: "claude", status: "warning",
+        message: "Warm prompt cache is degraded (90.0% hit rate across 25 turns in 24h, 0.0% mid-session drops, 1 account switch)." },
+      { code: "usage-tap-blind", subject: "claude", status: "error",
+        message: "Completed inference requests reported zero tokens (20 of 20 in 6h). The usage tap may be blind." },
+      { code: "cache-health", subject: "codex", status: "ok",
+        message: "Warm prompt cache is healthy (99.0% hit rate across 25 turns in 24h, 0.0% mid-session drops, 1 account switch)." },
+    ]);
+    assert.equal(online.exitCode, 1);
+    assert.doesNotMatch(JSON.stringify(online), /SECRET|doctor-/);
+  } finally {
+    metrics.close();
+    history.close();
+  }
+  const before = fingerprint(store.dir);
+  const offline = await diagnose(store, {}, undefined, versions);
+  assert.deepEqual(cacheFindings(offline), cacheFindings(online));
+  assert.deepEqual(fingerprint(store.dir), before);
+  const unavailable = await diagnose(store, {}, { ...runtime, cacheHealth: () => undefined }, versions);
+  assert.deepEqual(cacheFindings(unavailable), []);
+});
+
 test("doctor CLI uses isolated bounded version probes, JSON exit semantics and never bootstraps state", () => {
   const store = fixture(), bin = join(store.dir, "bin"); mkdirSync(bin);
   for (const provider of ["claude", "codex"]) writeFileSync(join(bin, provider), `#!/usr/bin/env node
@@ -153,10 +205,18 @@ test("running owner diagnostics are scoped and reject unauthenticated callers an
     req.end("{}");
   });
   assert.equal(status, 401);
+  for (let i = 0; i < 20; i++) {
+    router.metrics.begin({ provider: "claude", route: "/v1/messages", accountId: "work", client: "fixture", tapped: true }).end(200);
+  }
+  const cacheHealth = await ownerRequest(store, "cache/health");
+  assert.equal(cacheHealth.providers[0].status, "error");
+  assert.deepEqual((await ownerRequest(store, "overview")).cacheHealth, cacheHealth);
   // Asynchronous child avoids blocking the running owner's event loop.
   const child = spawn(process.execPath, ["src/cli.ts", "--state", store.dir, "doctor", "--json"]);
   let output = ""; child.stdout.on("data", c => { output += c; }); child.stderr.resume();
   const code = await new Promise(resolve => child.on("close", resolve));
-  assert.equal(code, 0);
-  assert.ok(JSON.parse(output).findings.some((f: { code: string }) => f.code === "router-running"));
+  assert.equal(code, 1);
+  const { findings } = JSON.parse(output) as DiagnosticReport;
+  assert.ok(findings.some(f => f.code === "router-running"));
+  assert.ok(findings.some(f => f.code === "usage-tap-blind" && f.subject === "claude" && f.status === "error"));
 });
