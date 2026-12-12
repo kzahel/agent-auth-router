@@ -9,7 +9,7 @@ import type { RenewalHelper } from "../src/helpers.ts";
 import { createRouter } from "../src/server.ts";
 import type { AccountConfig, GatewayClientRecord, Limits } from "../src/types.ts";
 import { gunzipSync, gzipSync, zstdDecompressSync } from "node:zlib";
-import type { RequestStart } from "../src/metrics.ts";
+import { Metrics, type RequestStart } from "../src/metrics.ts";
 import { captureLogs, fakeJwt, listen, mockUpstream, tempDir, waitFor, writeClaudeCredentials, writeCodexAuth, type MockUpstream } from "./support.ts";
 
 const CLAUDE_ACCESS = "SECRET-CLAUDE-ACCESS-1";
@@ -309,6 +309,79 @@ describe("streaming and cancellation", () => {
     controller.abort();
     await waitFor(() => upstream.closedEarly === 1);
     await waitFor(() => h.active() === 0);
+  });
+
+  test("Codex HTTP SSE without Content-Type records usage, cost and zero unreported; 400 still records requested model", async () => {
+    captureLogs();
+    let now = Date.parse("2026-10-15T12:00:00Z");
+    const metrics = new Metrics({ now: () => now });
+    let call = 0;
+    const upstream = await mockUpstream((_req, res) => {
+      call++;
+      if (call === 1) {
+        // Real chatgpt.com/backend-api/codex/responses returns 200 chunked SSE without a Content-Type header.
+        res.writeHead(200);
+        res.write(`event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { model: "gpt-5.5-codex" } })}\n\n`);
+        res.write(`event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: "hello world" })}\n\n`);
+        res.end(`event: response.completed\ndata: ${JSON.stringify({
+          type: "response.completed",
+          response: {
+            model: "gpt-5.5-codex",
+            service_tier: "priority",
+            usage: {
+              input_tokens: 1000,
+              input_tokens_details: { cached_tokens: 800 },
+              output_tokens: 50,
+              output_tokens_details: { reasoning_tokens: 20 },
+            },
+          },
+        })}\n\n`);
+        return;
+      }
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end('{"error":{"message":"invalid request"}}');
+    });
+    const h = await harness(upstream, { observer: metrics });
+
+    const ok = await post(
+      `${h.origin}/codex/responses`,
+      { authorization: `Bearer ${h.token}` },
+      JSON.stringify({ model: "gpt-5.5", input: "hi" }),
+    );
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get("content-type"), null, "upstream omitted content-type");
+    await waitFor(() => metrics.recentRequests().some((e) => e.outcome === "ok"));
+
+    const sseEntry = metrics.recentRequests()[0]!;
+    assert.equal(sseEntry.model, "gpt-5.5-codex", "authoritative upstream model overrides seeded request model");
+    assert.deepEqual(sseEntry.usage, {
+      input: 200,
+      cacheRead: 800,
+      cacheWrite: 0,
+      output: 50,
+      reasoning: 20,
+      cacheWrite1h: 0,
+      webSearches: 0,
+    });
+    assert.equal(sseEntry.serviceTier, "priority");
+    assert.equal(sseEntry.estimated, false);
+    assert.ok(sseEntry.cost !== null && sseEntry.cost > 0, `expected positive cost, got ${sseEntry.cost}`);
+
+    now += 1000;
+    assert.equal(metrics.snapshot().scopes["account:codex-a"]!.minute.unreported, 0);
+    assert.equal(metrics.snapshot().scopes.all!.minute.unreported, 0);
+
+    const bad = await post(
+      `${h.origin}/codex/responses`,
+      { authorization: `Bearer ${h.token}` },
+      JSON.stringify({ model: "gpt-6.3-astra", input: "bad" }),
+    );
+    assert.equal(bad.status, 400);
+    await waitFor(() => metrics.recentRequests().length === 2 && metrics.recentRequests()[0]!.outcome === "error");
+
+    const errEntry = metrics.recentRequests()[0]!;
+    assert.equal(errEntry.status, 400);
+    assert.equal(errEntry.model, "gpt-6.3-astra", "requested model is recorded even on 4xx responses");
   });
 });
 

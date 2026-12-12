@@ -418,13 +418,14 @@ export function createRouter(deps: RouterDeps): RouterServer {
         throw error;
       }
       const antigravityInference = provider === "antigravity" && route.path === ANTIGRAVITY_INFERENCE_ROUTE;
+      const codexResponses = provider === "codex" && route.path === "/responses";
       const needsBodyInspection =
-        (provider === "codex" && route.path === "/responses") ||
+        codexResponses ||
         (deps.observer !== undefined && (antigravityInference || (provider === "claude" && !req.headers["x-claude-code-session-id"])));
       const inspectedBody = needsBodyInspection ? await inspectBody() : inspectedMeta;
-      const cyberAccess = provider === "codex" && route.path === "/responses" ? inspectedBody?.cyberAccess : undefined;
+      const cyberAccess = codexResponses ? inspectedBody?.cyberAccess : undefined;
       const bodyLength = body.length;
-      const modelForObserver = antigravityInference ? inspectedBody?.model : undefined;
+      const modelForObserver = antigravityInference || codexResponses ? inspectedBody?.model : undefined;
       const sessionIdForObserver = antigravityInference
         ? undefined
         : (inspectedBody?.sessionId ?? clientSessionId(provider, req.headers, Buffer.alloc(0)));

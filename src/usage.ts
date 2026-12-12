@@ -208,7 +208,8 @@ export class UsageTap {
   private readonly sink: UsageSink;
   readonly accumulator = new UsageAccumulator();
   private readonly decoder = new StringDecoder("utf8");
-  private readonly sse: boolean;
+  /** `true` = SSE, `false` = JSON, `undefined` = auto-detect from first non-whitespace/non-BOM char. */
+  private sse: boolean | undefined;
   private line = "";
   private data = "";
   private dataChars = 0;
@@ -225,24 +226,25 @@ export class UsageTap {
   constructor(provider: Provider, contentType: string | undefined, sink: UsageSink) {
     this.provider = provider;
     this.sink = sink;
-    this.sse = /^text\/event-stream\b/i.test(contentType ?? "");
+    const ct = contentType?.trim() ?? "";
+    if (/^text\/event-stream\b/i.test(ct)) this.sse = true;
+    else if (/^application\/(?:[a-z0-9.+-]+\+)?json\b/i.test(ct)) this.sse = false;
+    else this.sse = undefined;
   }
   push(chunk: Buffer): void {
     if (this.done) return;
-    const text = this.decoder.write(chunk);
-    if (!this.sse) { this.append(text); return; }
-    let start = 0;
-    for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", start)) {
-      this.feedLine(text.slice(start, i), true);
-      start = i + 1;
-    }
-    if (start < text.length) this.feedLine(text.slice(start), false);
+    this.feed(this.decoder.write(chunk));
   }
   end(): void {
     if (this.done) return;
     const rest = this.decoder.end();
-    if (this.sse) { if (rest) this.feedLine(rest, false); if (this.line) this.feedLine("", true); this.dispatch(); }
-    else { this.append(rest); this.dispatch(); }
+    if (rest) this.feed(rest);
+    if (this.sse === true) {
+      if (this.line || this.lineIsData !== undefined) this.feedLine("", true);
+      this.dispatch();
+    } else if (this.sse === false) {
+      this.dispatch();
+    }
     this.done = true;
   }
   /**
@@ -253,12 +255,37 @@ export class UsageTap {
   flushEvent(): string | undefined {
     if (this.done) return undefined;
     const rest = this.decoder.end();
-    if (rest) this.append(rest);
+    if (rest) this.feed(rest);
     this.lastEventType = undefined;
     this.lastEventStatus = undefined;
     this.lastEventRetryAfter = undefined;
+    if (this.sse === true && (this.line || this.lineIsData !== undefined)) this.feedLine("", true);
     this.dispatch();
     return this.lastEventType;
+  }
+  private feed(text: string): void {
+    if (!text) return;
+    if (this.sse === undefined) {
+      let i = 0;
+      while (i < text.length) {
+        const code = text.charCodeAt(i);
+        // Drop leading ASCII whitespace and UTF-8 BOM (U+FEFF) without buffering so a
+        // whitespace-only stream cannot grow memory unboundedly before mode detection.
+        if (code === 0x20 || (code >= 0x09 && code <= 0x0d) || code === 0xfeff) i++;
+        else break;
+      }
+      if (i >= text.length) return;
+      const first = text.charCodeAt(i);
+      this.sse = first !== 0x7b && first !== 0x5b;
+      text = text.slice(i);
+    }
+    if (!this.sse) { this.append(text); return; }
+    let start = 0;
+    for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", start)) {
+      this.feedLine(text.slice(start, i), true);
+      start = i + 1;
+    }
+    if (start < text.length) this.feedLine(text.slice(start), false);
   }
   /** Lines can be huge; only the data field accumulates, under the event bound. */
   private lineIsData: boolean | undefined;

@@ -3,7 +3,7 @@ import { describe, test } from "node:test";
 import { MAX_EVENT_CHARS, USAGE_FIELDS, UsageTap, usageFromTail, zeroUsage, type UsageAttributes, type UsageFigures } from "../src/usage.ts";
 import type { Provider } from "../src/types.ts";
 
-function run(provider: Provider, contentType: string, chunks: (string | Buffer)[]) {
+function run(provider: Provider, contentType: string | undefined, chunks: (string | Buffer)[]) {
   const totals = zeroUsage(), deltas: UsageFigures[] = [], models: string[] = [], attributes: UsageAttributes = {};
   const tap = new UsageTap(provider, contentType, {
     model: (model) => models.push(model),
@@ -257,5 +257,128 @@ describe("usage tap", () => {
     assert.deepEqual(noisy.totals, { input: 0, cacheRead: 0, cacheWrite: 0, output: 77, reasoning: 0, cacheWrite1h: 0, webSearches: 0 });
     const negative = run("claude", "text/event-stream", [sse([{ type: "message_delta", usage: { output_tokens: -5, input_tokens: "7" } }])]);
     assert.deepEqual(negative.totals, zeroUsage(), "only finite, non-negative numbers count");
+  });
+
+  test("Codex SSE auto-detects when content-type is missing or ambiguous across chunk boundaries, CRLF and BOM", () => {
+    const events = [
+      { type: "response.created", response: { model: "gpt-5.5-codex" } },
+      { type: "response.output_text.delta", delta: "x".repeat(80) },
+      {
+        type: "response.completed",
+        response: {
+          model: "gpt-5.5-codex",
+          service_tier: "priority",
+          usage: { input_tokens: 1000, input_tokens_details: { cached_tokens: 800 }, output_tokens: 50, output_tokens_details: { reasoning_tokens: 20 } },
+        },
+      },
+    ];
+    const expected = { input: 200, cacheRead: 800, cacheWrite: 0, output: 50, reasoning: 20, cacheWrite1h: 0, webSearches: 0 };
+
+    // Whole payload with undefined, empty, and ambiguous content-type.
+    for (const ct of [undefined, "", "text/plain"]) {
+      const whole = run("codex", ct, [sse(events)]);
+      assert.deepEqual(whole.totals, expected, `contentType=${String(ct)}`);
+      assert.deepEqual(whole.models, ["gpt-5.5-codex", "gpt-5.5-codex"]);
+      assert.deepEqual(whole.attributes, { serviceTier: "priority" });
+      assert.equal(whole.tap.accumulator.final, true);
+    }
+
+    // Leading whitespace + UTF-8 BOM + CRLF framing, whole, split at arbitrary boundaries, and byte-at-a-time.
+    const framed = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("  \t\r\n" + sse(events, "\r\n"), "utf8")]);
+    const crlfWhole = run("codex", undefined, [framed]);
+    assert.deepEqual(crlfWhole.totals, expected);
+    assert.deepEqual(crlfWhole.models, ["gpt-5.5-codex", "gpt-5.5-codex"]);
+    assert.deepEqual(crlfWhole.attributes, { serviceTier: "priority" });
+
+    for (let at = 1; at < framed.length; at += 13) {
+      const split = run("codex", undefined, [framed.subarray(0, at), framed.subarray(at)]);
+      assert.deepEqual(split.totals, expected, `split at ${at}`);
+      assert.deepEqual(split.models, ["gpt-5.5-codex", "gpt-5.5-codex"]);
+      assert.deepEqual(split.attributes, { serviceTier: "priority" });
+    }
+
+    const byteByByte = run("codex", undefined, [...framed].map((b) => Buffer.from([b])));
+    assert.deepEqual(byteByByte.totals, expected);
+    assert.deepEqual(byteByByte.models, ["gpt-5.5-codex", "gpt-5.5-codex"]);
+    assert.deepEqual(byteByByte.attributes, { serviceTier: "priority" });
+
+    // SSE starting with a comment or bare data: line (no event: line).
+    const dataOnly = run("codex", undefined, [": keepalive\r\n", `data: ${JSON.stringify(events[2])}\r\n\r\n`]);
+    assert.deepEqual(dataOnly.totals, expected);
+    assert.deepEqual(dataOnly.models, ["gpt-5.5-codex"]);
+  });
+
+  test("non-streaming JSON auto-detects when content-type is missing, with leading whitespace and split chunks", () => {
+    const codexPayload = JSON.stringify({ model: "gpt-5.5-codex", output: [], usage: { input_tokens: 40, output_tokens: 6 } });
+    const withWs = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("  \r\n\t " + codexPayload, "utf8")]);
+    const whole = run("codex", undefined, [withWs]);
+    assert.deepEqual(whole.totals, { ...zeroUsage(), input: 40, output: 6 });
+    assert.deepEqual(whole.models, ["gpt-5.5-codex"]);
+    assert.equal(whole.tap.accumulator.final, true);
+
+    // Split inside leading whitespace/BOM and inside JSON body.
+    const split = run("codex", undefined, [withWs.subarray(0, 2), withWs.subarray(2, 6), withWs.subarray(6, 20), withWs.subarray(20)]);
+    assert.deepEqual(split.totals, { ...zeroUsage(), input: 40, output: 6 });
+    assert.deepEqual(split.models, ["gpt-5.5-codex"]);
+
+    // Structured JSON content-type (+json suffix) stays in JSON mode.
+    const claudePayload = JSON.stringify({ type: "message", model: "claude-y", usage: { input_tokens: 3, output_tokens: 9 } });
+    const plusJson = run("claude", "application/vnd.anthropic+json; charset=utf-8", [claudePayload]);
+    assert.deepEqual(plusJson.totals, { ...zeroUsage(), input: 3, output: 9 });
+    assert.deepEqual(plusJson.models, ["claude-y"]);
+  });
+
+  test("pathological leading whitespace does not accumulate unboundedly and unsettled end/flushEvent are safe", () => {
+    const wsChunk = Buffer.from(" \t\r\n".repeat(16 * 1024), "utf8"); // 64 KiB
+    const chunks = Array.from({ length: 32 }, () => wsChunk); // 2 MiB (> MAX_EVENT_CHARS)
+
+    // If leading whitespace were buffered into `data`, > MAX_EVENT_CHARS would trigger overflow and drop `model`.
+    const jsonAfterWs = run("claude", undefined, [
+      ...chunks,
+      JSON.stringify({ type: "message", model: "claude-ws-ok", usage: { input_tokens: 7, output_tokens: 11 } }),
+    ]);
+    assert.deepEqual(jsonAfterWs.totals, { ...zeroUsage(), input: 7, output: 11 });
+    assert.deepEqual(jsonAfterWs.models, ["claude-ws-ok"]);
+    assert.equal(jsonAfterWs.tap.accumulator.final, true);
+
+    const sseAfterWs = run("codex", undefined, [
+      ...chunks,
+      sse([{ type: "response.completed", response: { model: "gpt-5.5-codex", usage: { input_tokens: 12, output_tokens: 4 } } }]),
+    ]);
+    assert.deepEqual(sseAfterWs.totals, { ...zeroUsage(), input: 12, output: 4 });
+    assert.deepEqual(sseAfterWs.models, ["gpt-5.5-codex"]);
+
+    // Empty and whitespace-only streams settle cleanly on end() and flushEvent().
+    const empty = run("codex", undefined, []);
+    assert.deepEqual(empty.totals, zeroUsage());
+    assert.equal(empty.tap.accumulator.final, false);
+
+    const wsOnly = run("codex", undefined, chunks.slice(0, 4));
+    assert.deepEqual(wsOnly.totals, zeroUsage());
+    assert.equal(wsOnly.tap.accumulator.final, false);
+
+    const tapFlush = new UsageTap("codex", undefined, { model: () => {}, delta: () => {} });
+    tapFlush.push(Buffer.from("   \r\n\t"));
+    assert.equal(tapFlush.flushEvent(), undefined);
+    tapFlush.push(Buffer.from(JSON.stringify({ type: "response.completed", response: { usage: { input_tokens: 5, output_tokens: 2 } } })));
+    assert.equal(tapFlush.flushEvent(), "response.completed");
+    assert.equal(tapFlush.accumulator.final, true);
+  });
+
+  test("Claude and Antigravity SSE auto-detect when content-type is missing", () => {
+    const claude = run("claude", undefined, [sse(claudeEvents, "\r\n")]);
+    assert.deepEqual(claude.totals, { input: 12, cacheRead: 900, cacheWrite: 30, output: 77, reasoning: 0, cacheWrite1h: 0, webSearches: 0 });
+    assert.deepEqual(claude.models, ["claude-x"]);
+    assert.equal(claude.tap.accumulator.final, true);
+    assert.equal(claude.tap.accumulator.estimated, false);
+
+    const agyText = sse([
+      { response: { modelVersion: "gemini-example", usageMetadata: { promptTokenCount: 120, cachedContentTokenCount: 100 } } },
+      { response: { usageMetadata: { promptTokenCount: 120, cachedContentTokenCount: 100, candidatesTokenCount: 7, thoughtsTokenCount: 3 } } },
+    ], "\r\n");
+    const agy = run("antigravity", undefined, agyText.match(/[\s\S]{1,7}/g)!);
+    assert.deepEqual(agy.models, ["gemini-example"]);
+    assert.deepEqual(agy.totals, { ...zeroUsage(), input: 20, cacheRead: 100, output: 10, reasoning: 3 });
+    assert.equal(agy.tap.accumulator.final, true);
   });
 });
