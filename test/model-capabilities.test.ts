@@ -5,13 +5,22 @@ import { PoolEvidence } from "../src/pools.ts";
 
 test("catalogs preserve explicit native effort capabilities without guessing unknown models", () => {
   const codex = { id: "fixture", name: "Fixture", ...modelCapabilities("codex", {
-    supported_reasoning_levels: [{ effort: "low", description: "Fast" }, { effort: "ultra" }, { effort: "future" }], default_reasoning_level: "low", context_window: 1234,
+    supported_reasoning_levels: [{ effort: "low", description: "Fast" }, { effort: "ultra" }, { effort: "persistent", description: "Long-running" }, { effort: "future" }], default_reasoning_level: "low", context_window: 1234,
   }) };
   assert.equal(codex.contextWindow, 1234);
   assert.equal(codex.defaultReasoningEffort, "low");
+  assert.deepEqual(codex.supportedReasoningEfforts, [
+    { reasoningEffort: "low", description: "Fast" },
+    { reasoningEffort: "ultra", description: "" },
+    { reasoningEffort: "persistent", description: "Long-running" },
+  ]);
   assert(supportsThinking(codex, "on:max"));
   assert(!supportsThinking(codex, "on:high"));
   assert(supportsThinking(codex, "off"));
+  const persistentOnly = { id: "persistent-only", name: "Persistent", ...modelCapabilities("codex", {
+    supported_reasoning_levels: [{ effort: "persistent", description: "Long-running" }],
+  }) };
+  assert(!supportsThinking(persistentOnly, "on:max"));
   const claude = { id: "fixture", name: "Fixture", ...modelCapabilities("claude", {
     max_input_tokens: 200000, capabilities: { effort: { supported: true, low: { supported: true }, high: { supported: false }, xhigh: { supported: true } }, thinking: { types: { adaptive: { supported: true } } } },
   }) };

@@ -127,9 +127,9 @@ test("the Codex control catalog requests models for a current client", { skip: p
   writeCodexAuth(home, fakeJwt(Math.floor(Date.now() / 1000) + 3600, "catalog"));
   store.saveAccounts([{ id: "fixture", provider: "codex", home }]);
   const upstream = await mockUpstream((_req, res, recorded) => {
-    const models = recorded.url === "/backend-api/codex/models?client_version=0.169.0"
-      ? [{ slug: "gpt-6.2-sol", display_name: "GPT-6.2 Sol" }]
-      : [{ slug: "gpt-6.1-sol", display_name: "GPT-6.1 Sol" }];
+    const models = recorded.url === "/backend-api/codex/models?client_version=0.177.1"
+      ? [{ slug: "gpt-6.3-astra", display_name: "GPT-6.3-Astra", supported_reasoning_levels: [{ effort: "medium", description: "Balanced" }, { effort: "persistent", description: "Long-running" }] }]
+      : [{ slug: "gpt-6.2-sol", display_name: "GPT-6.2 Sol" }];
     res.end(JSON.stringify({ models }));
   });
   writePrivateJson(store.configPath, { listen: { host: "127.0.0.1", port: 0 }, upstreams: { codex: upstream.origin } });
@@ -139,15 +139,24 @@ test("the Codex control catalog requests models for a current client", { skip: p
   await ownerRequest(store, "grants/save", { id, revision: 1, poolIds: [], accountIds: ["fixture"] });
   const catalog = await request(socket, "/v1/catalog", token, { accountId: "fixture" });
   assert.equal(catalog.status, 200);
-  assert.deepEqual(catalog.value.models, [{ id: "gpt-6.2-sol", name: "GPT-6.2 Sol" }]);
+  assert.deepEqual(catalog.value.models, [{
+    id: "gpt-6.3-astra",
+    name: "GPT-6.3-Astra",
+    supportsEffort: true,
+    capabilitySource: "provider",
+    supportedReasoningEfforts: [
+      { reasoningEffort: "medium", description: "Balanced" },
+      { reasoningEffort: "persistent", description: "Long-running" },
+    ],
+  }]);
   // Codex is told where its model catalog is, and that path serves this binding.
   const gateway = generateGatewayToken(), binding = randomUUID();
-  await request(socket, "/v1/bindings/prepare", token, { id: binding, accountId: "fixture", provider: "codex", model: "gpt-6.2-sol", tokenHash: hashGatewayToken(gateway) });
+  await request(socket, "/v1/bindings/prepare", token, { id: binding, accountId: "fixture", provider: "codex", model: "gpt-6.3-astra", tokenHash: hashGatewayToken(gateway) });
   const { transport } = (await request(socket, "/v1/bindings/commit", token, { id: binding })).value;
   assert.deepEqual(transport, { kind: "http-gateway-v1", basePath: "/codex", authMethods: ["bearer"], modelCatalogPath: "/codex/models", supportsWebsockets: true });
-  const listed = await fetch(router.origin + transport.modelCatalogPath + "?client_version=0.169.0", { headers: { authorization: `Bearer ${gateway}` } });
+  const listed = await fetch(router.origin + transport.modelCatalogPath + "?client_version=0.177.1", { headers: { authorization: `Bearer ${gateway}` } });
   assert.equal(listed.status, 200);
-  assert.equal(upstream.requests.at(-1)?.url, "/backend-api/codex/models?client_version=0.169.0");
+  assert.equal(upstream.requests.at(-1)?.url, "/backend-api/codex/models?client_version=0.177.1");
 });
 
 test("a lapsed login is a specific refusal naming the account and its deadline", { skip: process.platform === "win32" }, async () => {

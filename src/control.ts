@@ -789,6 +789,8 @@ function fetchCatalogJson(url: URL, adapter: (typeof ADAPTERS)[Provider], creden
   });
 }
 
+const CODEX_CATALOG_CLIENT_VERSION = "0.177.1";
+
 export async function readCatalog(coordinator: CredentialCoordinator, origin?: string, options: AntigravityProbeOptions = {}): Promise<CatalogModel[]> {
   const provider = coordinator.account.provider, adapter = ADAPTERS[provider];
   if (provider === "antigravity") {
@@ -799,7 +801,7 @@ export async function readCatalog(coordinator: CredentialCoordinator, origin?: s
     }
   }
   let credential = await coordinator.credential();
-  const url = new URL(provider === "claude" ? "/v1/models" : "/backend-api/codex/models?client_version=0.169.0", parseUpstreamOrigin(origin ?? adapter.defaultOrigin));
+  const url = new URL(provider === "claude" ? "/v1/models" : `/backend-api/codex/models?client_version=${CODEX_CATALOG_CLIENT_VERSION}`, parseUpstreamOrigin(origin ?? adapter.defaultOrigin));
   let attempt = await fetchCatalogJson(url, adapter, credential);
   if (attempt.kind === "unauthorized") {
     // An upstream 401 (for example after an account plan change invalidates an

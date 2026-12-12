@@ -36,7 +36,9 @@ it yet.
 Explicit thinking is carried to allocation, checked against candidate models,
 and passed unchanged through session persistence and provider launch. Native
 effort mappings (including Codex Max/ultra and Off) use the selected account's
-catalog, not a global direct-account cache. Resume retains the pin; deliberate
+catalog, not a global direct-account cache; native levels outside the shared
+thinking vocabulary (such as Codex `persistent`) are preserved in catalog
+metadata without being promoted into `on:max`. Resume retains the pin; deliberate
 model/effort changes are validated against that pinned account.
 
 ## Demand-driven discovery
