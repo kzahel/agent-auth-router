@@ -56,12 +56,30 @@ test("fast mode, US-only inference and web searches", () => {
 });
 
 test("Codex: cached input, the 272k tier and service tiers", () => {
-  const codex = (usage: Partial<UsageFigures>, serviceTier: string | null = null) =>
-    priceRequest({ ...request("gpt-5.5-codex", usage), provider: "codex", cacheSplit: false, serviceTier });
-  close(codex({ input: 20_000, cacheRead: 80_000, output: 4_000, reasoning: 1_000 }).cost, (20_000 * 5 + 80_000 * 0.5 + 4_000 * 30) / M);
-  close(codex({ input: 22_001, cacheRead: 250_000, output: 4_000 }).cost, (22_001 * 10 + 250_000 * 1 + 4_000 * 45) / M);
-  close(codex({ input: 1_000, output: 1_000 }, "priority").cost, (1_000 * 12.5 + 1_000 * 75) / M);
-  close(codex({ input: 1_000, output: 1_000 }, "default").cost, (1_000 * 5 + 1_000 * 30) / M);
+  const codex = (model: string, usage: Partial<UsageFigures>, serviceTier: string | null = null) =>
+    priceRequest({ ...request(model, usage), provider: "codex", cacheSplit: false, serviceTier });
+  close(codex("gpt-5.5-codex", { input: 20_000, cacheRead: 80_000, output: 4_000, reasoning: 1_000 }).cost, (20_000 * 5 + 80_000 * 0.5 + 4_000 * 30) / M);
+  close(codex("gpt-5.5-codex", { input: 22_001, cacheRead: 250_000, output: 4_000 }).cost, (22_001 * 10 + 250_000 * 1 + 4_000 * 45) / M);
+  close(codex("gpt-5.5-codex", { input: 1_000, output: 1_000 }, "priority").cost, (1_000 * 12.5 + 1_000 * 75) / M);
+  close(codex("gpt-5.5-codex", { input: 1_000, output: 1_000 }, "default").cost, (1_000 * 5 + 1_000 * 30) / M);
+  // GPT-6.2 Sol ($2/$10, $0.10 cache read) and GPT-6.2/6.3 Astra ($8/$40, $0.40 cache read), >272k 2x/1.5x, fast/priority 2x.
+  close(codex("gpt-6.2-sol", { input: 10_000, cacheRead: 90_000, output: 2_000 }).cost, (10_000 * 2 + 90_000 * 0.1 + 2_000 * 10) / M);
+  close(codex("gpt-6.2-sol", { input: 22_001, cacheRead: 250_000, output: 2_000 }).cost, (22_001 * 4 + 250_000 * 0.2 + 2_000 * 15) / M);
+  close(codex("gpt-6.3-astra", { input: 10_000, cacheRead: 90_000, output: 2_000 }).cost, (10_000 * 8 + 90_000 * 0.4 + 2_000 * 40) / M);
+  close(codex("gpt-6.3-astra", { input: 22_001, cacheRead: 250_000, output: 2_000 }).cost, (22_001 * 16 + 250_000 * 0.8 + 2_000 * 60) / M);
+  close(codex("gpt-6.3-astra", { input: 1_000, cacheRead: 10_000, output: 500 }, "priority").cost, (1_000 * 16 + 10_000 * 0.8 + 500 * 80) / M);
+  close(codex("gpt-6.3-astra", { input: 1_000, cacheRead: 10_000, output: 500 }, "fast").cost, (1_000 * 16 + 10_000 * 0.8 + 500 * 80) / M);
+  assert.equal(findModel("codex", "gpt-6.2-astra")?.id, "gpt-6.2-astra");
+});
+
+test("Fable 5.2 flat 1M pricing, 0.025x cache reads, 1h writes and fast mode", () => {
+  const usage = { input: 2_000, cacheRead: 950_000, cacheWrite: 10_000, cacheWrite1h: 4_000, output: 3_000 };
+  const standard = priceRequest(request("claude-fable-5-2", usage));
+  close(standard.cost, (2_000 * 8 + 950_000 * 0.2 + 6_000 * 10 + 4_000 * 16 + 3_000 * 40) / M);
+  assert.equal(standard.flags, 0);
+  const fast = priceRequest(request("claude-fable-5-2", usage, { speed: "fast" }));
+  close(fast.cost, (2_000 * 16 + 950_000 * 0.4 + 6_000 * 20 + 4_000 * 32 + 3_000 * 80) / M);
+  assert.equal(fast.flags, 0);
 });
 
 test("Antigravity: the published Gemini standard rates include cached input and thoughts", () => {

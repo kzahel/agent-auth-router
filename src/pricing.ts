@@ -46,11 +46,15 @@ const GOOGLE_MODELS: PriceModel[] = [
 const MODEL_PRICES: PriceProvider[] = [...PRICE_PROVIDERS, { id: "google", models: GOOGLE_MODELS }];
 
 /**
- * Anthropic's fast-mode list prices (USD per million tokens), which genai-prices
- * does not carry. Caching multipliers apply on top of them. Source:
- * https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing, read 2026-10-15.
+ * Anthropic's fast-mode list prices (USD per million tokens), which
+ * `update-prices.mjs` omits from `price_variants`. Caching multipliers apply
+ * on top of them. Source:
+ * https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing,
+ * cross-checked with genai-prices 48ed6b9694 (2026-12-11).
  */
 const ANTHROPIC_FAST: Record<string, { input: number; output: number }> = {
+  "claude-fable-5-2": { input: 16, output: 80 },
+  "claude-mythos-5-2": { input: 16, output: 80 },
   "claude-opus-5-5": { input: 8, output: 40 },
   "claude-opus-5": { input: 10, output: 50 },
   "claude-opus-4-8": { input: 10, output: 50 },

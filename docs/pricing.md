@@ -72,11 +72,11 @@ the price fields in use:
 - **Variants:** Codex responses report a `service_tier`; a price variant whose
   `when.service_tier` matches overrides the standard prices. Batch is not
   used by the routed clients.
-- **Anthropic fast mode** (`usage.speed: "fast"`): genai-prices has no fast
-  prices, so [src/pricing.ts](../src/pricing.ts) holds Anthropic's published
-  fast rates (Opus 5.5 $8/$40, Opus 5 and Opus 4.8 $10/$50 per MTok input and
-  output). Caching multipliers apply on top, so input-side categories scale by
-  the fast/standard input ratio and output by the output ratio.
+- **Anthropic fast mode** (`usage.speed: "fast"`): [src/pricing.ts](../src/pricing.ts)
+  holds Anthropic's published fast rates (Fable/Mythos 5.2 $16/$80, Opus 5.5
+  $8/$40, Opus 5 and Opus 4.8 $10/$50 per MTok input and output). Caching
+  multipliers apply on top, so input-side categories scale by the fast/standard
+  input ratio and output by the output ratio.
 - **US-only inference** (`usage.inference_geo: "us"`): ×1.1 on every
   category, applied only when the response reports it.
 - **Web searches** (`usage.server_tool_use.web_search_requests`):
