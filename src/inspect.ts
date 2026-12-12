@@ -24,7 +24,7 @@ export interface RequestMetadata {
 }
 
 export function validModel(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 && value.length <= 200 && !/[\x00-\x1f\x7f]/.test(value) ? value : undefined;
+  return typeof value === "string" && value.length > 0 && value.length <= 200 && !/\p{Cc}/u.test(value) ? value : undefined;
 }
 
 function validCyberProgram(value: unknown): string | undefined {
@@ -93,6 +93,32 @@ export function inspectTopLevelType(head: string, tail = ""): string | undefined
   const fromTail = tail ? scanTopLevelBackward(Buffer.from(tail, "utf8")) : undefined;
   if (fromTail?.hasType) return fromTail.type;
   return head ? scanTopLevelForward(Buffer.from(head, "utf8")).type : undefined;
+}
+
+/** Reads the model from visible response fields without searching generated output. */
+export function inspectCodexResponseModel(head: string, tail: string, wrappedOnly: boolean): string | undefined {
+  const prefix = Buffer.from(head, "utf8"), suffix = Buffer.from(tail, "utf8");
+  const topHead: ScannedFields = {}, topTail: ScannedFields = {};
+  let wrapped: ScannedFields | undefined;
+  const readWrapped = (buf: Buffer, start: number, end = buf.length) => {
+    wrapped = buf[start] === 0x7b ? scanTopLevelForward(buf.subarray(start, end)) : undefined;
+  };
+  walkObjectForward(prefix, 0, (key, start, end) => {
+    if (key === "model") recordField(topHead, key, prefix, start, end, true);
+    else if (key === "response") readWrapped(prefix, start, end);
+  }, (key, start) => {
+    if (key === "response") readWrapped(prefix, start);
+  });
+  let seenResponse = false;
+  walkObjectBackward(suffix, suffix.length - 1, (key, start, end) => {
+    if (key === "model") recordField(topTail, key, suffix, start, end, false);
+    else if (key === "response" && !seenResponse) {
+      seenResponse = true;
+      readWrapped(suffix, start, end);
+    }
+  });
+  if (wrapped || wrappedOnly) return wrapped?.model;
+  return topTail.hasModel ? topTail.model : topHead.model;
 }
 
 export interface EventErrorMetadata {

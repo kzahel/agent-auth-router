@@ -4,7 +4,7 @@
 // module: prompt and response content is discarded as it is parsed.
 
 import { StringDecoder } from "node:string_decoder";
-import { inspectOversizedError, inspectTopLevelType } from "./inspect.ts";
+import { inspectCodexResponseModel, inspectOversizedError, inspectTopLevelType, validModel } from "./inspect.ts";
 import { ANTIGRAVITY_INFERENCE_ROUTE } from "./providers.ts";
 import type { Provider } from "./types.ts";
 
@@ -210,6 +210,8 @@ export class UsageTap {
   private readonly decoder = new StringDecoder("utf8");
   /** `true` = SSE, `false` = JSON, `undefined` = auto-detect from first non-whitespace/non-BOM char. */
   private sse: boolean | undefined;
+  private atStart = true;
+  private skipLineFeed = false;
   private line = "";
   private data = "";
   private dataChars = 0;
@@ -226,10 +228,9 @@ export class UsageTap {
   constructor(provider: Provider, contentType: string | undefined, sink: UsageSink) {
     this.provider = provider;
     this.sink = sink;
-    const ct = contentType?.trim() ?? "";
-    if (/^text\/event-stream\b/i.test(ct)) this.sse = true;
-    else if (/^application\/(?:[a-z0-9.+-]+\+)?json\b/i.test(ct)) this.sse = false;
-    else this.sse = undefined;
+    const mediaType = contentType?.split(";", 1)[0]?.trim().toLowerCase();
+    if (mediaType === "text/event-stream") this.sse = true;
+    else if (mediaType === "application/json" || /^application\/[!#$%&'*+.^_`|~0-9a-z-]+\+json$/.test(mediaType ?? "")) this.sse = false;
   }
   push(chunk: Buffer): void {
     if (this.done) return;
@@ -237,14 +238,7 @@ export class UsageTap {
   }
   end(): void {
     if (this.done) return;
-    const rest = this.decoder.end();
-    if (rest) this.feed(rest);
-    if (this.sse === true) {
-      if (this.line || this.lineIsData !== undefined) this.feedLine("", true);
-      this.dispatch();
-    } else if (this.sse === false) {
-      this.dispatch();
-    }
+    this.finishEvent();
     this.done = true;
   }
   /**
@@ -254,36 +248,52 @@ export class UsageTap {
    */
   flushEvent(): string | undefined {
     if (this.done) return undefined;
-    const rest = this.decoder.end();
-    if (rest) this.feed(rest);
     this.lastEventType = undefined;
     this.lastEventStatus = undefined;
     this.lastEventRetryAfter = undefined;
+    this.finishEvent();
+    return this.lastEventType;
+  }
+  private finishEvent(): void {
+    this.feed(this.decoder.end());
     if (this.sse === true && (this.line || this.lineIsData !== undefined)) this.feedLine("", true);
     this.dispatch();
-    return this.lastEventType;
   }
   private feed(text: string): void {
     if (!text) return;
+    if (this.atStart) {
+      this.atStart = false;
+      if (text[0] === "\ufeff") text = text.slice(1);
+    }
     if (this.sse === undefined) {
       let i = 0;
       while (i < text.length) {
-        const code = text.charCodeAt(i);
-        // Drop leading ASCII whitespace and UTF-8 BOM (U+FEFF) without buffering so a
-        // whitespace-only stream cannot grow memory unboundedly before mode detection.
-        if (code === 0x20 || (code >= 0x09 && code <= 0x0d) || code === 0xfeff) i++;
+        const char = text[i];
+        // Skip leading JSON whitespace without buffering. In SSE, indentation
+        // makes the whole line an unknown field; preserve that across chunks.
+        if (char === " " || char === "\t") this.lineIsData = false;
+        else if (char === "\r" || char === "\n") this.lineIsData = undefined;
         else break;
+        i++;
       }
       if (i >= text.length) return;
-      const first = text.charCodeAt(i);
-      this.sse = first !== 0x7b && first !== 0x5b;
+      const first = text[i];
+      // An unlabeled markup error page can contain literal SSE examples.
+      if (first === "<") { this.done = true; return; }
+      this.sse = first !== "{" && first !== "[";
       text = text.slice(i);
     }
     if (!this.sse) { this.append(text); return; }
-    let start = 0;
-    for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", start)) {
+    if (!text) return;
+    let start = this.skipLineFeed && text[0] === "\n" ? 1 : 0;
+    this.skipLineFeed = false;
+    const breaks = /\r\n?|\n/g;
+    breaks.lastIndex = start;
+    for (let match = breaks.exec(text); match; match = breaks.exec(text)) {
+      const i = match.index;
       this.feedLine(text.slice(start, i), true);
-      start = i + 1;
+      start = breaks.lastIndex;
+      this.skipLineFeed = start === text.length && match[0] === "\r";
     }
     if (start < text.length) this.feedLine(text.slice(start), false);
   }
@@ -291,30 +301,22 @@ export class UsageTap {
   private lineIsData: boolean | undefined;
   private feedLine(part: string, complete: boolean): void {
     if (this.lineIsData === undefined) {
-      this.line += part;
-      // Decide the field once its name is known; keep only a short prefix until then.
-      if (this.line.length >= 5 || complete) {
-        const field = this.line;
-        this.line = "";
-        if (field.startsWith("data:")) {
-          this.lineIsData = true;
-          if (this.dataLines++) this.append("\n");
-          this.append(field.slice(field[5] === " " ? 6 : 5));
-        } else if (field.replace(/\r$/, "") === "" && complete) {
-          this.dispatch();
-          return;
-        } else this.lineIsData = false;
+      // Keep only enough to identify the field and its optional space, even
+      // when the chunk ends immediately after the colon.
+      const take = Math.min(part.length, 6 - this.line.length);
+      this.line += part.slice(0, take);
+      if (this.line.length < 6 && !complete) return;
+      const prefix = this.line;
+      this.line = "";
+      if (!prefix) { this.dispatch(); return; }
+      this.lineIsData = prefix === "data" || prefix.startsWith("data:");
+      if (this.lineIsData) {
+        if (this.dataLines++) this.append("\n");
+        this.append(prefix.slice(prefix[5] === " " ? 6 : 5));
+        this.append(part.slice(take));
       }
     } else if (this.lineIsData) this.append(part);
-    if (complete) {
-      if (this.lineIsData) this.trimCarriageReturn();
-      this.lineIsData = undefined;
-      this.line = "";
-    }
-  }
-  private trimCarriageReturn(): void {
-    if (this.overflow) { if (this.tail.endsWith("\r")) this.tail = this.tail.slice(0, -1); }
-    else if (this.data.endsWith("\r")) { this.data = this.data.slice(0, -1); this.dataChars--; }
+    if (complete) this.lineIsData = undefined;
   }
   private append(text: string): void {
     if (!text) return;
@@ -353,10 +355,11 @@ export class UsageTap {
     if (newlyFinal || !isZero(change)) this.sink.delta(change);
   }
   private model(value: unknown): void {
-    const model = str(value);
-    if (model && model.length <= 200 && !/[\x00-\x1f\x7f]/.test(model)) this.sink.model(model);
+    const model = validModel(value);
+    if (model) this.sink.model(model);
   }
   private oversized(head: string, tail: string): void {
+    if (!head.trimStart().startsWith("{") || !tail.trimEnd().endsWith("}")) return;
     if (this.provider === "antigravity") {
       const usage = antigravityUsage(usageFromTail(tail, "usageMetadata"));
       this.report(usage, usage?.output !== undefined);
@@ -373,7 +376,11 @@ export class UsageTap {
     if (this.provider === "claude") {
       this.attributes(claudeAttributes(usage));
       this.report(claudeUsage(usage), type === "message_delta" || type === "message");
-    } else this.report(codexUsage(usage), type !== undefined && type.startsWith("response.") ? FINAL_CODEX.has(type) : true);
+    } else {
+      const wrapped = type === "response.created" || type === "response.in_progress" || (type !== undefined && FINAL_CODEX.has(type));
+      if (wrapped || !type || type === "response") this.model(inspectCodexResponseModel(head, tail, wrapped));
+      this.report(codexUsage(usage), type !== undefined && type.startsWith("response.") ? FINAL_CODEX.has(type) : true);
+    }
   }
   private event(value: unknown): void {
     const event = obj(value);

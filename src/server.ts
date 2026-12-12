@@ -419,13 +419,14 @@ export function createRouter(deps: RouterDeps): RouterServer {
       }
       const antigravityInference = provider === "antigravity" && route.path === ANTIGRAVITY_INFERENCE_ROUTE;
       const codexResponses = provider === "codex" && route.path === "/responses";
+      const codexInference = provider === "codex" && tapsUsage(provider, route.path);
       const needsBodyInspection =
         codexResponses ||
-        (deps.observer !== undefined && (antigravityInference || (provider === "claude" && !req.headers["x-claude-code-session-id"])));
+        (deps.observer !== undefined && (codexInference || antigravityInference || (provider === "claude" && !req.headers["x-claude-code-session-id"])));
       const inspectedBody = needsBodyInspection ? await inspectBody() : inspectedMeta;
       const cyberAccess = codexResponses ? inspectedBody?.cyberAccess : undefined;
       const bodyLength = body.length;
-      const modelForObserver = antigravityInference || codexResponses ? inspectedBody?.model : undefined;
+      const modelForObserver = antigravityInference || codexInference ? inspectedBody?.model : undefined;
       const sessionIdForObserver = antigravityInference
         ? undefined
         : (inspectedBody?.sessionId ?? clientSessionId(provider, req.headers, Buffer.alloc(0)));
@@ -433,6 +434,7 @@ export function createRouter(deps: RouterDeps): RouterServer {
       // Release the original uncompressed buffer before upstream I/O so peak memory tracks only `outgoing`.
       body = undefined;
       budget.adjust(outgoing.body.length);
+      if (res.destroyed) return;
 
       let clientClosed = false;
       res.once("close", () => {
@@ -588,6 +590,7 @@ export function createRouter(deps: RouterDeps): RouterServer {
     observed?: RequestHandle,
     cyberAccess?: { model: string; program: string },
   ): Promise<Attempt> {
+    if (res.destroyed) return Promise.resolve({ kind: "abandoned" });
     const headers: OutgoingHttpHeaders = {};
     for (const [name, value] of Object.entries(req.headers)) {
       if (value !== undefined && adapter.forwardHeader(name)) headers[name] = value;
@@ -686,10 +689,12 @@ export function createRouter(deps: RouterDeps): RouterServer {
 }
 
 function observe(upstreamRes: IncomingMessage, observed: RequestHandle, provider: Provider, route: string, status: number): void {
-  const header = upstreamRes.headers["content-type"];
   let tap: UsageTap | undefined;
   if (status >= 200 && status < 300 && tapsUsage(provider, route)) {
-    const created: UsageTap = new UsageTap(provider, typeof header === "string" ? header : undefined, {
+    // Content-Type is a singleton. Node's normalized headers hide duplicates
+    // by keeping the first one, so use the distinct values for detection.
+    const types = upstreamRes.headersDistinct["content-type"];
+    const created: UsageTap = new UsageTap(provider, types?.length === 1 ? types[0] : undefined, {
       model: (model) => observed.model(model),
       attributes: (values) => observed.attributes(values),
       delta: (change) => observed.usage(change, created.accumulator.estimated, created.accumulator.final),

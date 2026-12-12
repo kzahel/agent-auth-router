@@ -8,7 +8,7 @@ import { generateGatewayToken, hashGatewayToken } from "../src/gateway-auth.ts";
 import type { RenewalHelper } from "../src/helpers.ts";
 import { createRouter } from "../src/server.ts";
 import type { AccountConfig, GatewayClientRecord, Limits } from "../src/types.ts";
-import { gunzipSync, gzipSync, zstdDecompressSync } from "node:zlib";
+import { gunzipSync, gzipSync, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import { Metrics, type RequestStart } from "../src/metrics.ts";
 import { captureLogs, fakeJwt, listen, mockUpstream, tempDir, waitFor, writeClaudeCredentials, writeCodexAuth, type MockUpstream } from "./support.ts";
 
@@ -383,6 +383,63 @@ describe("streaming and cancellation", () => {
     assert.equal(errEntry.status, 400);
     assert.equal(errEntry.model, "gpt-6.3-astra", "requested model is recorded even on 4xx responses");
   });
+
+  test("duplicate upstream Content-Type values are ambiguous for usage detection", async () => {
+    captureLogs();
+    const metrics = new Metrics();
+    const payload = `data: ${JSON.stringify({ type: "response.completed", response: { model: "reported", usage: { input_tokens: 5 } } })}\n\n`;
+    const upstream = await mockUpstream((_req, res) => {
+      res.writeHead(200, ["Content-Type", "application/json", "Content-Type", "text/event-stream"]);
+      res.end(payload);
+    });
+    const h = await harness(upstream, { observer: metrics });
+    const response = await post(`${h.origin}/codex/responses`, { authorization: `Bearer ${h.token}` }, '{"model":"requested"}');
+    assert.equal(response.status, 200);
+    assert.equal(response.text, payload);
+    await waitFor(() => metrics.recentRequests()[0]?.outcome === "ok");
+    assert.equal(metrics.recentRequests()[0]!.model, "reported");
+    assert.equal(metrics.recentRequests()[0]!.usage.input, 5);
+  });
+
+  test("Codex HTTP cancellation retains the seeded model and releases metrics", async () => {
+    captureLogs();
+    const metrics = new Metrics();
+    const upstream = await mockUpstream((_req, res) => res.write(": keepalive\n\n"));
+    const h = await harness(upstream, { observer: metrics });
+    const controller = new AbortController();
+    const response = await fetch(`${h.origin}/codex/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.token}` },
+      body: '{"model":"requested"}',
+      signal: controller.signal,
+    });
+    assert.equal(response.status, 200);
+    await response.body!.getReader().read();
+    controller.abort();
+    await waitFor(() => upstream.closedEarly === 1 && metrics.recentRequests()[0]?.outcome === "client_closed");
+    assert.equal(metrics.recentRequests()[0]!.model, "requested");
+    assert.equal(metrics.snapshot().scopes.all!.active, 0);
+  });
+
+  test("Codex compaction uses the response model when present and the request model on errors", async () => {
+    captureLogs();
+    const metrics = new Metrics();
+    const upstream = await mockUpstream((req, res) => {
+      if (req.url?.endsWith("?bad")) { res.writeHead(400).end("{}"); return; }
+      res.end(JSON.stringify({ object: "response.compaction", model: "reported", usage: { input_tokens: 7, output_tokens: 2 } }));
+    });
+    const h = await harness(upstream, { observer: metrics });
+    const url = `${h.origin}/codex/responses/compact`;
+    const headers = { authorization: `Bearer ${h.token}` };
+    assert.equal((await post(url, headers, '{"model":"requested"}')).status, 200);
+    await waitFor(() => metrics.recentRequests()[0]?.outcome === "ok");
+    assert.equal(upstream.requests[0]!.url, "/backend-api/codex/responses/compact");
+    assert.equal(metrics.recentRequests()[0]!.model, "reported");
+    assert.equal(metrics.recentRequests()[0]!.usage.input, 7);
+    assert.equal((await post(url + "?bad", headers, '{"model":"requested"}')).status, 400);
+    await waitFor(() => metrics.recentRequests()[0]?.outcome === "error");
+    assert.equal(metrics.recentRequests()[0]!.model, "requested");
+  });
 });
 
 describe("upstream authentication failures", () => {
@@ -518,6 +575,60 @@ describe("request body encodings", () => {
     return { seen, observer: { begin: (start: RequestStart) => { seen.sessionId = start.sessionId; return {
       model() {}, attributes() {}, usage() {}, bytesUp() {}, bytesDown() {}, end() {}, bytesSent: (n: number) => seen.sent.push(n) }; } } };
   };
+
+  test("Codex seeds only valid models from bounded request inspection", async () => {
+    captureLogs();
+    const metrics = new Metrics();
+    const upstream = await mockUpstream((_req, res) => res.writeHead(400).end("{}"));
+    const h = await harness(upstream, { observer: metrics, limits: { maxBodyBytes: 4096 } });
+    const accepted = "m".repeat(200);
+    const json = JSON.stringify({ model: accepted });
+    const cases = [
+      { body: Buffer.from(json), encoding: undefined, model: accepted },
+      { body: Buffer.from(JSON.stringify({ model: "m".repeat(201) })), encoding: undefined, model: null },
+      { body: Buffer.from(JSON.stringify({ model: "bad\u0000\n\u007f" })), encoding: undefined, model: null },
+      { body: Buffer.from(JSON.stringify({ model: "bad\u009b" })), encoding: undefined, model: null },
+      { body: gzipSync(json), encoding: "gzip", model: accepted },
+      { body: zstdCompressSync(json), encoding: "zstd", model: accepted },
+      { body: Buffer.from(json), encoding: "gzip", model: null },
+      { body: gzipSync(JSON.stringify({ model: accepted, input: "x".repeat(8192) })), encoding: "gzip", model: null },
+    ];
+    for (const [i, { body, encoding, model }] of cases.entries()) {
+      const response = await fetch(`${h.origin}/codex/responses`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${h.token}`,
+          "content-type": "application/json",
+          ...(encoding === undefined ? {} : { "content-encoding": encoding }),
+        },
+        body,
+      });
+      assert.equal(response.status, 400);
+      await response.text();
+      await waitFor(() => metrics.recentRequests().length === i + 1 && metrics.recentRequests()[0]?.outcome === "error");
+      assert.equal(metrics.recentRequests()[0]!.model, model, `case ${i}`);
+      assert.deepEqual(upstream.requests[i]!.raw, body);
+      assert.equal(upstream.requests[i]!.headers["content-encoding"], encoding);
+    }
+  });
+
+  test("Codex forwards compressed bodies when the aggregate budget leaves no room for decoding", async () => {
+    captureLogs();
+    const metrics = new Metrics();
+    const body = zstdCompressSync('{"model":"requested"}');
+    const upstream = await mockUpstream((_req, res) => res.writeHead(400).end("{}"));
+    const h = await harness(upstream, { observer: metrics, limits: { maxTotalBodyBytes: body.length } });
+    const response = await fetch(`${h.origin}/codex/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.token}`, "content-encoding": "zstd" },
+      body,
+    });
+    assert.equal(response.status, 400);
+    await response.text();
+    await waitFor(() => metrics.recentRequests()[0]?.outcome === "error");
+    assert.equal(metrics.recentRequests()[0]!.model, null);
+    assert.deepEqual(upstream.requests[0]!.raw, body);
+  });
 
   test("a client-compressed body is forwarded byte for byte with its encoding, and still read for metadata", async () => {
     const upstream = await mockUpstream((_req, res) => res.end("{}"));

@@ -275,7 +275,7 @@ describe("usage tap", () => {
     const expected = { input: 200, cacheRead: 800, cacheWrite: 0, output: 50, reasoning: 20, cacheWrite1h: 0, webSearches: 0 };
 
     // Whole payload with undefined, empty, and ambiguous content-type.
-    for (const ct of [undefined, "", "text/plain"]) {
+    for (const ct of [undefined, "", "text/plain", "application/octet-stream", "application/json-seq"]) {
       const whole = run("codex", ct, [sse(events)]);
       assert.deepEqual(whole.totals, expected, `contentType=${String(ct)}`);
       assert.deepEqual(whole.models, ["gpt-5.5-codex", "gpt-5.5-codex"]);
@@ -306,6 +306,87 @@ describe("usage tap", () => {
     const dataOnly = run("codex", undefined, [": keepalive\r\n", `data: ${JSON.stringify(events[2])}\r\n\r\n`]);
     assert.deepEqual(dataOnly.totals, expected);
     assert.deepEqual(dataOnly.models, ["gpt-5.5-codex"]);
+  });
+
+  test("SSE preserves field names and recognizes CR, LF and split CRLF", () => {
+    const ignored = JSON.stringify({ model: "ignored", usage: { input_tokens: 900 } });
+    const payload = JSON.stringify({ model: "reported", usage: { input_tokens: 3, output_tokens: 2 } });
+    const bytes = Buffer.from(`\ufeff\r\n \tdata: ${ignored}\r\r\ndata:\n\rdata: ${payload}\r\r`);
+    for (const ct of [undefined, "TEXT/Event-Stream; charset=UTF-8"]) {
+      const whole = run("codex", ct, [bytes]);
+      const split = run("codex", ct, [...bytes].map((byte) => Buffer.from([byte])));
+      for (const result of [whole, split]) {
+        assert.deepEqual(result.models, ["reported"]);
+        assert.deepEqual(result.totals, { ...zeroUsage(), input: 3, output: 2 });
+      }
+      assert.deepEqual(run("codex", ct, [" ", `data: ${ignored}\n\n`]).models, []);
+    }
+  });
+
+  test("explicit media types retain precedence and allow an initial UTF-8 BOM", () => {
+    const payload = JSON.stringify({ model: "reported", usage: { input_tokens: 3 } });
+    const json = Buffer.from(`\ufeff${payload}`);
+    for (const ct of [" Application/JSON ", "application/vnd.example+json; charset=utf-8"]) {
+      assert.deepEqual(run("codex", ct, [json.subarray(0, 2), json.subarray(2)]).models, ["reported"]);
+      assert.deepEqual(run("codex", ct, [`data: ${payload}\n\n`]).models, []);
+    }
+    assert.deepEqual(run("codex", "text/event-stream", [json]).models, []);
+    assert.deepEqual(run("codex", "text/event-stream-extra", [json]).models, ["reported"]);
+  });
+
+  test("end and flush finalize a partial data line without replaying it", () => {
+    const payload = JSON.stringify({ type: "response.failed", response: { model: "reported", status_code: 429 } });
+    const models: string[] = [];
+    const tap = new UsageTap("codex", undefined, { model: (model) => models.push(model), delta: () => {} });
+    tap.push(Buffer.from("data:"));
+    tap.push(Buffer.from(` ${payload}`));
+    assert.equal(tap.flushEvent(), "response.failed");
+    assert.equal(tap.lastEventStatus, 429);
+    assert.equal(tap.flushEvent(), undefined);
+    assert.equal(tap.lastEventStatus, undefined);
+    tap.push(Buffer.from(`data: ${payload}`));
+    tap.end();
+    tap.end();
+    tap.push(Buffer.from(`data: ${payload}\n\n`));
+    assert.equal(tap.flushEvent(), undefined);
+    assert.deepEqual(models, ["reported", "reported"]);
+    assert.deepEqual(run("codex", undefined, [Buffer.from([0xef, 0xbb])]).models, []);
+  });
+
+  test("headerless HTML and oversized non-object bodies do not report usage", () => {
+    const decoy = '"usage":{"input_tokens":999,"output_tokens":4}';
+    const long = "x".repeat(MAX_EVENT_CHARS + 100);
+    for (const body of [
+      `<!doctype html><html><pre>${long}\r\ndata: {${decoy}}\r\n\r\n</pre></html>`,
+      `error: ${long}\r\n  data: {${decoy}}\r\n\r\n`,
+      `[${long} {${decoy}}]`,
+    ]) {
+      const result = run("codex", undefined, [body.slice(0, 5), body.slice(5)]);
+      assert.deepEqual(result.totals, zeroUsage());
+      assert.deepEqual(result.models, []);
+      assert.equal(result.tap.accumulator.final, false);
+    }
+  });
+
+  test("headerless SSE applies the event limit consistently across framing splits", () => {
+    const makePayload = (length: number) => JSON.stringify({
+      type: "response.completed",
+      response: { model: "reported", service_tier: "priority", output: [{ model: "decoy", text: "x".repeat(length) }], usage: { input_tokens: 3, output_tokens: 2 } },
+    });
+    const exact = makePayload(MAX_EVENT_CHARS - makePayload(0).length);
+    const oversized = makePayload(MAX_EVENT_CHARS);
+    for (const payload of [exact, oversized]) {
+      for (const chunks of [
+        [`data: ${payload}\r\n\r\n`],
+        ["data:", ` ${payload.slice(0, 32)}`, payload.slice(32), "\r", "\n\r", "\n"],
+      ]) {
+        const result = run("codex", undefined, chunks);
+        assert.deepEqual(result.totals, { ...zeroUsage(), input: 3, output: 2 });
+        assert.deepEqual(result.models, ["reported"]);
+        assert.equal(result.tap.accumulator.final, true);
+        if (payload === exact) assert.equal(result.attributes.serviceTier, "priority");
+      }
+    }
   });
 
   test("non-streaming JSON auto-detects when content-type is missing, with leading whitespace and split chunks", () => {
