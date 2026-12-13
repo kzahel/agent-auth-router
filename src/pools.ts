@@ -495,8 +495,9 @@ export class PoolEvidence {
   private anySettled(): Promise<unknown> {
     return Promise.race([...this.jobs.values(), ...this.quotaJobs.values()].map(job => job.observation.catch(() => undefined)));
   }
-  /** Admission workers waiting for a read slot. Quota-only reads yield to them, so
-   * dashboard and post-rejection reads cannot hold admission past its deadline. */
+  /** Admission workers waiting for a read slot or for an invalidated read to end. Each
+   * reserves a slot that quota-only reads leave to it, so dashboard and post-rejection
+   * reads cannot hold admission past its deadline. */
   private admissionWaiters = 0;
   private slotWaiters: (() => void)[] = [];
   /** Resolves when a read settles or an admission worker stops waiting. */
@@ -740,7 +741,7 @@ export class PoolEvidence {
    * Antigravity starts no `agy acp` process. Models and the catalog time are
    * kept, and so is a catalog error, which only a catalog read can clear. A read
    * under way for the account answers for it. It waits for one of the four read
-   * slots rather than failing, yielding to admission waiting for one, and
+   * slots rather than failing, leaving one slot to each admission waiter, and
    * `allowed` is asked again once it has a slot.
    * A failed quota read's backoff always holds. `afterRejection` also reads within
    * a second of a successful read, and does not join a read that began before
@@ -757,7 +758,9 @@ export class PoolEvidence {
         return pending.observation;
       }
       if (pending) { await pending.observation.catch(() => undefined); continue; }
-      if (this.active() >= 4 || this.admissionWaiters > 0) { await this.slotChange(); continue; }
+      // Each admission waiter reserves a slot: a slot an admission waiter is waiting for
+      // goes to admission, but spare slots beyond those serve quota-only reads at once.
+      if (this.active() + this.admissionWaiters >= 4) { await this.slotChange(); continue; }
       if (options.allowed && !options.allowed()) return this.get(id);
       const now = Date.now();
       if ((this.quotaRetryAt.get(id) ?? 0) > now || (!options.afterRejection && (this.quotaFreshUntil.get(id) ?? 0) > now)) return this.get(id);

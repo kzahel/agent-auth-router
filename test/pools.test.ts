@@ -1386,3 +1386,34 @@ test("admission waiting out an invalidated read keeps its priority over waiting 
   await Promise.all([...display, waiting]);
   assert.equal(reads.at(-1), "t");
 });
+
+test("an admission waiter reserves one slot: spare slots still serve quota-only reads at once", async () => {
+  const holds = new Map<string, ReturnType<typeof gate>>();
+  const reads: string[] = [];
+  const evidence = new PoolEvidence(async () => [{ id: "fixture", name: "Fixture" }], async accountId => {
+    reads.push(accountId);
+    const hold = gate(); holds.set(`${accountId}${reads.filter(id => id === accountId).length}`, hold);
+    await hold.opened;
+    return okRead(accountId, Date.now());
+  });
+  const stale = evidence.refreshQuota("a");
+  await tick();
+  evidence.invalidate("a");
+  const admission = evidence.refreshAdmission(["a"], "antigravity", "fixture", new AbortController().signal, () => true);
+  await tick();
+  // One invalidated read and one admission waiter: two slots spare.
+  const spare = ["u", "v"].map(id => evidence.refreshQuota(id));
+  await tick();
+  assert.deepEqual(reads, ["a", "u", "v"], "unrelated quota-only reads run at once");
+  // Three reads and the waiter fill the four: the next yields though one slot looks free.
+  const yielding = evidence.refreshQuota("w");
+  await tick();
+  assert.deepEqual(reads, ["a", "u", "v"], "the reserved slot is left to admission");
+  // The invalidated read ending leaves two slots: admission takes its own and the waiting read the spare.
+  holds.get("a1")!.open();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(reads.slice(3).sort(), ["a", "w"]);
+  assert.equal(evidence.active(), 4);
+  for (const key of ["a2", "u1", "v1", "w1"]) holds.get(key)!.open();
+  await Promise.all([stale, admission, ...spare, yielding]);
+});
