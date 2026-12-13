@@ -518,3 +518,96 @@ test("a CLI verification challenge is reported without exposing its account URL"
   assert.match(result.error ?? "", /Google account verification required/);
   assert.doesNotMatch(result.error ?? "", /accounts\.google\.com/);
 });
+
+test("temporary Antigravity transient 404 retry is on by default, bounded, scoped, and toggleable", { skip: process.platform === "win32" }, async (t) => {
+  const logs = captureLogs();
+  const transientNotFound = JSON.stringify({ error: { code: 404, message: "Requested entity was not found.", status: "NOT_FOUND" } }, null, 2) + "\n";
+  const otherNotFound = JSON.stringify({ error: { code: 404, message: "Model does not exist.", status: "NOT_FOUND" } });
+  const queue: Array<() => { status: number; headers: Record<string, string>; body: Buffer | string }> = [];
+  const upstream = await mockUpstream((_req, response) => {
+    const next = queue.shift();
+    assert.ok(next, "unexpected upstream request");
+    const reply = next();
+    response.writeHead(reply.status, reply.headers);
+    response.end(reply.body);
+  });
+  const store = new StateStore(tempDir());
+  store.init();
+  writePrivateJson(store.configPath, { listen: { host: "127.0.0.1", port: 0 }, upstreams: { antigravity: upstream.origin } });
+  const home = tempDir();
+  const cliProfile = join(home, ".gemini", "antigravity-cli");
+  await mkdir(cliProfile, { recursive: true });
+  await writeFile(join(cliProfile, "antigravity-oauth-token"), JSON.stringify({
+    auth_method: "consumer", token: { access_token: "synthetic-google-access", expiry: new Date(Date.now() + 3_600_000).toISOString() },
+  }), { mode: 0o600 });
+  store.saveAccounts([{ id: "own-google", provider: "antigravity", home }]);
+  store.saveSettings({ requestCompression: {}, experimentalProviders: { antigravity: true } });
+  const token = generateGatewayToken();
+  store.saveClients([{ id: "client", name: "test host", createdAt: new Date().toISOString(), tokenSha256: hashGatewayToken(token), accounts: { antigravity: "own-google" } }]);
+  const router = await startRouter(store, {}, { eventLog: false });
+  t.after(() => router.close(true));
+
+  const post = (path: string, body = JSON.stringify({ model: "gemini-4-neon-high" })) =>
+    fetch(`${router.origin}/antigravity${path}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body,
+    });
+
+  // Default-on: two transient 404s (plain and gzipped) followed by 200 SSE succeed transparently.
+  assert.deepEqual(await ownerRequest(store, "settings/retry-antigravity-not-found"), { enabled: true });
+  queue.push(
+    () => ({ status: 404, headers: { "content-type": "application/json" }, body: transientNotFound }),
+    () => ({ status: 404, headers: { "content-type": "application/json", "content-encoding": "gzip" }, body: gzipSync(transientNotFound) }),
+    () => ({ status: 200, headers: { "content-type": "text/event-stream" }, body: 'data: {"response":{"candidates":[]}}\n\n' }),
+  );
+  const recovered = await post("/v1internal:streamGenerateContent?alt=sse");
+  assert.equal(recovered.status, 200);
+  assert.match(await recovered.text(), /^data: /);
+  assert.equal(upstream.requests.length, 3);
+  assert.match(logs.join("\n"), /"notFoundRetries":2/);
+
+  // Exhausted retries (initial + 2 retries = 3 attempts) relay the upstream 404 verbatim.
+  for (let i = 0; i < 3; i++) {
+    queue.push(() => ({ status: 404, headers: { "content-type": "application/json" }, body: transientNotFound }));
+  }
+  const exhausted = await post("/v1internal:streamGenerateContent?alt=sse");
+  assert.equal(exhausted.status, 404);
+  assert.equal(await exhausted.text(), transientNotFound);
+  assert.equal(upstream.requests.length, 6);
+
+  // Non-matching 404 body is relayed immediately without retrying.
+  queue.push(() => ({ status: 404, headers: { "content-type": "application/json" }, body: otherNotFound }));
+  const nonTransient = await post("/v1internal:streamGenerateContent?alt=sse");
+  assert.equal(nonTransient.status, 404);
+  assert.equal(await nonTransient.text(), otherNotFound);
+  assert.equal(upstream.requests.length, 7);
+
+  // Non-inference Antigravity routes never retry 404.
+  queue.push(() => ({ status: 404, headers: { "content-type": "application/json" }, body: transientNotFound }));
+  const nonInference = await post("/v1internal:loadCodeAssist", "{}");
+  assert.equal(nonInference.status, 404);
+  assert.equal(await nonInference.text(), transientNotFound);
+  assert.equal(upstream.requests.length, 8);
+
+  // Turning the temporary setting off persists false and stops retrying immediately.
+  assert.deepEqual(await ownerRequest(store, "settings/retry-antigravity-not-found", { enabled: false }), { enabled: false });
+  assert.equal(new StateStore(store.dir).loadSettings().retryAntigravityNotFound, false);
+  queue.push(() => ({ status: 404, headers: { "content-type": "application/json" }, body: transientNotFound }));
+  const disabled = await post("/v1internal:streamGenerateContent?alt=sse");
+  assert.equal(disabled.status, 404);
+  assert.equal(await disabled.text(), transientNotFound);
+  assert.equal(upstream.requests.length, 9);
+
+  // Turning it back on clears the stored override and restores default-on retries.
+  assert.deepEqual(await ownerRequest(store, "settings/retry-antigravity-not-found", { enabled: true }), { enabled: true });
+  assert.equal(new StateStore(store.dir).loadSettings().retryAntigravityNotFound, undefined);
+  queue.push(
+    () => ({ status: 404, headers: { "content-type": "application/json" }, body: transientNotFound }),
+    () => ({ status: 200, headers: { "content-type": "text/event-stream" }, body: 'data: {"response":{"candidates":[]}}\n\n' }),
+  );
+  const reenabled = await post("/v1internal:streamGenerateContent?alt=sse");
+  assert.equal(reenabled.status, 200);
+  await reenabled.text();
+  assert.equal(upstream.requests.length, 11);
+});

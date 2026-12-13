@@ -111,6 +111,7 @@ export async function startRouter(store: StateStore, quotaOptions: QuotaReadOpti
   const router = createRouter({ config, clients: () => [...clients.current(), ...(control?.registry.clients() ?? [])], coordinators, observer: metrics,
     requestCompression: provider => provider === "antigravity" ? "off" : store.loadSettings().requestCompression[provider] ?? "off",
     providerEnabled: provider => store.providerEnabled(provider),
+    retryAntigravityNotFound: () => store.loadSettings().retryAntigravityNotFound !== false,
     describeClient: client => control?.registry.describeClient(client) ?? { name: client.name },
     onCyberAccessResponse: (observation) => events?.write("cyber-access", observation),
     sessionAccount: ({ client, provider, poolId, sessionId, model, requireModel, signal }) => control

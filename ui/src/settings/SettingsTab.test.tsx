@@ -94,6 +94,30 @@ describe("SettingsTab", () => {
     await waitFor(() => expect([box.checked, box.disabled]).toEqual([true, false]));
   });
 
+  it("toggles the temporary Antigravity transient 404 retry setting (default on) and puts a refused change back", async () => {
+    let enabled = true, refuse = false;
+    const operation = "settings/retry-antigravity-not-found";
+    const app = await fakeApp({
+      "settings/experimental-providers": () => ({ providers: { antigravity: true } }),
+      [operation]: (body) => {
+        if (refuse && body.enabled !== undefined) throw new Error("synthetic refusal");
+        if (typeof body.enabled === "boolean") enabled = body.enabled;
+        return { enabled };
+      },
+    });
+    app.render(<SettingsTab visible {...settings} />);
+    const box = screen.getByRole<HTMLInputElement>("checkbox", { name: "Retry transient 404s (temporary)" });
+    await waitFor(() => expect(box).toHaveProperty("disabled", false));
+    expect(box).toHaveProperty("checked", true);
+    await userEvent.click(box);
+    await waitFor(() => expect(box).toHaveProperty("checked", false));
+    expect(app.called(operation).at(-1)).toEqual({ operation, body: { enabled: false } });
+    refuse = true;
+    await userEvent.click(box);
+    expect(await screen.findByText("synthetic refusal")).toBeTruthy();
+    await waitFor(() => expect([box.checked, box.disabled]).toEqual([false, false]));
+  });
+
   it("shows desktop controls only in the desktop app, and Log out only in a browser", async () => {
     const web = await fakeApp();
     const { unmount } = web.render(<SettingsTab visible {...settings} />);

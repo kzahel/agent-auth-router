@@ -179,13 +179,21 @@ function LimitResetSettings({ visible }: { visible: boolean }) {
 function AntigravitySettings({ visible }: { visible: boolean }) {
   const { api, native, router } = useApp();
   const [enabled, setEnabled] = useState(false);
+  const [retryNotFound, setRetryNotFound] = useState(true);
   // The box cannot be clicked before the stored value is known, or while a change is being saved.
   const [pending, setPending] = useState(true);
+  const [retryPending, setRetryPending] = useState(true);
   const [status, setStatus] = useState("");
   const load = useCallback(async (report = true) => {
     try {
-      setEnabled((await api<{ providers: { antigravity: boolean } }>("settings/experimental-providers")).providers.antigravity);
+      const [experimental, retry] = await Promise.all([
+        api<{ providers: { antigravity: boolean } }>("settings/experimental-providers"),
+        api<{ enabled?: boolean }>("settings/retry-antigravity-not-found"),
+      ]);
+      setEnabled(experimental.providers?.antigravity === true);
+      setRetryNotFound(retry.enabled !== false);
       setPending(false);
+      setRetryPending(false);
       if (report) setStatus("");
     } catch (failure) { setStatus(errorText(failure)); }
   }, [api]);
@@ -215,6 +223,19 @@ function AntigravitySettings({ visible }: { visible: boolean }) {
         </a> apply.
       </p>
       <p className={ui.hint}>Routing starts off. Paired apps can use the Antigravity accounts and pools you grant them.</p>
+      <label className={styles.row}>Retry transient 404s (temporary)
+        <input id="retry-antigravity-not-found" type="checkbox" checked={retryNotFound} disabled={retryPending} aria-describedby="antigravity-retry-404-description" onChange={async (event) => {
+          const desired = event.target.checked;
+          setRetryNotFound(desired);
+          setRetryPending(true);
+          try {
+            setRetryNotFound((await api<{ enabled: boolean }>("settings/retry-antigravity-not-found", { enabled: desired })).enabled);
+            setRetryPending(false);
+            setStatus("");
+          } catch (failure) { setStatus(errorText(failure)); void load(false); }
+        }} />
+      </label>
+      <p id="antigravity-retry-404-description" className={ui.hint}>Temporary workaround (on by default): retries Antigravity inference up to twice on a fresh connection when Google returns transient HTTP 404 &ldquo;Requested entity was not found.&rdquo; errors.</p>
       <p id="experimental-status" className={`${ui.hint} ${styles.note}`} role="status">{status}</p>
     </div>
   );

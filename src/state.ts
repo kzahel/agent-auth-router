@@ -23,6 +23,12 @@ export interface RouterSettings {
   showFableQuota?: false;
   /** Experimental adapters the owner turned on. An absent one is off. */
   experimentalProviders?: Partial<Record<ExperimentalProvider, true>>;
+  /**
+   * Temporary workaround (on by default): retry transient upstream 404
+   * ("Requested entity was not found.") on Antigravity streamGenerateContent.
+   * Remove once upstream stops returning them.
+   */
+  retryAntigravityNotFound?: false;
 }
 
 export function ensurePrivateDir(path: string): void {
@@ -93,7 +99,7 @@ export class StateStore {
   /** Owner-adjustable router settings; the router reads them per request, so they are cached. */
   loadSettings(fresh = false): RouterSettings {
     if (this.settingsCache && !fresh) return this.settingsCache;
-    const raw = readJsonFile<{ version?: number; requestCompression?: Record<string, unknown>; limitResets?: unknown; showFableQuota?: unknown; experimentalProviders?: Record<string, unknown> }>(this.settingsPath, {});
+    const raw = readJsonFile<{ version?: number; requestCompression?: Record<string, unknown>; limitResets?: unknown; showFableQuota?: unknown; experimentalProviders?: Record<string, unknown>; retryAntigravityNotFound?: unknown }>(this.settingsPath, {});
     const compression: RouterSettings["requestCompression"] = {};
     for (const [provider, value] of Object.entries(raw.requestCompression ?? {})) {
       if ((provider === "claude" || provider === "codex") && typeof value === "string" && (COMPRESSION_CHOICES[provider] as readonly string[]).includes(value)) compression[provider] = value as RequestCompression;
@@ -102,6 +108,7 @@ export class StateStore {
     for (const provider of EXPERIMENTAL_PROVIDERS) if (raw.experimentalProviders?.[provider] === true) experimental[provider] = true;
     return this.settingsCache = { requestCompression: compression, ...(raw.limitResets === true ? { limitResets: true } : {}),
       ...(raw.showFableQuota === false ? { showFableQuota: false } : {}),
+      ...(raw.retryAntigravityNotFound === false ? { retryAntigravityNotFound: false } : {}),
       ...(Object.keys(experimental).length ? { experimentalProviders: experimental } : {}) };
   }
   /**

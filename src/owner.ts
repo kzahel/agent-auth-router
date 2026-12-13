@@ -430,6 +430,17 @@ export class OwnerService {
       }
       return { providers: Object.fromEntries(EXPERIMENTAL_PROVIDERS.map(p => [p, this.store.providerEnabled(p)])) };
     }
+    if (operation === "settings/retry-antigravity-not-found") {
+      // Temporary workaround, on by default; remove once Antigravity stops returning transient NOT_FOUND 404s.
+      const { retryAntigravityNotFound, ...rest } = this.store.loadSettings();
+      if (body.enabled !== undefined) {
+        if (typeof body.enabled !== "boolean") throw new ControlError(400, "enabled must be true or false");
+        if ((retryAntigravityNotFound !== false) !== body.enabled) {
+          this.store.saveSettings(body.enabled ? rest : { ...rest, retryAntigravityNotFound: false });
+        }
+      }
+      return { enabled: this.store.loadSettings().retryAntigravityNotFound !== false };
+    }
     // retentionDays null keeps history forever.
     const retention = () => ({ stored: this.metrics().historyStored(), retentionDays: this.metrics().retentionDays(), maxRetentionDays: MAX_RETENTION_DAYS });
     if (operation === "history/settings") return retention();

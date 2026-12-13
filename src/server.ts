@@ -31,6 +31,11 @@ export interface RouterDeps {
   requestCompression?: (provider: Provider) => RequestCompression;
   /** False while an experimental provider is off; its route then refuses authenticated requests. Absent means on. */
   providerEnabled?: (provider: Provider) => boolean;
+  /**
+   * Temporary workaround: retry transient upstream 404 ("Requested entity was not found.")
+   * on Antigravity streamGenerateContent. Absent means on.
+   */
+  retryAntigravityNotFound?: () => boolean;
   /** The pool member for a pool-backed client's request; rejects with a `status`. */
   sessionAccount?: (input: { client: GatewayClientRecord; provider: Provider; poolId: string; sessionId: string | undefined; model: () => string | undefined; requireModel?: boolean; signal?: AbortSignal }) => Promise<string>;
   /** Synchronous lookup of an existing valid session pin for a pool-backed client. */
@@ -65,6 +70,10 @@ export interface RouterServer {
 }
 
 const MAX_RELAYED_ERROR_BYTES = 64 * 1024;
+// Temporary workaround for transient upstream 404 ("Requested entity was not found.")
+// on Antigravity streamGenerateContent. Remove once upstream stops returning them.
+const ANTIGRAVITY_NOT_FOUND_MAX_RETRIES = 2;
+const ANTIGRAVITY_NOT_FOUND_RETRY_DELAYS_MS = [150, 300] as const;
 
 class HttpError extends Error {
   readonly status: number;
@@ -464,32 +473,71 @@ export function createRouter(deps: RouterDeps): RouterServer {
       assertEnabled();
       let credential = await coordinator.credential();
       assertEnabled();
-      let attempt = await forward(adapter, route, origins.get(provider)!, credential, req, url.search, outgoing, res, meta, observed, cyberAccess);
-      if (attempt.kind === "unauthorized") {
-        // Rejected before generation: one coordinated recovery, one retry.
-        const recovered = clientGone() ? undefined : await coordinator.recoverFromUnauthorized(credential);
-        if (recovered && clientGone()) return;
-        if (recovered) {
-          assertEnabled();
-          meta.retried = 1;
-          credential = recovered;
-          attempt = await forward(adapter, route, origins.get(provider)!, credential, req, url.search, outgoing, res, meta, observed, cyberAccess);
-        }
-        if (attempt.kind === "unauthorized") {
-          if (!clientGone()) {
-            // Preserve a transient renewal failure ("unavailable") rather than
-            // falsely escalating it to login_required.
-            if (recovered || coordinator.status().state !== "unavailable") {
-              coordinator.markRejected("upstream rejected the account credential", credential);
-            }
-            if (typeof meta.account === "string") {
-              deps.onProviderResponse?.(meta.account, 401, typeof attempt.headers["retry-after"] === "string" ? attempt.headers["retry-after"] : undefined, attempt.headers, String(meta.requestId));
-            }
+      const retryNotFound = antigravityInference && deps.retryAntigravityNotFound?.() !== false;
+      let recoveredAuth = false;
+      let recoveredFromUnauthorized = false;
+      let notFoundRetries = 0;
+      let freshConnection = false;
+      let attempt: Attempt;
+      while (true) {
+        attempt = await forward(adapter, route, origins.get(provider)!, credential, req, url.search, outgoing, res, meta, observed, cyberAccess, {
+          bufferNotFound: retryNotFound && notFoundRetries < ANTIGRAVITY_NOT_FOUND_MAX_RETRIES,
+          freshConnection,
+        });
+        if (attempt.kind === "unauthorized" && !recoveredAuth) {
+          recoveredAuth = true;
+          // Rejected before generation: one coordinated recovery, one retry.
+          const recovered = clientGone() ? undefined : await coordinator.recoverFromUnauthorized(credential);
+          if (recovered && clientGone()) return;
+          if (recovered) {
+            assertEnabled();
+            meta.retried = 1;
+            credential = recovered;
+            recoveredFromUnauthorized = true;
+            continue;
           }
-          meta.upstreamStatus = 401;
+          break;
+        }
+        if (attempt.kind === "not_found" && notFoundRetries < ANTIGRAVITY_NOT_FOUND_MAX_RETRIES) {
+          const transient = !clientGone() && await isTransientAntigravityNotFound(attempt.headers, attempt.body);
+          if (!transient) break;
+          const delayMs = ANTIGRAVITY_NOT_FOUND_RETRY_DELAYS_MS[notFoundRetries] ?? 300;
+          if (delayMs > 0) await delayUntilClientClose(delayMs, res);
+          if (clientGone()) return;
+          assertEnabled();
+          notFoundRetries++;
+          meta.notFoundRetries = notFoundRetries;
+          freshConnection = true;
+          continue;
+        }
+        break;
+      }
+      if (attempt.kind === "unauthorized") {
+        if (!clientGone()) {
+          // Preserve a transient renewal failure ("unavailable") rather than
+          // falsely escalating it to login_required.
+          if (recoveredFromUnauthorized || coordinator.status().state !== "unavailable") {
+            coordinator.markRejected("upstream rejected the account credential", credential);
+          }
+          if (typeof meta.account === "string") {
+            deps.onProviderResponse?.(meta.account, 401, typeof attempt.headers["retry-after"] === "string" ? attempt.headers["retry-after"] : undefined, attempt.headers, String(meta.requestId));
+          }
+        }
+        meta.upstreamStatus = 401;
+        const headers = relayableResponseHeaders(attempt.headers);
+        delete headers["content-length"];
+        res.writeHead(401, headers);
+        observed?.bytesDown(attempt.body.length);
+        res.end(attempt.body);
+      } else if (attempt.kind === "not_found") {
+        if (!clientGone()) {
+          if (typeof meta.account === "string") {
+            deps.onProviderResponse?.(meta.account, 404, typeof attempt.headers["retry-after"] === "string" ? attempt.headers["retry-after"] : undefined, attempt.headers, String(meta.requestId));
+          }
+          meta.upstreamStatus = 404;
           const headers = relayableResponseHeaders(attempt.headers);
           delete headers["content-length"];
-          res.writeHead(401, headers);
+          res.writeHead(404, headers);
           observed?.bytesDown(attempt.body.length);
           res.end(attempt.body);
         }
@@ -581,7 +629,8 @@ export function createRouter(deps: RouterDeps): RouterServer {
   type Attempt =
     | { kind: "relayed" }
     | { kind: "abandoned" }
-    | { kind: "unauthorized"; headers: http.IncomingHttpHeaders; body: Buffer };
+    | { kind: "unauthorized"; headers: http.IncomingHttpHeaders; body: Buffer }
+    | { kind: "not_found"; headers: http.IncomingHttpHeaders; body: Buffer };
 
   function forward(
     adapter: ProviderAdapter,
@@ -595,6 +644,7 @@ export function createRouter(deps: RouterDeps): RouterServer {
     meta: Record<string, string | number | undefined>,
     observed?: RequestHandle,
     cyberAccess?: { model: string; program: string },
+    options?: { bufferNotFound?: boolean; freshConnection?: boolean },
   ): Promise<Attempt> {
     if (res.destroyed) return Promise.resolve({ kind: "abandoned" });
     const headers: OutgoingHttpHeaders = {};
@@ -623,6 +673,7 @@ export function createRouter(deps: RouterDeps): RouterServer {
         method: route.method,
         path: route.upstreamPath + query,
         headers,
+        ...(options?.freshConnection ? { agent: false } : {}),
         // Fixed origin, no redirect following: Node's client never follows.
       });
       const headerTimer = setTimeout(() => {
@@ -643,7 +694,8 @@ export function createRouter(deps: RouterDeps): RouterServer {
         if (cyberAccess && typeof meta.account === "string") {
           deps.onCyberAccessResponse?.({ accountId: meta.account, ...cyberAccess, status, requestId: String(meta.requestId) });
         }
-        if (status !== 401 && typeof meta.account === "string") {
+        const bufferNotFound = status === 404 && options?.bufferNotFound === true;
+        if (status !== 401 && !bufferNotFound && typeof meta.account === "string") {
           deps.onProviderResponse?.(meta.account, status, typeof upstreamRes.headers["retry-after"] === "string" ? upstreamRes.headers["retry-after"] : undefined, upstreamRes.headers, String(meta.requestId));
         }
         if (res.destroyed) {
@@ -661,6 +713,21 @@ export function createRouter(deps: RouterDeps): RouterServer {
             (error) => done(() => {
               if (!res.destroyed && typeof meta.account === "string") {
                 deps.onProviderResponse?.(meta.account, 401, typeof upstreamRes.headers["retry-after"] === "string" ? upstreamRes.headers["retry-after"] : undefined, upstreamRes.headers, String(meta.requestId));
+              }
+              reject(error);
+            }),
+          );
+          return;
+        }
+        if (bufferNotFound) {
+          collectBounded(upstreamRes, MAX_RELAYED_ERROR_BYTES).then(
+            (errorBody) => done(() => {
+              res.off("close", onClientClose);
+              resolve({ kind: "not_found", headers: upstreamRes.headers, body: errorBody });
+            }),
+            (error) => done(() => {
+              if (!res.destroyed && typeof meta.account === "string") {
+                deps.onProviderResponse?.(meta.account, 404, typeof upstreamRes.headers["retry-after"] === "string" ? upstreamRes.headers["retry-after"] : undefined, upstreamRes.headers, String(meta.requestId));
               }
               reject(error);
             }),
@@ -729,5 +796,34 @@ function collectBounded(stream: IncomingMessage, max: number): Promise<Buffer> {
     });
     stream.on("end", () => resolve(Buffer.concat(chunks)));
     stream.on("error", reject);
+  });
+}
+
+async function isTransientAntigravityNotFound(headers: http.IncomingHttpHeaders, body: Buffer): Promise<boolean> {
+  const encoding = contentEncoding(headers);
+  const decoded = encoding ? await decodeForInspection(body, encoding, MAX_RELAYED_ERROR_BYTES) : body;
+  if (!decoded) return false;
+  try {
+    const parsed = JSON.parse(decoded.toString("utf8")) as unknown;
+    const entry = Array.isArray(parsed) ? (parsed.length === 1 ? parsed[0] : undefined) : parsed;
+    const err = entry && typeof entry === "object" ? (entry as { error?: unknown }).error : undefined;
+    if (!err || typeof err !== "object") return false;
+    const { code, status, message } = err as { code?: unknown; status?: unknown; message?: unknown };
+    return status === "NOT_FOUND" && message === "Requested entity was not found." && (code === undefined || code === 404);
+  } catch {
+    return false;
+  }
+}
+
+function delayUntilClientClose(ms: number, res: ServerResponse): Promise<void> {
+  if (res.destroyed || res.closed) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      res.off("close", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    res.once("close", finish);
   });
 }
