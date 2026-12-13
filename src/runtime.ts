@@ -81,6 +81,8 @@ export async function startRouter(store: StateStore, quotaOptions: QuotaReadOpti
       publicListener?.server.closeAllConnections();
       cancelling ??= lifecycle.cancelProcesses?.() ?? Promise.resolve();
     }
+    // No new quota probes while streams drain; the restart or stop may already be under way.
+    control?.owner.quiesce();
     return closing ??= (async () => {
       // Stop admission synchronously before waiting for accepted streams.
       const stopped = new Promise<void>(resolve => { router.server.close(() => resolve()); router.server.closeIdleConnections(); });

@@ -167,9 +167,13 @@ export class OwnerService {
   /** Accounts waiting for a display probe, each with the age that makes it due. */
   private readonly displayQueue = new Map<string, { staleMs: number; settled: () => void }>();
   private displayWorkers = 0;
-  /** Accounts whose quota an owner-started probe is reading now. */
-  private readonly displayChecking = new Set<string>();
+  /** Owner-started probes per account, waiting for a read slot or reading now. */
+  private readonly checking = new Map<string, number>();
+  /** When each account's last post-rejection read began, and accounts with one pending. */
   private readonly rejectionProbes = new Map<string, number>();
+  private readonly rejectionPending = new Set<string>();
+  /** Set once the router is stopping or restarting: no new probes start. */
+  private closing = false;
   private readonly terminals = new Map<string, TerminalLogin>();
   private readonly logins = new Map<
     string,
@@ -799,6 +803,7 @@ export class OwnerService {
         throw new ControlError(409, "router identity changed");
       if (operation === "stop" && this.busy(true))
         throw new ControlError(409, "router busy; finish requests and logins before stopping");
+      this.quiesce();
       this.lifecycle.stop(operation === "shutdown");
       return { stopping: true };
     }
@@ -824,7 +829,7 @@ export class OwnerService {
         if (this.credentialWork()) throw new ControlError(409, "a renewal or sign-in is running; try again when it finishes");
         restart.note("restarting now; open requests are cut off");
         // Reply first; the caller waits for the new router to answer.
-        setImmediate(() => restart.now(true));
+        setImmediate(() => { this.quiesce(); restart.now(true); });
         return { restarting: true, pid: process.pid };
       }
       const quiet = body.quietSeconds;
@@ -833,19 +838,25 @@ export class OwnerService {
         : (() => { throw new ControlError(400, "quietSeconds must be a whole number from 1 to 600"); })();
       clearInterval(this.restartTimer);
       // Idle means nothing at all in flight, including this caller once it returns.
-      let quietSince: number | undefined;
-      this.restartTimer = setInterval(() => {
-        const now = Date.now();
-        if (this.busy(false)) { quietSince = undefined; return; }
-        quietSince ??= now;
-        if (now - quietSince < quietMs) return;
-        clearInterval(this.restartTimer); this.restartTimer = undefined;
-        this.checkRestart(restart).then(() => {
-          restart.note("idle; restarting");
-          restart.now(false);
-        }, (error: unknown) => restart.note(`restart abandoned: ${error instanceof Error ? error.message : String(error)}`));
-      }, RESTART_POLL_MS);
-      this.restartTimer.unref();
+      const arm = () => {
+        let quietSince: number | undefined;
+        this.restartTimer = setInterval(() => {
+          const now = Date.now();
+          if (this.busy(false)) { quietSince = undefined; return; }
+          quietSince ??= now;
+          if (now - quietSince < quietMs) return;
+          clearInterval(this.restartTimer); this.restartTimer = undefined;
+          this.checkRestart(restart).then(() => {
+            // Work that began during the check (a request, a quota probe) is not cut off.
+            if (this.busy(false)) { restart.note("work started during the restart check; waiting again"); arm(); return; }
+            restart.note("idle; restarting");
+            this.quiesce();
+            restart.now(false);
+          }, (error: unknown) => restart.note(`restart abandoned: ${error instanceof Error ? error.message : String(error)}`));
+        }, RESTART_POLL_MS);
+        this.restartTimer.unref();
+      };
+      arm();
       restart.note(`restart requested; waiting for ${quietMs / 1000} idle seconds`);
       return { pending: true, quietSeconds: quietMs / 1000 };
     }
@@ -862,10 +873,11 @@ export class OwnerService {
    * probe finishes. Routing never waits on this; admission refreshes what it needs itself.
    */
   refreshStaleQuota(settled: () => void, options: StaleQuotaOptions = {}): void {
+    if (this.closing) return;
     const staleMs = Math.max(options.staleMs ?? DISPLAY_QUOTA_STALE_MS, MANUAL_QUOTA_STALE_MS);
     for (const account of this.enabledAccounts()) {
       const id = account.id, queued = this.displayQueue.get(id);
-      if (this.displayChecking.has(id) || !this.quotaStale(id, staleMs)) continue;
+      if (this.checking.has(id) || !this.quotaStale(id, staleMs)) continue;
       if (!queued || staleMs < queued.staleMs) this.displayQueue.set(id, { staleMs, settled });
     }
     // Each worker takes its first account before the next one starts.
@@ -874,13 +886,14 @@ export class OwnerService {
       void this.displayWorker().finally(() => { this.displayWorkers--; });
     }
   }
+  /** Takes accounts from the queue; a read waits for a free slot rather than being dropped. */
   private async displayWorker(): Promise<void> {
     for (let next = this.takeDisplay(); next; next = this.takeDisplay()) {
       const [id, { staleMs, settled }] = next;
-      if (this.displayChecking.has(id) || !this.enabledAccounts().some(a => a.id === id) || !this.quotaStale(id, staleMs)) continue;
-      this.displayChecking.add(id);
-      try { await this.evidence.refreshQuota(id).catch(() => undefined); }
-      finally { this.displayChecking.delete(id); }
+      if (this.closing || this.checking.has(id) || !this.enabled(id) || !this.quotaStale(id, staleMs)) continue;
+      this.check(id, 1);
+      try { await this.evidence.refreshQuota(id, { allowed: () => !this.closing && this.enabled(id) }).catch(() => undefined); }
+      finally { this.check(id, -1); }
       settled();
     }
   }
@@ -890,29 +903,46 @@ export class OwnerService {
     this.displayQueue.delete(next.value[0]);
     return next.value;
   }
+  private check(id: string, delta: 1 | -1): void {
+    const count = (this.checking.get(id) ?? 0) + delta;
+    if (count > 0) this.checking.set(id, count); else this.checking.delete(id);
+  }
   /**
    * After a provider refuses a request with 429, reread the account's quota so a
    * provider that sends no quota headers (Antigravity) shows it used up and
-   * when it resets. At most once per REJECTION_QUOTA_PROBE_MS per account;
-   * never for a disabled or retired account. Nothing waits on it.
+   * when it resets. The read waits for a free slot, and for any read that began
+   * before the rejection, then reads afresh. Only such a read uses the account's
+   * once-per-REJECTION_QUOTA_PROBE_MS allowance; one pending at a time per
+   * account. Never for a disabled or retired account. Nothing waits on it.
    */
   probeAfterRejection(id: string, settled: () => void): void {
+    if (this.closing || this.rejectionPending.has(id)) return;
     const now = Date.now(), last = this.rejectionProbes.get(id);
     if (last !== undefined && now >= last && now - last < REJECTION_QUOTA_PROBE_MS) return;
     const account = this.enabledAccounts().find(a => a.id === id);
     if (!account || !this.store.providerEnabled(account.provider)) return;
-    this.rejectionProbes.set(id, now);
-    // An account another probe is reading joins that read.
-    const joined = this.displayChecking.has(id);
-    this.displayChecking.add(id);
-    void this.evidence.refreshQuota(id, { afterRejection: true }).catch(() => undefined).finally(() => {
-      if (!joined) this.displayChecking.delete(id);
+    this.rejectionPending.add(id);
+    this.check(id, 1);
+    void this.evidence.refreshQuota(id, {
+      afterRejection: true,
+      allowed: () => !this.closing && this.enabled(id),
+      onRead: () => this.rejectionProbes.set(id, Date.now()),
+    }).catch(() => undefined).finally(() => {
+      this.rejectionPending.delete(id);
+      this.check(id, -1);
       settled();
     });
   }
   private enabledAccounts(): AccountConfig[] { return this.store.loadAccounts().filter(a => a.enabled !== false && !a.retired); }
-  /** The accounts owner-started probes are reading now. */
-  quotaChecking(): string[] { return [...this.displayChecking]; }
+  private enabled(id: string): boolean { return this.enabledAccounts().some(a => a.id === id); }
+  /** The accounts owner-started probes are waiting on or reading now. */
+  quotaChecking(): string[] { return [...this.checking.keys()]; }
+  /** Stopping or restarting: drop queued probes and start no new ones. The router
+   * calls it first thing on close, before draining streams. */
+  quiesce(): void {
+    this.closing = true;
+    this.displayQueue.clear();
+  }
   private quotaStale(id: string, staleMs: number): boolean {
     const o = this.evidence.get(id), now = Date.now();
     const attempted = Date.parse(o.attemptedAt ?? "") || 0;
@@ -925,9 +955,10 @@ export class OwnerService {
       return reset <= now && reset > (w.bucket === CLAUDE_FABLE_WEEKLY_BUCKET ? fableAt : last);
     });
   }
-  /** Requests, usage and catalog reads, renewals, sign-ins and terminal logins. */
+  /** Requests, usage and catalog reads, owner quota probes, renewals, sign-ins and terminal logins. */
   private busy(excludingCaller: boolean): boolean {
-    return !!this.lifecycle.active() || !!this.lifecycle.busy?.(excludingCaller) || this.credentialWork();
+    return !!this.lifecycle.active() || !!this.lifecycle.busy?.(excludingCaller) || this.credentialWork() ||
+      this.checking.size > 0 || this.displayQueue.size > 0;
   }
   /** Renewals, profile probes, sign-ins and terminal logins: work an immediate restart must not cut off. */
   private credentialWork(): boolean {
@@ -941,6 +972,7 @@ export class OwnerService {
     catch (error) { throw new ControlError(409, `restart refused; the current code does not load: ${error instanceof Error ? error.message : String(error)}`); }
   }
   async close(): Promise<void> {
+    this.quiesce();
     clearInterval(this.restartTimer); this.restartTimer = undefined;
     for (const login of this.logins.values()) login.process.terminate();
     await Promise.all([...this.logins.values()].map((l) => l.process.done));

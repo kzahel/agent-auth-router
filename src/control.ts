@@ -1049,6 +1049,7 @@ export async function startControl(store: StateStore, origin: string, coordinato
   const publicHandler = (publicOrigin: string) => (req: http.IncomingMessage, res: http.ServerResponse) => handle(req, res, { kind: "public", origin: publicOrigin });
   return { registry, evidence, socketPath, hub, owner, metrics, publicHandler, close: () => closing ??= (async () => {
     stopping = true;
+    owner.quiesce();
     hub?.close();
     await appSocket?.close();
     server.closeAllConnections();

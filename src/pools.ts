@@ -434,13 +434,23 @@ export function eligibility(provider: Provider, enabled: boolean, model: string 
 }
 
 interface BurnSample { at: number; used: number; resetsAt: number }
+interface Job { observation: Promise<Observation>; read: Promise<QuotaRead>; ticket: number }
+export interface QuotaRefreshOptions {
+  afterRejection?: boolean;
+  /** Asked just before a read starts; false answers from the last observation. */
+  allowed?: () => boolean;
+  onRead?: () => void;
+}
+/** An ended login blocks for a minute, never shortening a longer cooldown already set (a 429's Retry-After). */
+const loginCooldown = (existing: string | undefined): string =>
+  new Date(Math.max(Date.now() + 60_000, Date.parse(existing ?? "") || 0)).toISOString();
 /** Bounded, demand-owned observations; no timers, persistence or background work. */
 export class PoolEvidence {
   /** Called when an account's quota observation changes. `observed` holds only
    * the windows this read reported; the observation carries merged state. */
   onQuota?: (id: string, observation: Observation, observed: QuotaObserved) => void;
   private readonly generations = new Map<string, number>();
-  invalidate(id: string): void { this.generations.set(id, (this.generations.get(id) ?? 0) + 1); this.values.delete(id); this.retryAt.delete(id); this.cliRetryAt.delete(id); this.discoveryRetryAt.delete(id); this.samples.delete(id); }
+  invalidate(id: string): void { this.generations.set(id, (this.generations.get(id) ?? 0) + 1); this.values.delete(id); this.retryAt.delete(id); this.quotaFreshUntil.delete(id); this.quotaRetryAt.delete(id); this.cliRetryAt.delete(id); this.discoveryRetryAt.delete(id); this.samples.delete(id); }
   /** Recent short-window use per account and bucket, memory-only and bounded by BURN_LOOKBACK_MS. */
   private readonly samples = new Map<string, Map<string, BurnSample[]>>();
   private sample(id: string, windows: QuotaWindow[], at: number): void {
@@ -468,11 +478,30 @@ export class PoolEvidence {
     return rates;
   }
   private readonly values = new Map<string, Observation>();
-  private readonly jobs = new Map<string, Promise<Observation>>();
-  /** Quota-only reads (refreshQuota); they share the four-read limit with `jobs`. */
-  private readonly quotaJobs = new Map<string, Promise<Observation>>();
-  active(): number { return this.jobs.size + this.quotaJobs.size; }
+  /** Full refreshes (catalog and quota) and quota-only reads under way, by account.
+   * `ticket` orders when each quota read began; a full refresh that joined a
+   * quota-only read carries that read's ticket. */
+  private readonly jobs = new Map<string, Job>();
+  private readonly quotaJobs = new Map<string, Job>();
+  private tickets = 0;
+  /** Accounts with a read under way; at most four, however many reads each has. */
+  active(): number { return new Set([...this.jobs.keys(), ...this.quotaJobs.keys()]).size; }
+  private holds(id: string): boolean { return this.jobs.has(id) || this.quotaJobs.has(id); }
+  /** Resolves when any read under way settles. */
+  private anySettled(): Promise<unknown> {
+    return Promise.race([...this.jobs.values(), ...this.quotaJobs.values()].map(job => job.observation.catch(() => undefined)));
+  }
+  /** Full refresh backoff: a refresh within it answers from the last observation. */
   private readonly retryAt = new Map<string, number>();
+  /** A quota-only read within a second of a successful quota read answers from it. */
+  private readonly quotaFreshUntil = new Map<string, number>();
+  /** Set only by a failed quota read (its Retry-After, at least 5 s); a successful one clears it. */
+  private readonly quotaRetryAt = new Map<string, number>();
+  private noteQuotaRead(id: string, ok: boolean, retryAfterSeconds: number | undefined): void {
+    const now = Date.now();
+    if (ok) { this.quotaFreshUntil.set(id, now + 1000); this.quotaRetryAt.delete(id); }
+    else this.quotaRetryAt.set(id, now + Math.max(5, Math.min(retryAfterSeconds ?? 5, 3600)) * 1000);
+  }
   private readonly catalog: (id: string) => Promise<CatalogModel[]>;
   private readonly quota: (id: string) => Promise<QuotaRead>;
   private readonly credentialVersion: ((id: string) => string | undefined) | undefined;
@@ -541,8 +570,8 @@ export class PoolEvidence {
       for (let id = queue.shift(); id; id = queue.shift()) {
         signal.throwIfAborted();
         if (!allowed(id) || !this.needsRefresh(provider, model, id, Date.now(), credits, sessionSize)) continue;
-        while (!this.jobs.has(id) && this.active() >= 4) {
-          await wait(Promise.race([...this.jobs.values(), ...this.quotaJobs.values()].map(job => job.catch(() => undefined))));
+        while (!this.holds(id) && this.active() >= 4) {
+          await wait(this.anySettled());
           signal.throwIfAborted();
         }
         if (allowed(id) && this.needsRefresh(provider, model, id, Date.now(), credits, sessionSize)) await wait(this.refresh(id).catch(() => undefined));
@@ -612,13 +641,16 @@ export class PoolEvidence {
   }
   refresh(id: string): Promise<Observation> {
     const pending = this.jobs.get(id);
-    if (pending) return pending;
-    if (this.active() >= 4) return Promise.reject(new Error("quota refresh busy"));
+    if (pending) return pending.observation;
+    if (!this.holds(id) && this.active() >= 4) return Promise.reject(new Error("quota refresh busy"));
     if ((this.retryAt.get(id) ?? 0) > Date.now()) return Promise.resolve(this.get(id));
     const before = this.get(id), generation = this.generations.get(id);
+    // A quota-only read under way answers for the quota half; it records its own result.
+    const shared = this.quotaJobs.get(id);
+    const read = shared?.read ?? this.quota(id);
     const job = (async () => {
       let quotaVersion: string | undefined;
-      const quotaRead = this.quota(id).then(
+      const quotaRead = read.then(
         value => { quotaVersion = this.credentialVersion?.(id); return value; },
         error => { quotaVersion = this.credentialVersion?.(id); throw error; },
       );
@@ -651,63 +683,81 @@ export class PoolEvidence {
         catalogAt: catalog.status === "fulfilled" && !quotaLoginEnded ? attemptedAt : null,
         attemptedAt, error,
         ...(cliModels ? { cliModels, cliModelsAt: attemptedAt } : previous.cliModels ? { cliModels: previous.cliModels, cliModelsAt: previous.cliModelsAt! } : {}),
-        ...(quotaLoginEnded ? { blocked: "auth-unavailable" as const, cooldownUntil: new Date(Date.now() + 60_000).toISOString() }
+        ...(quotaLoginEnded ? { blocked: "auth-unavailable" as const, cooldownUntil: loginCooldown(previous.cooldownUntil) }
           : previous.blocked && (previous !== before || error || Date.parse(previous.cooldownUntil!) > Date.now()) ? { blocked: previous.blocked, cooldownUntil: previous.cooldownUntil } : {}),
       };
       this.values.set(id, result);
       const probeMeta = quota.status === "fulfilled" ? quota.value.probeMeta : undefined;
-      if (snapshot) { this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, result, { source: "probe", windows: snapshot.windows, ...(probeMeta ? { meta: probeMeta } : {}) }); }
+      // A shared read was sampled and reported by the quota-only read that made it.
+      if (snapshot && !shared) { this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, result, { source: "probe", windows: snapshot.windows, ...(probeMeta ? { meta: probeMeta } : {}) }); }
       const retry = quota.status === "fulfilled" ? quota.value.retryAfterSeconds : undefined;
+      this.noteQuotaRead(id, !!snapshot, retry);
       this.retryAt.set(id, Date.now() + (error ? Math.max(5, Math.min(retry ?? 5, 3600)) * 1000 : 1000));
       return result;
     })().finally(() => this.jobs.delete(id));
-    this.jobs.set(id, job);
+    this.jobs.set(id, { observation: job, read, ticket: shared?.ticket ?? ++this.tickets });
     return job;
   }
   /**
    * A quota read alone, for display and after a rejection: no catalog read, so
    * Antigravity starts no `agy acp` process. Models and the catalog time are
-   * kept, and so is a catalog error, which only a catalog read can clear. A
-   * full refresh under way answers for it; it shares refresh's limit of four reads.
-   * `afterRejection` reads even within a second of a successful read, which a
-   * rejection has just contradicted; a failed read's backoff still holds.
+   * kept, and so is a catalog error, which only a catalog read can clear. A read
+   * under way for the account answers for it. It waits for one of the four read
+   * slots rather than failing, and `allowed` is asked again once one is free.
+   * A failed quota read's backoff always holds. `afterRejection` also reads within
+   * a second of a successful read, and does not join a read that began before
+   * the call: a rejection has just contradicted both. `onRead` runs when a read
+   * that began after the call answers it.
    */
-  refreshQuota(id: string, options: { afterRejection?: boolean } = {}): Promise<Observation> {
-    const pending = this.jobs.get(id) ?? this.quotaJobs.get(id);
-    if (pending) return pending;
-    if (this.active() >= 4) return Promise.reject(new Error("quota refresh busy"));
-    const backoff = !options.afterRejection || quotaRefreshFailed(this.get(id).error);
-    if (backoff && (this.retryAt.get(id) ?? 0) > Date.now()) return Promise.resolve(this.get(id));
+  async refreshQuota(id: string, options: QuotaRefreshOptions = {}): Promise<Observation> {
+    const after = this.tickets;
+    for (;;) {
+      const pending = this.jobs.get(id) ?? this.quotaJobs.get(id);
+      if (pending && (!options.afterRejection || pending.ticket > after)) {
+        if (pending.ticket > after) options.onRead?.();
+        return pending.observation;
+      }
+      if (pending) { await pending.observation.catch(() => undefined); continue; }
+      if (this.active() >= 4) { await this.anySettled(); continue; }
+      if (options.allowed && !options.allowed()) return this.get(id);
+      const now = Date.now();
+      if ((this.quotaRetryAt.get(id) ?? 0) > now || (!options.afterRejection && (this.quotaFreshUntil.get(id) ?? 0) > now)) return this.get(id);
+      options.onRead?.();
+      return this.startQuota(id);
+    }
+  }
+  private startQuota(id: string): Promise<Observation> {
     const before = this.get(id), generation = this.generations.get(id);
+    const read = this.quota(id);
     const job = (async () => {
-      const [quota] = await Promise.allSettled([this.quota(id)]);
+      const [quota] = await Promise.allSettled([read]);
       if (generation !== this.generations.get(id)) return this.get(id);
       const { blocked, cooldownUntil, ...previous } = this.get(id), attemptedAt = new Date(Date.now()).toISOString();
       const snapshot = quota.status === "fulfilled" && quota.value.status === "ok" ? snapshotOf(quota.value) : null;
-      const read = quota.status === "fulfilled" ? quota.value : undefined;
-      const loginEnded = read?.loginRequired === true;
+      const value = quota.status === "fulfilled" ? quota.value : undefined;
+      const loginEnded = value?.loginRequired === true;
       // A quota read that worked proves the login, so it also clears a login error.
       const own = (e: string | null) => quotaRefreshFailed(e) || e === LOGIN_ENDED;
       const error = loginEnded ? LOGIN_ENDED
         : snapshot ? (own(previous.error) ? null : previous.error)
         : previous.error && !own(previous.error) ? previous.error
-        : read?.error ? `${QUOTA_REFRESH_UNAVAILABLE}: ${read.error}` : QUOTA_REFRESH_UNAVAILABLE;
+        : value?.error ? `${QUOTA_REFRESH_UNAVAILABLE}: ${value.error}` : QUOTA_REFRESH_UNAVAILABLE;
       const claudeUsageObservedAt = snapshot?.provider === "claude" ? snapshot.observedAt : previous.claudeUsageObservedAt;
       const result: Observation = { ...previous,
         quota: snapshot ? { ...snapshot, source: "probe" } : previous.quota,
         ...(claudeUsageObservedAt ? { claudeUsageObservedAt } : {}),
         catalogAt: loginEnded ? null : previous.catalogAt,
         attemptedAt, error,
-        ...(read?.cliModels ? { cliModels: read.cliModels, cliModelsAt: attemptedAt } : {}),
-        ...(loginEnded ? { blocked: "auth-unavailable" as const, cooldownUntil: new Date(Date.now() + 60_000).toISOString() }
+        ...(value?.cliModels ? { cliModels: value.cliModels, cliModelsAt: attemptedAt } : {}),
+        ...(loginEnded ? { blocked: "auth-unavailable" as const, cooldownUntil: loginCooldown(cooldownUntil) }
           : blocked && (this.get(id) !== before || error || Date.parse(cooldownUntil!) > Date.now()) ? { blocked, cooldownUntil: cooldownUntil! } : {}),
       };
       this.values.set(id, result);
-      if (snapshot) { this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, result, { source: "probe", windows: snapshot.windows, ...(read?.probeMeta ? { meta: read.probeMeta } : {}) }); }
-      this.retryAt.set(id, Date.now() + (snapshot ? 1000 : Math.max(5, Math.min(read?.retryAfterSeconds ?? 5, 3600)) * 1000));
+      if (snapshot) { this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, result, { source: "probe", windows: snapshot.windows, ...(value?.probeMeta ? { meta: value.probeMeta } : {}) }); }
+      this.noteQuotaRead(id, !!snapshot, value?.retryAfterSeconds);
       return result;
     })().finally(() => this.quotaJobs.delete(id));
-    this.quotaJobs.set(id, job);
+    this.quotaJobs.set(id, { observation: job, read, ticket: ++this.tickets });
     return job;
   }
 }

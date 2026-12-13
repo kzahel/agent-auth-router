@@ -396,12 +396,19 @@ provider CLI's quota read alone, never the catalog, so Antigravity starts no
 - **The Refresh button** (`accounts/refresh-quotas`, owner only) rereads
   readings older than 10 seconds.
 - **A 429** from the provider rereads that account's quota in the background,
-  at most once a minute per account, so a provider without quota headers
-  (Antigravity) shows the window used up and its reset.
+  so a provider without quota headers (Antigravity) shows the window used up
+  and its reset. A read that began before the 429 cannot answer for it; only a
+  read that actually runs uses the account's once-a-minute allowance, and a
+  failed quota read's Retry-After still holds.
 
-Up to four accounts are read at once, sharing the router's limit of four reads
-with admission; each row updates as its read finishes, and reads "checking…"
-until then. Proxied responses' rate-limit headers also count as readings.
+Up to four accounts are read at once, sharing the router's limit of four
+accounts with admission. A probe waits for a free slot rather than being
+dropped; each row reads "checking…" until its read finishes. An admission
+refresh that finds a quota-only read under way for the same account reuses it
+and adds the catalog read. Proxied responses' rate-limit headers also count as
+readings. Stopping or restarting the router drops queued probes and starts no
+new ones, and an idle restart waits again if a probe or request begins while it
+checks the new code.
 
 ## Verification
 

@@ -49,13 +49,14 @@ export function DashboardTab({ visible: selected, onAddAccount }: { visible: boo
   const [quotaKeys, setQuotaKeys] = useState<string[]>([]);
   const [quotaSampleKeys, setQuotaSampleKeys] = useState<string[]>([]);
   const showFableQuota = overview?.showFableQuota;
-  // Shortest window first, as in the account rows; lengths come from the scoped account.
-  const scopedWindows = overview?.accounts.find(a => `account:${a.id}` === scope)?.windows;
-  const shownQuotaKeys = useMemo(() => {
-    const minutes = new Map(scopedWindows?.map(w => [w.bucket, w.windowMinutes]));
-    return sortQuotaWindows(quotaKeys.filter(key => quotaVisible(key.slice(6), showFableQuota)).map(key => ({ key, bucket: key.slice(6), windowMinutes: minutes.get(key.slice(6)) ?? null })))
-      .map(w => w.key);
-  }, [quotaKeys, showFableQuota, scopedWindows]);
+  // Shortest window first, as in the account rows; lengths come from the scoped
+  // account's live windows, which the rows show before the overview reloads.
+  const scopedId = scope.startsWith("account:") ? scope.slice("account:".length) : undefined;
+  const scopedWindows = scopedId === undefined ? undefined : live?.quota?.[scopedId] ?? overview?.accounts.find(a => a.id === scopedId)?.windows;
+  // A string, so a live snapshot every second does not reconfigure the graph.
+  const windowMinutes = JSON.stringify(scopedWindows?.map(w => [w.bucket, w.windowMinutes]) ?? []);
+  const shownQuotaKeys = useMemo(() => quotaGraphKeys(quotaKeys, JSON.parse(windowMinutes) as [string, number | null][], showFableQuota),
+    [quotaKeys, showFableQuota, windowMinutes]);
   // Bumped when the graph's data changes, which the legend and values read.
   const [, setHistoryVersion] = useState(0);
   // Bumped to subscribe again when an append does not continue the data.
@@ -288,6 +289,13 @@ export function DashboardTab({ visible: selected, onAddAccount }: { visible: boo
       </div>
     </>
   );
+}
+
+/** The quota graph's `quota:<bucket>` series, shortest window first, without hidden windows. */
+export function quotaGraphKeys(keys: string[], windowMinutes: [string, number | null][], showFableQuota: boolean | undefined): string[] {
+  const minutes = new Map(windowMinutes);
+  return sortQuotaWindows(keys.filter(key => quotaVisible(key.slice(6), showFableQuota))
+    .map(key => ({ key, bucket: key.slice(6), windowMinutes: minutes.get(key.slice(6)) ?? null }))).map(w => w.key);
 }
 
 /** False while the browser tab is in the background or the window is minimized. */
