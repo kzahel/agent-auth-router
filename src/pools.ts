@@ -489,6 +489,8 @@ export class PoolEvidence {
   active(): number { return new Set([...this.jobs.keys(), ...this.quotaJobs.keys()]).size; }
   private holds(id: string): boolean { return this.jobs.has(id) || this.quotaJobs.has(id); }
   private current(id: string, job: Job | undefined): boolean { return !!job && job.generation === this.generations.get(id); }
+  /** A read for the account begun before its last invalidation, still upstream. */
+  private staleJob(id: string): Job | undefined { return [this.jobs.get(id), this.quotaJobs.get(id)].find(job => job && !this.current(id, job)); }
   /** Resolves when any read under way settles. */
   private anySettled(): Promise<unknown> {
     return Promise.race([...this.jobs.values(), ...this.quotaJobs.values()].map(job => job.observation.catch(() => undefined)));
@@ -579,9 +581,14 @@ export class PoolEvidence {
       for (let id = queue.shift(); id; id = queue.shift()) {
         signal.throwIfAborted();
         if (!allowed(id) || !this.needsRefresh(provider, model, id, Date.now(), credits, sessionSize)) continue;
-        while (!this.holds(id) && this.active() >= 4) {
+        // Wait out a read begun before an invalidation, then for a slot, counted as an
+        // admission waiter throughout so quota-only reads cannot take the slot it frees.
+        // Leaving the loop, refresh starts at once: no stale read, and a slot or a current read.
+        for (;;) {
+          const stale = this.staleJob(id);
+          if (!stale && (this.holds(id) || this.active() < 4)) break;
           this.admissionWaiters++;
-          try { await wait(this.anySettled()); }
+          try { await wait(stale ? stale.observation.catch(() => undefined) : this.anySettled()); }
           finally { this.admissionWaiters--; this.wake(); }
           signal.throwIfAborted();
         }
@@ -656,7 +663,7 @@ export class PoolEvidence {
   refresh(id: string, options: { signal?: AbortSignal; allowed?: () => boolean } = {}): Promise<Observation> {
     // A read begun before an invalidation will be discarded, but it is still upstream and
     // holds the account's slot: wait for it to end, then start afresh if still wanted.
-    const stale = [this.jobs.get(id), this.quotaJobs.get(id)].find(job => job && !this.current(id, job));
+    const stale = this.staleJob(id);
     if (stale) return stale.observation.catch(() => undefined).then(() =>
       options.signal?.aborted || (options.allowed && !options.allowed()) ? this.get(id) : this.refresh(id, options));
     const pending = this.jobs.get(id);

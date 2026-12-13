@@ -1357,3 +1357,32 @@ test("a catalog-only refresh during quota backoff neither answers a rejection no
   assert.equal(refreshed.catalogAt, new Date(now).toISOString());
   assert.equal(evidence.get("a").attemptedAt, failed.attemptedAt);
 });
+
+test("admission waiting out an invalidated read keeps its priority over waiting quota-only reads", async () => {
+  const holds = new Map<string, ReturnType<typeof gate>>();
+  const reads: string[] = [];
+  let catalogs = 0;
+  const evidence = new PoolEvidence(async () => { catalogs++; return [{ id: "fixture", name: "Fixture" }]; }, async accountId => {
+    reads.push(accountId);
+    const hold = gate(); holds.set(`${accountId}${reads.filter(id => id === accountId).length}`, hold);
+    if (accountId !== "t") await hold.opened;
+    return okRead(accountId, Date.now());
+  });
+  const display = ["a", "p", "q", "r"].map(id => evidence.refreshQuota(id));
+  await tick();
+  evidence.invalidate("a");
+  const waiting = evidence.refreshQuota("t");
+  const admission = evidence.refreshAdmission(["a"], "antigravity", "fixture", new AbortController().signal, () => true);
+  await tick();
+  assert.deepEqual(reads, ["a", "p", "q", "r"]);
+  holds.get("a1")!.open();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(reads, ["a", "p", "q", "r", "a"], "admission took the slot the invalidated read freed; the display read still waits");
+  assert.equal(catalogs, 1, "not refused as busy");
+  holds.get("a2")!.open();
+  await admission;
+  assert.ok(evidence.get("a").catalogAt, "the account's catalog is known");
+  for (const id of ["p1", "q1", "r1"]) holds.get(id)!.open();
+  await Promise.all([...display, waiting]);
+  assert.equal(reads.at(-1), "t");
+});
