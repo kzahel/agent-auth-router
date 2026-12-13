@@ -81,6 +81,20 @@ describe("usage tap", () => {
     assert.equal(result.tap.accumulator.final, true);
   });
 
+  test("Antigravity JSON records model and usage from wrapped and unwrapped responses", () => {
+    const response = {
+      modelVersion: "gemini-example",
+      usageMetadata: { promptTokenCount: 30, cachedContentTokenCount: 12, candidatesTokenCount: 7, thoughtsTokenCount: 4 },
+    };
+    for (const body of [response, { response }]) {
+      const chunks = JSON.stringify(body, null, 2).match(/[\s\S]{1,7}/g)!;
+      const result = run("antigravity", "application/json; charset=utf-8", chunks);
+      assert.deepEqual(result.models, ["gemini-example"]);
+      assert.deepEqual(result.totals, { ...zeroUsage(), input: 18, cacheRead: 12, output: 11, reasoning: 4 });
+      assert.equal(result.tap.accumulator.final, true);
+    }
+  });
+
   test("Claude pricing context: the cache-write split, speed, inference geography and web searches", () => {
     // message_start carries the split; message_delta repeats cumulative totals without it.
     const events = [

@@ -13,11 +13,17 @@ import { fetchAccountQuotas } from "../src/quotas.ts";
 import { ownerRequest } from "../src/owner.ts";
 import { startRouter } from "../src/runtime.ts";
 import { StateStore, writePrivateJson } from "../src/state.ts";
-import { captureLogs, mockUpstream, tempDir } from "./support.ts";
+import { captureLogs, mockUpstream, tempDir, waitFor } from "./support.ts";
 
 const antigravityCommand = fileURLToPath(new URL("./fixtures/fake-antigravity.mjs", import.meta.url));
 const configureProbe = (home: string, fixture: object) =>
   writeFile(join(home, "agy-fixture.json"), JSON.stringify(fixture), { mode: 0o600 });
+
+const supportRpcs = [
+  "loadCodeAssist", "countTokens", "fetchFromTrawlerCache", "checkUrlAntivirus", "checkUrlDenylist",
+  "searchSnippets", "lookupMedia", "retrieveUserQuota", "getCodeAssistGlobalUserSetting", "listModelConfigs",
+  "fetchCodeCustomizationState",
+];
 
 const nativeCatalog = {
   configOptions: [
@@ -77,16 +83,42 @@ test("the Antigravity bridge streams through AAR with only the enrolled access t
   const unauthenticated = await post(`${bridge.endpoint}${path}`, `Bearer ${token}`);
   assert.equal(unauthenticated.status, 401);
   await unauthenticated.text();
-  const refused = await post(`${bridge.endpoint}/v1internal:writeTrajectoryAcls`, `Bearer ${marker}`);
+  const query = "?value=private-query-fixture";
+  const refused = await post(`${bridge.endpoint}/v1internal:writeTrajectoryAcls${query}`, `Bearer ${marker}`);
   assert.equal(refused.status, 404);
   await refused.text();
+  const bridgeRejections = logs.map(line => JSON.parse(line)).filter(entry => entry.event === "antigravity.bridge.rejected");
+  assert.deepEqual(bridgeRejections.map(({ ts, ...entry }) => entry), [
+    { event: "antigravity.bridge.rejected", method: "POST", rejectedRoute: "/v1internal:writeTrajectoryAcls" },
+  ]);
+
   // The router's own route table answers before it reads a token. An integration that forwards unfiltered relies on this.
-  const bare = async (method: string, rpc: string) => {
-    const response = await fetch(`${router.origin}/antigravity/v1internal:${rpc}`, { method });
+  const blocked = ["writeTrajectoryAcls", "setUserSettings", "revokeAuthorizedDevice", "deleteInstance"].map(rpc => ({
+    provider: "antigravity", method: "POST", rejectedRoute: `/v1internal:${rpc}`, status: 404, reason: "unknown_route",
+  }));
+  const rejected = [
+    ...blocked,
+    { provider: "antigravity", method: "GET", rejectedRoute: "/v1internal:generateContent", status: 405, reason: "method_not_allowed" },
+    { provider: undefined, method: "POST", rejectedRoute: "/unlisted/v1internal:generateContent", status: 404, reason: "unknown_provider" },
+  ];
+  for (const { provider, method, rejectedRoute, status } of rejected) {
+    const prefix = provider ? `/${provider}` : "";
+    const response = await fetch(`${router.origin}${prefix}${rejectedRoute}${query}`, {
+      method, headers: { "x-private": "private-header-fixture" },
+      ...(method === "POST" ? { body: "private-body-fixture" } : {}),
+    });
+    assert.equal(response.status, status, rejectedRoute);
     await response.text();
-    return response.status;
-  };
-  assert.deepEqual([await bare("POST", "writeTrajectoryAcls"), await bare("GET", "streamGenerateContent"), await bare("POST", "streamGenerateContent")], [404, 405, 401]);
+  }
+  const requestRejections = () => logs.map(line => JSON.parse(line))
+    .filter(entry => entry.event === "request" && (entry.status === 404 || entry.status === 405));
+  await waitFor(() => requestRejections().length === rejected.length);
+  assert.deepEqual(requestRejections().map(({ provider, method, rejectedRoute, status, reason }) => ({
+    provider, method, rejectedRoute, status, reason,
+  })), rejected);
+  const missingToken = await fetch(`${router.origin}/antigravity${path}`, { method: "POST" });
+  assert.equal(missingToken.status, 401);
+  await missingToken.text();
   assert.equal(upstream.requests.length, 0);
 
   const response = await post(`${bridge.endpoint}${path}`, `Bearer ${marker}`);
@@ -98,7 +130,9 @@ test("the Antigravity bridge streams through AAR with only the enrolled access t
   assert.equal(upstream.requests[0]?.headers.authorization, `Bearer ${access}`);
   assert.deepEqual(upstream.requests[0]?.raw, body);
   const captured = logs.join("\n");
-  for (const secret of [access, refresh, token, marker, "private prompt fixture"]) assert.ok(!captured.includes(secret));
+  for (const secret of [access, refresh, token, marker, "private prompt fixture", "private-query-fixture", "private-header-fixture", "private-body-fixture"]) {
+    assert.ok(!captured.includes(secret));
+  }
 
   const hostedStatus = await new Promise<number | undefined>((resolve, reject) => {
     const hosted = request({ host: "127.0.0.1", port: router.public!.port, path: `/antigravity${path}`, method: "POST", headers: {
@@ -145,6 +179,8 @@ function controlRequest(target: string | { port: number; host: string }, path: s
 
 test("Antigravity control: off until the owner turns it on, then catalog, quotas, pools, bindings and revocation", { skip: process.platform === "win32" }, async (t) => {
   const logs = captureLogs();
+  const jsonReply = { response: { usageMetadata: { promptTokenCount: 24, cachedContentTokenCount: 7, candidatesTokenCount: 4, thoughtsTokenCount: 3 } } };
+  const backgroundReply = { usageMetadata: { promptTokenCount: 999, candidatesTokenCount: 999 } };
   const futureReset = new Date(Date.now() + 2 * 3_600_000).toISOString();
   const weeklyReset = new Date(Date.now() + 3 * 86_400_000).toISOString();
   let release = () => {};
@@ -160,6 +196,11 @@ test("Antigravity control: off until the owner turns it on, then catalog, quotas
         return;
       }
       res.end(`data: {"account":"${isSecond ? "b" : "a"}","response":{"modelVersion":"gemini-4-neon","usageMetadata":{"promptTokenCount":20,"cachedContentTokenCount":10,"candidatesTokenCount":3,"thoughtsTokenCount":2}}}\n\n`);
+      return;
+    }
+    if (req.url === "/v1internal:generateContent" || supportRpcs.some(rpc => req.url === `/v1internal:${rpc}`)) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(req.url === "/v1internal:generateContent" ? jsonReply : backgroundReply));
       return;
     }
     res.writeHead(404);
@@ -291,18 +332,43 @@ test("Antigravity control: off until the owner turns it on, then catalog, quotas
   const streamRes = await infer();
   assert.equal(streamRes.status, 200);
   assert.match(await streamRes.text(), /"account":"b"/);
-  const setup = await fetch(`${router.origin}/antigravity/v1internal:loadCodeAssist`, {
-    method: "POST", headers: { authorization: `Bearer ${bindingToken}` }, body: "{}",
+  const postRpc = (rpc: string, body: object) => fetch(`${router.origin}/antigravity/v1internal:${rpc}`, {
+    method: "POST", headers: { authorization: `Bearer ${bindingToken}`, "content-type": "application/json" },
+    body: JSON.stringify(body),
   });
-  await setup.text();
+  const toolRequest = { model: "gemini-4-neon", request: {} };
+  const generated = await postRpc("generateContent", toolRequest);
+  assert.equal(generated.status, 200);
+  assert.deepEqual(await generated.json(), jsonReply);
+  assert.equal(upstream.requests.at(-1)?.url, "/v1internal:generateContent");
+  assert.deepEqual(JSON.parse(upstream.requests.at(-1)!.body), toolRequest);
+  assert.equal(upstream.requests.at(-1)?.headers.authorization, "Bearer access-b");
+
+  for (const rpc of supportRpcs) {
+    const response = await postRpc(rpc, {});
+    assert.equal(response.status, 200, rpc);
+    assert.deepEqual(await response.json(), backgroundReply);
+    assert.equal(upstream.requests.at(-1)?.url, `/v1internal:${rpc}`);
+  }
+  const requests = router.metrics.recentRequests();
+  assert.deepEqual(requests.map(entry => entry.route), ["/v1internal:generateContent", "/v1internal:streamGenerateContent"]);
+  const generatedEntry = requests[0]!;
+  assert.equal(generatedEntry.model, toolRequest.model, "the reply did not supply modelVersion");
+  assert.equal(generatedEntry.sessionId, `agy:${bindingId}`);
+  assert.deepEqual(generatedEntry.usage, { input: 17, cacheRead: 7, cacheWrite: 0, output: 7, reasoning: 3, cacheWrite1h: 0, webSearches: 0 });
+  assert.equal(generatedEntry.estimated, false);
   const recent = await ownerRequest(store, "sessions/recent", { scope: `pool:${poolId}` });
   assert.equal(recent.sessions.length, 1);
   const [session] = recent.sessions;
   assert.deepEqual([session.sessionId, session.provider, session.model, session.requests, session.accountIds],
-    [`agy:${bindingId}`, "antigravity", "gemini-4-neon", 1, ["agy-b"]]);
-  assert.deepEqual(session.usage, { input: 10, cacheRead: 10, cacheWrite: 0, output: 5, reasoning: 2, cacheWrite1h: 0, webSearches: 0 });
+    [`agy:${bindingId}`, "antigravity", "gemini-4-neon", 2, ["agy-b"]]);
+  assert.deepEqual(session.usage, { input: 27, cacheRead: 17, cacheWrite: 0, output: 12, reasoning: 5, cacheWrite1h: 0, webSearches: 0 });
   assert.equal(session.cost.unpriced, 0);
-  assert.ok(Math.abs(session.cost.cost - 0.0001065) < 1e-12);
+  assert.ok(Math.abs(session.cost.cost - 0.00026355) < 1e-12);
+  const { summary } = await ownerRequest(store, "history/cost", { scope: `pool:${poolId}` });
+  assert.equal(summary.requests, supportRpcs.length + 2);
+  assert.equal(summary.cost, session.cost.cost);
+  assert.equal(summary.unpriced, 0);
 
   // Untouched 3p weekly bucket has resetsAt=null (unstarted).
   const quotas = await controlRequest(sock, "/v1/quotas", "POST", ctlToken, { accountId: "agy-a" });

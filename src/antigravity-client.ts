@@ -4,6 +4,7 @@ import http from "node:http";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
+import { log } from "./log.ts";
 import { ADAPTERS, parseUpstreamOrigin, relayableResponseHeaders } from "./providers.ts";
 import { DEFAULT_LIMITS } from "./types.ts";
 
@@ -88,7 +89,10 @@ export async function startAntigravityBridge(options: { gateway: string; home: s
       else { res.writeHead(status); res.end(); }
     };
     if (req.headers.host !== host || req.headers.authorization !== `Bearer ${marker}`) return reject(401);
-    if (!route) return reject(404);
+    if (!route) {
+      log("antigravity.bridge.rejected", { method: req.method, rejectedRoute: path });
+      return reject(404);
+    }
     const headers: http.OutgoingHttpHeaders = { authorization: `Bearer ${token}` };
     for (const [name, value] of Object.entries(req.headers)) {
       if (value !== undefined && (adapter.forwardHeader(name) || name === "content-length")) headers[name] = value;

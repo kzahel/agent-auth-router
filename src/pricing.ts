@@ -3,7 +3,7 @@
 
 import { COST_ESTIMATED_CACHE, COST_ESTIMATED_MODE, COST_ESTIMATED_OUTPUT, COST_UNPRICED, type RequestCost } from "./history.ts";
 import { PRICE_PROVIDERS, PRICES_SOURCE } from "./prices-data.ts";
-import { ANTIGRAVITY_INFERENCE_ROUTE } from "./providers.ts";
+import { isAntigravityInferenceRoute } from "./providers.ts";
 import type { Provider } from "./types.ts";
 import type { UsageFigures } from "./usage.ts";
 
@@ -118,9 +118,9 @@ export function priceRequest(r: PricedRequest, providers: PriceProvider[] = MODE
   // Nothing billable: model listings, and requests that failed before any tokens.
   const u0 = r.usage;
   if (!(u0.input + u0.cacheRead + u0.cacheWrite + u0.output + u0.webSearches)) {
-    // Older Antigravity streams report zero here because they had no tap.
+    // Successful Antigravity inference can lack usage data, including older streams recorded before the tap.
     const status = r.status ?? 0;
-    if (r.provider === "antigravity" && r.route === ANTIGRAVITY_INFERENCE_ROUTE && status >= 200 && status < 300) {
+    if (r.provider === "antigravity" && r.route !== undefined && isAntigravityInferenceRoute(r.route) && status >= 200 && status < 300) {
       return { cost: null, flags: COST_UNPRICED, low: null };
     }
     return { cost: 0, flags: 0, low: 0 };

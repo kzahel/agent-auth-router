@@ -72,20 +72,25 @@ const codex: ProviderAdapter = {
   },
 };
 
-const ANTIGRAVITY_INFERENCE_RPC = "streamGenerateContent";
-export const ANTIGRAVITY_INFERENCE_ROUTE = `/v1internal:${ANTIGRAVITY_INFERENCE_RPC}`;
+export const ANTIGRAVITY_INFERENCE_ROUTE = "/v1internal:streamGenerateContent";
+export const ANTIGRAVITY_INFERENCE_ROUTES: readonly string[] = [
+  ANTIGRAVITY_INFERENCE_ROUTE,
+  "/v1internal:generateContent",
+];
+
+export function isAntigravityInferenceRoute(route: string): boolean {
+  return ANTIGRAVITY_INFERENCE_ROUTES.includes(route);
+}
 
 /**
- * Calls a client makes on its own schedule rather than for a turn: `agy`
- * polls `listExperiments` every minute and re-reads its entitlements every
- * few minutes for as long as it runs. They are proxied, counted and stored
- * like any request, but kept out of the dashboard's recent-requests list,
- * which they would otherwise fill. Keep `BACKGROUND_ROUTE_SQL` in step.
+ * Antigravity setup and support RPCs are proxied and counted. The dashboard's
+ * recent-requests list shows only inference for Antigravity, since calls such
+ * as `listExperiments` recur for as long as `agy` runs.
  */
 export function backgroundRoute(provider: Provider, route: string): boolean {
-  return provider === "antigravity" && route !== ANTIGRAVITY_INFERENCE_ROUTE;
+  return provider === "antigravity" && !isAntigravityInferenceRoute(route);
 }
-export const BACKGROUND_ROUTE_SQL = `(provider = 'antigravity' AND route != '${ANTIGRAVITY_INFERENCE_ROUTE}')`;
+export const BACKGROUND_ROUTE_SQL = `(provider = 'antigravity' AND route NOT IN (${ANTIGRAVITY_INFERENCE_ROUTES.map(path => `'${path}'`).join(", ")}))`;
 
 const antigravity: ProviderAdapter = {
   provider: "antigravity",
@@ -97,11 +102,18 @@ const antigravity: ProviderAdapter = {
     "fetchUserInfo",
     "listExperiments",
     "retrieveUserQuotaSummary",
-    ANTIGRAVITY_INFERENCE_RPC,
-  ].map((rpc) => {
-    const path = `/v1internal:${rpc}`;
-    return { method: "POST", path, upstreamPath: path };
-  }),
+    "countTokens",
+    "fetchFromTrawlerCache",
+    "checkUrlAntivirus",
+    "checkUrlDenylist",
+    "searchSnippets",
+    "lookupMedia",
+    "retrieveUserQuota",
+    "getCodeAssistGlobalUserSetting",
+    "listModelConfigs",
+    "fetchCodeCustomizationState",
+  ].map((rpc) => `/v1internal:${rpc}`).concat(ANTIGRAVITY_INFERENCE_ROUTES)
+    .map((path) => ({ method: "POST", path, upstreamPath: path })),
   forwardHeader: (name) => ["content-type", "content-encoding", "accept", "user-agent", "x-goog-api-client"].includes(name),
   upstreamHeaders: (credential) => ({ authorization: `Bearer ${credential.accessToken}` }),
 };

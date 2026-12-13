@@ -11,7 +11,7 @@ import { errorText, log } from "./log.ts";
 import type { RequestHandle, RequestStart } from "./metrics.ts";
 import { compressForUpstream, contentEncoding, decodeForInspection, type RequestCompression } from "./compression.ts";
 import { tapsUsage, UsageTap } from "./usage.ts";
-import { ADAPTERS, ANTIGRAVITY_INFERENCE_ROUTE, parseUpstreamOrigin, relayableResponseHeaders, type ProviderAdapter, type Route } from "./providers.ts";
+import { ADAPTERS, isAntigravityInferenceRoute, parseUpstreamOrigin, relayableResponseHeaders, type ProviderAdapter, type Route } from "./providers.ts";
 import { DEFAULT_LIMITS, isProvider, providerDisabledMessage, type GatewayClientRecord, type Limits, type Provider, type RouterConfig, type UpstreamCredential } from "./types.ts";
 import { handleInferenceUpgrade, type WsConnectionSlot, type WsProxyDeps } from "./ws-proxy.ts";
 
@@ -309,7 +309,11 @@ export function createRouter(deps: RouterDeps): RouterServer {
       let url: URL;
       try { url = new URL(rawUrl, "http://router.invalid"); } catch { throw new HttpError(400, "invalid request target"); }
       const [, prefix, ...rest] = url.pathname.split("/");
-      if (!isProvider(prefix)) throw new HttpError(404, "unknown route");
+      if (!isProvider(prefix)) {
+        meta.rejectedRoute = url.pathname;
+        meta.reason = "unknown_provider";
+        throw new HttpError(404, "unknown route");
+      }
       const provider = prefix;
       meta.provider = provider;
       const adapter = ADAPTERS[provider];
@@ -317,6 +321,8 @@ export function createRouter(deps: RouterDeps): RouterServer {
       const route = adapter.routes.find((candidate) => candidate.path === subpath && candidate.method === req.method);
       if (!route) {
         const pathKnown = adapter.routes.some((candidate) => candidate.path === subpath);
+        meta.rejectedRoute = subpath;
+        meta.reason = pathKnown ? "method_not_allowed" : "unknown_route";
         throw new HttpError(pathKnown ? 405 : 404, pathKnown ? "method not allowed" : "unknown route");
       }
       meta.route = route.path;
@@ -417,7 +423,7 @@ export function createRouter(deps: RouterDeps): RouterServer {
         if (error instanceof HttpError && error.status === 413) recordOversized(accountId, error);
         throw error;
       }
-      const antigravityInference = provider === "antigravity" && route.path === ANTIGRAVITY_INFERENCE_ROUTE;
+      const antigravityInference = provider === "antigravity" && isAntigravityInferenceRoute(route.path);
       const codexResponses = provider === "codex" && route.path === "/responses";
       const codexInference = provider === "codex" && tapsUsage(provider, route.path);
       const needsBodyInspection =

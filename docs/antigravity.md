@@ -109,6 +109,12 @@ the [same TLS setup](remote.md) as other AAR routes.
   `/v1internal:`, to their loopback proxy. The proxy uses the AAR binding
   token. AAR forwards allowlisted requests to Google's Cloud Code service
   with the selected account's credential.
+- The allowlist covers POST requests for streaming inference
+  (`streamGenerateContent`), JSON inference (`generateContent`, used by the
+  built-in `search_web` and `generate_image` tools), and selected read-only
+  setup and support RPCs such as token counting, URL checks, search snippets,
+  media lookup and quota reads. AAR shows both inference routes in recent
+  requests and includes them in the session summary for their binding.
 - The routed CLI profile holds a local marker. The proxy keeps the AAR
   token and the router keeps the Google credential. Antigravity's enterprise
   gateway mode uses a separate protocol.

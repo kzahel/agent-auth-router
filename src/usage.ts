@@ -5,7 +5,7 @@
 
 import { StringDecoder } from "node:string_decoder";
 import { inspectCodexResponseModel, inspectOversizedError, inspectTopLevelType, validModel } from "./inspect.ts";
-import { ANTIGRAVITY_INFERENCE_ROUTE } from "./providers.ts";
+import { isAntigravityInferenceRoute } from "./providers.ts";
 import type { Provider } from "./types.ts";
 
 export interface UsageFigures {
@@ -195,7 +195,7 @@ export function usageFromTail(text: string, key: "usage" | "usageMetadata" = "us
 
 /** Routes whose responses carry inference usage. */
 export function tapsUsage(provider: Provider, route: string): boolean {
-  if (provider === "antigravity") return route === ANTIGRAVITY_INFERENCE_ROUTE;
+  if (provider === "antigravity") return isAntigravityInferenceRoute(route);
   return provider === "claude" ? route === "/v1/messages" : route === "/responses" || route === "/responses/compact";
 }
 

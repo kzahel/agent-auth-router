@@ -206,20 +206,22 @@ describe("metrics", () => {
       }
       handle.end(200);
     };
-    const inference = "/v1internal:streamGenerateContent";
-    request(before, inference, "pin-one");
+    const stream = "/v1internal:streamGenerateContent";
+    const generate = "/v1internal:generateContent";
+    request(before, stream, "pin-one");
     request(before, "/v1internal:loadCodeAssist", "pin-one");
-    request(before, inference, "pin-two");
-    request(before, inference);
+    request(before, stream, "pin-two");
+    request(before, stream);
     // agy's background polling is counted but kept out of the recent list, live and after a restart.
-    assert.deepEqual(before.recentRequests().map((e) => e.route), [inference, inference, inference]);
+    assert.deepEqual(before.recentRequests().map((e) => e.route), [stream, stream, stream]);
     before.close();
     store.close();
 
     const reopened = new HistoryStore(path);
     const after = new Metrics({ history: reopened, now: () => now + 1 });
-    assert.deepEqual(after.recentRequests().map((e) => e.route), [inference, inference, inference]);
-    request(after, inference, "pin-one", "agy:pin-one");
+    assert.deepEqual(after.recentRequests().map((e) => e.route), [stream, stream, stream]);
+    request(after, generate, "pin-one", "agy:pin-one");
+    request(after, "/v1internal:countTokens", "pin-one");
     const sessions = after.sessions(now, { accountId: "google" });
     assert.deepEqual(sessions.map((s) => [s.sessionId, s.requests, s.model, s.usage.output]), [
       ["agy:pin-one", 2, "gemini-4-neon", 4], ["agy:pin-two", 1, null, 0],
@@ -229,6 +231,7 @@ describe("metrics", () => {
     after.close();
     reopened.close();
     const again = new HistoryStore(path);
+    assert.deepEqual(again.recentRequests(10).map((e) => e.route), [generate, stream, stream, stream]);
     assert.deepEqual(again.sessions(now), sessions, "reopening again cannot duplicate old requests");
     again.close();
   });

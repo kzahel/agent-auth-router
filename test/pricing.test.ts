@@ -92,6 +92,15 @@ test("Antigravity: the published Gemini standard rates include cached input and 
   assert.equal(estimate("claude-sonnet-5-5").cost, null);
 });
 
+test("Antigravity: successful inference without usage is unpriced for both routes", () => {
+  const price = (route: string, status: number) => priceRequest(request("gemini-4-neon", {}, { provider: "antigravity", route, status }));
+  for (const route of ["/v1internal:streamGenerateContent", "/v1internal:generateContent"]) {
+    assert.deepEqual(price(route, 200), { cost: null, flags: COST_UNPRICED, low: null });
+    assert.deepEqual(price(route, 400), { cost: 0, flags: 0, low: 0 });
+  }
+  assert.deepEqual(price("/v1internal:countTokens", 200), { cost: 0, flags: 0, low: 0 });
+});
+
 test("unknown models are unpriced, never free; dated price lists apply from their start", () => {
   assert.deepEqual(priceRequest(request("claude-unreleased-9", { input: 5 })), { cost: null, flags: COST_UNPRICED, low: null });
   assert.deepEqual(priceRequest({ ...request("x", { input: 5 }), model: null }), { cost: null, flags: COST_UNPRICED, low: null });
