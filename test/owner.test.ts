@@ -8,7 +8,7 @@ import { ControlRegistry } from "../src/control.ts";
 import { hashGatewayToken, generateGatewayToken } from "../src/gateway-auth.ts";
 import { HistoryStore } from "../src/history.ts";
 import { Metrics } from "../src/metrics.ts";
-import { DISPLAY_QUOTA_STALE_MS, OwnerService, ownerRequest } from "../src/owner.ts";
+import { DISPLAY_QUOTA_OPEN_STALE_MS, DISPLAY_QUOTA_STALE_MS, MANUAL_QUOTA_STALE_MS, OwnerService, REJECTION_QUOTA_PROBE_MS, ownerRequest } from "../src/owner.ts";
 import { PoolEvidence } from "../src/pools.ts";
 import { startRouter } from "../src/runtime.ts";
 import { StateStore, writePrivateJson } from "../src/state.ts";
@@ -179,25 +179,23 @@ test("late evidence is discarded when an account changes", async () => {
   assert.deepEqual(evidence.get("a").models, []);
 });
 
-test("an open dashboard probes unknown or stale quota once per interval, one account at a time", async () => {
+test("an open dashboard probes unknown or stale quota once per interval, a few accounts at a time, without catalog reads", async () => {
   const store = new StateStore(tempDir("owner-"));
   store.init();
   store.saveAccounts(["fresh", "unknown", "failing", "off"].map((id) => ({ id, provider: "claude" as const,
     home: join(store.profilesDir, id), ...(id === "off" ? { enabled: false } : {}) })));
   const probes: string[] = [];
-  let running = 0, overlapped = false;
-  const evidence = new PoolEvidence(async () => [], async (accountId) => {
+  let catalogs = 0;
+  const evidence = new PoolEvidence(async () => { catalogs++; return []; }, async (accountId) => {
     probes.push(accountId);
-    overlapped ||= ++running > 1;
     await new Promise((resolve) => setTimeout(resolve, 5));
-    running--;
     const failing = accountId === "failing";
     const observedAt = new Date(Date.now()).toISOString();
     return { accountId, provider: "claude" as const, status: failing ? "unavailable" as const : "ok" as const,
       observedAt, windows: [], ...(failing ? { error: "usage unavailable" } : {}) };
   });
   await evidence.refresh("fresh");
-  probes.length = 0;
+  probes.length = 0; catalogs = 0;
   evidence.observe("fresh", "claude", { "anthropic-ratelimit-unified-5h-utilization": "0.2" });
   const owner = new OwnerService(store, new ControlRegistry(store), new Map(), evidence, () => {}, "http://127.0.0.1",
     { active: () => 0, stop: () => {} });
@@ -205,11 +203,11 @@ test("an open dashboard probes unknown or stale quota once per interval, one acc
   let settled = 0;
   owner.refreshStaleQuota(() => settled++);
   owner.refreshStaleQuota(() => settled++);
-  assert.deepEqual(owner.quotaChecking(), ["unknown"]);
+  assert.deepEqual(owner.quotaChecking(), ["unknown", "failing"], "every in-flight probe is reported");
   await wait();
   assert.deepEqual(probes, ["unknown", "failing"], "recent inference evidence and disabled accounts are skipped; a second call joins the first");
-  assert.equal(overlapped, false);
-  assert.equal(settled, 2);
+  assert.equal(catalogs, 0, "display probes read quota only");
+  assert.equal(settled, 2, "each probe settles on its own");
   owner.refreshStaleQuota(() => settled++);
   await wait();
   assert.equal(probes.length, 2, "a failed attempt also waits out the interval");
@@ -221,6 +219,124 @@ test("an open dashboard probes unknown or stale quota once per interval, one acc
     await wait();
   } finally { Date.now = realNow; }
   assert.deepEqual(probes.slice(2).sort(), ["failing", "fresh", "unknown"], "fresh inference cannot postpone a stale Claude CLI reading");
+});
+
+test("display probes run at most four at a time and report progress as each settles", async () => {
+  const store = new StateStore(tempDir("owner-"));
+  store.init();
+  const ids = ["a", "b", "c", "d", "e", "f"];
+  store.saveAccounts(ids.map((id) => ({ id, provider: "codex" as const, home: join(store.profilesDir, id) })));
+  const releases: (() => void)[] = [];
+  let running = 0, peak = 0;
+  const evidence = new PoolEvidence(async () => [], async (accountId) => {
+    peak = Math.max(peak, ++running);
+    await new Promise<void>((resolve) => releases.push(resolve));
+    running--;
+    return { accountId, provider: "codex" as const, status: "ok" as const, observedAt: new Date(Date.now()).toISOString(), windows: [] };
+  });
+  const owner = new OwnerService(store, new ControlRegistry(store), new Map(), evidence, () => {}, "http://127.0.0.1",
+    { active: () => 0, stop: () => {} });
+  const settledIds: string[][] = [];
+  owner.refreshStaleQuota(() => settledIds.push(owner.quotaChecking()));
+  assert.deepEqual(owner.quotaChecking(), ["a", "b", "c", "d"]);
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 2));
+  releases.shift()!();
+  await tick();
+  assert.equal(settledIds.length, 1, "the first probe to finish notifies before the rest");
+  assert.deepEqual(owner.quotaChecking(), ["b", "c", "d", "e"], "a freed slot takes the next account");
+  while (owner.quotaChecking().length) { releases.shift()?.(); await tick(); }
+  assert.equal(peak, 4);
+  assert.equal(settledIds.length, 6);
+});
+
+test("opening a dashboard rereads quota older than a minute; staying open waits two; the Refresh button ten seconds", async (t) => {
+  const store = new StateStore(tempDir("owner-"));
+  store.init();
+  store.saveAccounts([{ id: "a", provider: "codex", home: join(store.profilesDir, "a") }]);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  let probes = 0;
+  const evidence = new PoolEvidence(async () => [], async (accountId) => {
+    probes++;
+    return { accountId, provider: "codex" as const, status: "ok" as const, observedAt: new Date(now).toISOString(), windows: [] };
+  });
+  const owner = new OwnerService(store, new ControlRegistry(store), new Map(), evidence, () => {}, "http://127.0.0.1",
+    { active: () => 0, stop: () => {} });
+  let notified = 0;
+  owner.extensions.notifyChange = () => notified++;
+  const wait = async () => { while (owner.quotaChecking().length) await new Promise((resolve) => setImmediate(resolve)); };
+  const open = async () => { owner.refreshStaleQuota(() => {}, { staleMs: DISPLAY_QUOTA_OPEN_STALE_MS }); await wait(); };
+  const steady = async () => { owner.refreshStaleQuota(() => {}); await wait(); };
+  await open();
+  assert.equal(probes, 1);
+  now += DISPLAY_QUOTA_OPEN_STALE_MS - 1;
+  await open();
+  assert.equal(probes, 1, "reconnects within a minute do not reprobe");
+  now += 1;
+  await steady();
+  assert.equal(probes, 1, "an open dashboard waits two minutes");
+  await open();
+  assert.equal(probes, 2, "a minute-old reading is reread when the dashboard opens or regains focus");
+  now += DISPLAY_QUOTA_STALE_MS - 1;
+  await steady();
+  assert.equal(probes, 2);
+  now += 1;
+  await steady();
+  assert.equal(probes, 3);
+
+  now += MANUAL_QUOTA_STALE_MS - 1;
+  assert.deepEqual(await owner.operation("accounts/refresh-quotas", {}), { checking: [] });
+  await wait();
+  assert.equal(probes, 3, "repeated clicks cannot hammer upstream");
+  now += 1;
+  assert.deepEqual(await owner.operation("accounts/refresh-quotas", {}), { checking: ["a"] });
+  await wait();
+  assert.equal(probes, 4);
+  assert.equal(notified, 1, "the Refresh button's probe notifies live dashboards");
+});
+
+test("a 429 rereads the account's quota at most once a minute, never for disabled accounts", async (t) => {
+  const store = new StateStore(tempDir("owner-"));
+  store.init();
+  store.saveAccounts([{ id: "a", provider: "antigravity", home: join(store.profilesDir, "a") },
+    { id: "off", provider: "antigravity", home: join(store.profilesDir, "off"), enabled: false }]);
+  store.saveSettings({ ...store.loadSettings(), experimentalProviders: { antigravity: true } });
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const probes: string[] = [];
+  let catalogs = 0, fail = false;
+  const resetsAt = new Date(now + 3_600_000).toISOString();
+  const evidence = new PoolEvidence(async () => { catalogs++; return []; }, async (accountId) => {
+    probes.push(accountId);
+    if (fail) throw new Error("synthetic failure");
+    return { accountId, provider: "antigravity" as const, status: "ok" as const, observedAt: new Date(now).toISOString(),
+      windows: [{ bucket: "gemini-5h", windowMinutes: 300, usedPercent: 100, remainingPercent: 0, resetsAt }] };
+  });
+  const owner = new OwnerService(store, new ControlRegistry(store), new Map(), evidence, () => {}, "http://127.0.0.1",
+    { active: () => 0, stop: () => {} });
+  const wait = async () => { while (owner.quotaChecking().length) await new Promise((resolve) => setImmediate(resolve)); };
+  let settled = 0;
+  evidence.reject("a", 429);
+  owner.probeAfterRejection("a", () => settled++);
+  owner.probeAfterRejection("a", () => settled++);
+  owner.probeAfterRejection("off", () => settled++);
+  assert.deepEqual(owner.quotaChecking(), ["a"]);
+  await wait();
+  assert.deepEqual(probes, ["a"]);
+  assert.equal(catalogs, 0);
+  assert.equal(settled, 1);
+  assert.deepEqual(evidence.get("a").quota?.windows.map(w => [w.bucket, w.usedPercent, w.resetsAt]), [["gemini-5h", 100, resetsAt]]);
+  assert.equal(evidence.get("a").blocked, "cooldown", "the rejection's cooldown stands");
+  now += REJECTION_QUOTA_PROBE_MS - 1;
+  owner.probeAfterRejection("a", () => settled++);
+  await wait();
+  assert.equal(probes.length, 1, "debounced for a minute");
+  now += 1; fail = true;
+  owner.probeAfterRejection("a", () => settled++);
+  await wait();
+  assert.equal(probes.length, 2);
+  assert.equal(settled, 2, "a failed probe still settles");
+  assert.match(evidence.get("a").error ?? "", /^Quota refresh unavailable/);
 });
 
 test("owner overview caches cache health for 30 seconds and the explicit operation refreshes it", async t => {

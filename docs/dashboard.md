@@ -337,13 +337,17 @@ no accounts it links to Accounts.
   visible range, collapsed under the chart. It doubles as the accessible
   table view, and as relief for two light-mode colours below 3:1 contrast.
 - **Quota graph** (account scope): used percent per window, holding the last
-  sample until the next one.
+  sample until the next one, shortest window first in the legend.
 - **Accounts table:** live input/output rates (uploaded/downloaded in Bytes mode), streams, quota meters, time
   since the last request, and a sparkline per second of the series the chart
   shows, over the selected range from the router's history, on one scale shared by
   every row; its header names the range, and hovering shows the account's
   total and peak. Rows are not interactive; the accounts in the chosen
-  scope are tinted.
+  scope are tinted. Quota meters list the shortest window first (Antigravity
+  `5h`, `7d`, `3p 7d`; Claude `5h`, `7d all`, `7d Fable`); equal lengths put
+  the account-wide window before model-scoped and third-party ones. For the
+  owner, the **Quota used** header has a Refresh button (hidden for view-only
+  access) that checks every enabled account now.
 - **Recent requests or sessions:** a toggle between the two, both following
   the scope. Requests show time, client → account, model, input tokens with
   the cache share, output (`~` while estimated), duration and status; active
@@ -370,7 +374,34 @@ Rendering follows rstorrent's `SpeedPanel.tsx` and `speed-geometry.ts`:
 - Series use the reference categorical palette in fixed order. It was
   validated for adjacency against this app's light and dark surfaces.
 
-The tab subscribes only while it is visible.
+The tab subscribes only while it is selected and the page is not hidden
+(`document.visibilityState`), so a background browser tab or a minimized window
+does not keep the router polling.
+
+### Quota freshness
+
+`OwnerService.refreshStaleQuota` in `src/owner.ts`. An owner's `live`
+subscription asks the router for quota, and the router reads it with the
+provider CLI's quota read alone, never the catalog, so Antigravity starts no
+`agy acp` process for display:
+
+- **Opening the dashboard**, or returning to its browser tab, which subscribes
+  again, rereads readings older than 60 seconds
+  (`DISPLAY_QUOTA_OPEN_STALE_MS`). A failed attempt counts as a reading, so
+  reconnects and tab switches cannot probe an account more than once a minute.
+- **While it stays open**, every 30 seconds it rereads readings older than
+  2 minutes (`DISPLAY_QUOTA_STALE_MS`, matched by the UI's `QUOTA_STALE_MS`,
+  past which a reading is faded with its age).
+- **A window whose reset passed** since the last reading is reread at the next check.
+- **The Refresh button** (`accounts/refresh-quotas`, owner only) rereads
+  readings older than 10 seconds.
+- **A 429** from the provider rereads that account's quota in the background,
+  at most once a minute per account, so a provider without quota headers
+  (Antigravity) shows the window used up and its reset.
+
+Up to four accounts are read at once, sharing the router's limit of four reads
+with admission; each row updates as its read finishes, and reads "checking…"
+until then. Proxied responses' rate-limit headers also count as readings.
 
 ## Verification
 

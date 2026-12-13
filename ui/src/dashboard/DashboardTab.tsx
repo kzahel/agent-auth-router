@@ -1,14 +1,16 @@
 // Dashboard tab: live totals, a tiered traffic graph, per-account rows and
 // recent activity. Everything here is provider-reported metadata; output
 // marked "~" includes a live estimate the provider has not yet replaced.
-// The tab subscribes only while it is shown.
+// The tab subscribes only while it is shown and the page is not hidden, so a
+// backgrounded browser tab or minimized window does not keep the router polling;
+// subscribing again asks the router to recheck quota at once.
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import type { GraphMessage, TrafficGraph } from "../chart/traffic-graph.ts";
 import { useApp, useRouterView } from "../app/context.tsx";
 import { accountName } from "../lib/accounts.ts";
 import { formatBytes, formatCost, formatNumber } from "../lib/format.ts";
-import { quotaLabel, quotaVisible } from "../lib/quota.ts";
+import { quotaLabel, quotaVisible, sortQuotaWindows } from "../lib/quota.ts";
 import type { ActivityData, Counter, LiveSnapshot, Overview, RangeCost, RequestEntry, SessionSummary } from "../protocol/types.ts";
 import ui from "../styles/ui.module.css";
 import { AccountsTable } from "./AccountsTable.tsx";
@@ -22,9 +24,12 @@ const seriesColor = (key: SeriesKey) => `var(--series-${SERIES[key].slot})`;
 
 interface Stored { sessions: SessionSummary[] | undefined; stored: boolean; cost: RangeCost | undefined }
 
-export function DashboardTab({ visible, onAddAccount }: { visible: boolean; onAddAccount(): void }) {
-  const { client } = useApp();
-  const { overview } = useRouterView();
+export function DashboardTab({ visible: selected, onAddAccount }: { visible: boolean; onAddAccount(): void }) {
+  const { client, native } = useApp();
+  const { overview, access } = useRouterView();
+  const pageVisible = usePageVisible();
+  const visible = selected && pageVisible;
+  const readOnly = !native && access === "viewer";
   const [view, change, reset] = useView();
   const { range, units, activity } = view;
   const hidden = useMemo(() => new Set(view.hidden), [view.hidden]);
@@ -44,7 +49,13 @@ export function DashboardTab({ visible, onAddAccount }: { visible: boolean; onAd
   const [quotaKeys, setQuotaKeys] = useState<string[]>([]);
   const [quotaSampleKeys, setQuotaSampleKeys] = useState<string[]>([]);
   const showFableQuota = overview?.showFableQuota;
-  const shownQuotaKeys = useMemo(() => quotaKeys.filter(key => quotaVisible(key.slice(6), showFableQuota)), [quotaKeys, showFableQuota]);
+  // Shortest window first, as in the account rows; lengths come from the scoped account.
+  const scopedWindows = overview?.accounts.find(a => `account:${a.id}` === scope)?.windows;
+  const shownQuotaKeys = useMemo(() => {
+    const minutes = new Map(scopedWindows?.map(w => [w.bucket, w.windowMinutes]));
+    return sortQuotaWindows(quotaKeys.filter(key => quotaVisible(key.slice(6), showFableQuota)).map(key => ({ key, bucket: key.slice(6), windowMinutes: minutes.get(key.slice(6)) ?? null })))
+      .map(w => w.key);
+  }, [quotaKeys, showFableQuota, scopedWindows]);
   // Bumped when the graph's data changes, which the legend and values read.
   const [, setHistoryVersion] = useState(0);
   // Bumped to subscribe again when an append does not continue the data.
@@ -246,7 +257,8 @@ export function DashboardTab({ visible, onAddAccount }: { visible: boolean; onAd
       <h2 className={styles.heading}>Accounts</h2>
       {accounts.length ? (
         <AccountsTable accounts={accounts} live={live} traffic={traffic} requests={requests} units={units} span={span}
-          seriesNames={shown.map(key => SERIES[key].label.toLowerCase())} showFableQuota={showFableQuota} inScope={(id) => inScope(id)} />
+          seriesNames={shown.map(key => SERIES[key].label.toLowerCase())} showFableQuota={showFableQuota} inScope={(id) => inScope(id)}
+          onRefreshQuota={readOnly ? undefined : () => client.call("accounts/refresh-quotas", {})} />
       ) : (
         <p className={ui.hint}>No accounts yet. <button type="button" onClick={onAddAccount}>Add an account</button></p>
       )}
@@ -276,6 +288,17 @@ export function DashboardTab({ visible, onAddAccount }: { visible: boolean; onAd
       </div>
     </>
   );
+}
+
+/** False while the browser tab is in the background or the window is minimized. */
+function usePageVisible(): boolean {
+  const [shown, setShown] = useState(() => document.visibilityState !== "hidden");
+  useEffect(() => {
+    const update = () => setShown(document.visibilityState !== "hidden");
+    document.addEventListener("visibilitychange", update);
+    return () => document.removeEventListener("visibilitychange", update);
+  }, []);
+  return shown;
 }
 
 function scopeOptions(overview: Overview | undefined): [string, string][] {

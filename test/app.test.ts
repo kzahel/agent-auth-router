@@ -7,11 +7,11 @@ import { join } from "node:path";
 import type { Duplex } from "node:stream";
 import { test } from "node:test";
 import { generateGatewayToken, hashGatewayToken } from "../src/gateway-auth.ts";
-import { ownerRequest } from "../src/owner.ts";
+import { DISPLAY_QUOTA_OPEN_STALE_MS, DISPLAY_QUOTA_STALE_MS, ownerRequest } from "../src/owner.ts";
 import { startRouter } from "../src/runtime.ts";
 import { StateStore } from "../src/state.ts";
 import { servedFiles, startDashboard } from "../src/dashboard.ts";
-import { AppHub, UI_OPERATIONS } from "../src/app.ts";
+import { AppHub, UI_OPERATIONS, VIEWER_OPERATIONS } from "../src/app.ts";
 import { Metrics } from "../src/metrics.ts";
 import { captureLogs, mockUpstream, tempDir, uiBuild, waitFor, writeClaudeCredentials } from "./support.ts";
 
@@ -353,21 +353,42 @@ test("public dashboard allows passive HTTP and WebSocket reads, but management r
 
 test("viewer live subscriptions never schedule provider probes; owner subscriptions still do", t => {
   t.mock.timers.enable({ apis: ["Date", "setInterval"] });
-  let probes = 0;
+  const probes: (number | undefined)[] = [];
   const metrics = new Metrics();
-  const hub = new AppHub({ refreshStaleQuota: () => { probes++; }, quotaChecking: () => [] } as never, metrics, () => "synthetic");
+  const hub = new AppHub({ refreshStaleQuota: (_settled: unknown, options?: { staleMs?: number }) => { probes.push(options?.staleMs); }, quotaChecking: () => [] } as never, metrics, () => "synthetic");
   t.after(() => { hub.close(); metrics.close(); });
   const transport = { send() {}, close() {} };
   const viewer = hub.open("web", transport, true, "viewer");
   viewer.receive(JSON.stringify({ id: 1, subscribe: "live" }));
   t.mock.timers.tick(31_000);
-  assert.equal(probes, 0);
+  assert.equal(probes.length, 0);
   const owner = hub.open("web", transport, true);
   owner.receive(JSON.stringify({ id: 1, subscribe: "live" }));
-  assert.equal(probes, 1);
+  assert.deepEqual(probes, [DISPLAY_QUOTA_OPEN_STALE_MS], "opening the dashboard asks for readings older than a minute");
+  t.mock.timers.tick(31_000);
+  assert.deepEqual(probes, [DISPLAY_QUOTA_OPEN_STALE_MS, DISPLAY_QUOTA_STALE_MS], "staying open asks for readings older than two");
+  // A hidden tab unsubscribes; coming back subscribes again and asks at once.
+  owner.receive(JSON.stringify({ id: 2, unsubscribe: 1 }));
+  owner.receive(JSON.stringify({ id: 3, subscribe: "live" }));
+  assert.equal(probes.at(-1), DISPLAY_QUOTA_OPEN_STALE_MS);
+  const count = probes.length;
   owner.close();
   t.mock.timers.tick(31_000);
-  assert.equal(probes, 1, "remaining viewers do not keep provider probing alive");
+  assert.equal(probes.length, count, "remaining viewers do not keep provider probing alive");
+});
+
+test("the dashboard's quota Refresh is an owner operation", async () => {
+  assert.ok(UI_OPERATIONS.has("accounts/refresh-quotas"));
+  assert.ok(!VIEWER_OPERATIONS.has("accounts/refresh-quotas"));
+  const calls: string[] = [];
+  const metrics = new Metrics();
+  const hub = new AppHub({ operation: async (operation: string) => { calls.push(operation); return { checking: [] }; }, quotaChecking: () => [] } as never, metrics, () => "synthetic");
+  try {
+    await assert.rejects(hub.call("web", "accounts/refresh-quotas", {}, "viewer"), (error: { status?: number }) => error.status === 401);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(await hub.call("web", "accounts/refresh-quotas", {}, "owner"), { checking: [] });
+    assert.deepEqual(calls, ["accounts/refresh-quotas"]);
+  } finally { hub.close(); metrics.close(); }
 });
 
 test("dev mode reloads signed-in browsers when a served UI file changes", { skip }, async (t) => {

@@ -2,7 +2,8 @@ import { useEffect, useRef } from "react";
 import { sparkline } from "../chart/traffic-graph.ts";
 import { accountName } from "../lib/accounts.ts";
 import { ago, formatBytes, formatNumber } from "../lib/format.ts";
-import { QUOTA_STALE_MS, elapsedPercent, quotaLabel, quotaVisible, tenth } from "../lib/quota.ts";
+import { ActionButton } from "../components/ActionButton.tsx";
+import { QUOTA_STALE_MS, elapsedPercent, quotaLabel, quotaVisible, sortQuotaWindows, tenth } from "../lib/quota.ts";
 import type { Account, ActivityData, Counter, LiveSnapshot, QuotaWindow, RequestEntry } from "../protocol/types.ts";
 import ui from "../styles/ui.module.css";
 import styles from "./dashboard.module.css";
@@ -13,9 +14,10 @@ const sent = (rate: Record<Counter, number>) => rate.input + rate.cacheRead + ra
 
 /**
  * One row per account: rates, streams, quota and recent traffic. Rows in
- * the selected scope are highlighted; the table itself is not interactive.
+ * the selected scope are highlighted; only the owner's quota Refresh button
+ * in the header is interactive.
  */
-export function AccountsTable({ accounts, live, traffic, requests, units, span, seriesNames, showFableQuota, inScope }: {
+export function AccountsTable({ accounts, live, traffic, requests, units, span, seriesNames, showFableQuota, inScope, onRefreshQuota }: {
   accounts: Account[];
   live: LiveSnapshot | undefined;
   /** Per account, the chart's shown series per second over the range. */
@@ -27,6 +29,8 @@ export function AccountsTable({ accounts, live, traffic, requests, units, span, 
   seriesNames: string[];
   showFableQuota: boolean | undefined;
   inScope(accountId: string): boolean;
+  /** Checks every enabled account's quota now; absent for view-only access. */
+  onRefreshQuota?: (() => unknown) | undefined;
 }) {
   const scheme = useColorScheme();
   // One scale for every row, so line heights compare across accounts.
@@ -44,7 +48,15 @@ export function AccountsTable({ accounts, live, traffic, requests, units, span, 
             <th scope="col" title={units === "tokens" ? "Input / output tokens per second" : "Uploaded / downloaded per second"}>
               {units === "tokens" ? "In / out per s" : "Up / down per s"}</th>
             <th scope="col">Streams</th>
-            <th scope="col" title="Share of each quota window used. The mark shows how much of the window has passed.">Quota used</th>
+            <th scope="col" title="Share of each quota window used, shortest window first. The mark shows how much of the window has passed.">
+              <div className={styles.quotaHeading}>
+                <span>Quota used</span>
+                {onRefreshQuota && (
+                  <ActionButton className={styles.refreshQuota} action={onRefreshQuota} aria-label="Refresh quota"
+                    aria-busy={!!live?.quotaChecking?.length} title="Check every enabled account's quota now">↻</ActionButton>
+                )}
+              </div>
+            </th>
             <th scope="col">Last request</th>
             <th scope="col" title={series}>{`${units === "tokens" ? "Tokens" : "Bytes"}/s · last ${span}`}</th>
           </tr>
@@ -103,7 +115,7 @@ function Sparkline({ values, max, scheme }: { values: (number | null)[]; max: nu
 // lands; the age sits over the bars so the row never changes height. A
 // reading whose window has since reset is faded the same way: its use is gone.
 export function QuotaCell({ windows, at, checking, error }: { windows: QuotaWindow[] | undefined; at: number; checking: boolean; error: string | undefined }) {
-  const shown = (windows ?? []).filter(w => w.usedPercent != null);
+  const shown = sortQuotaWindows((windows ?? []).filter(w => w.usedPercent != null));
   if (!shown.length) {
     return <td title={!checking && error ? error : ""}><div className={styles.quotaEmpty}>{checking ? "checking…" : error ? "check failed" : "not checked"}</div></td>;
   }

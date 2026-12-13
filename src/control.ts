@@ -1040,6 +1040,7 @@ export async function startControl(store: StateStore, origin: string, coordinato
     owner.extensions.metrics = metrics;
     owner.extensions.readQuotas = readQuotas;
     const liveHub = hub = new AppHub(owner, metrics, () => registry.routerId);
+    owner.extensions.notifyChange = () => liveHub.notifyChange();
     registry.onChange = () => liveHub.notifyChange();
     store.onWrite = () => liveHub.notifyChange();
     appSocket = await startAppSocket(join(store.dir, "app.sock"), liveHub);

@@ -2,12 +2,27 @@ import type { QuotaWindow } from "../protocol/types.ts";
 
 // Matches the router's DISPLAY_QUOTA_STALE_MS: an open dashboard has it
 // reprobe readings this old, so older ones are drawn as last known.
-export const QUOTA_STALE_MS = 15 * 60_000;
+export const QUOTA_STALE_MS = 2 * 60_000;
 
 export const FABLE_QUOTA_BUCKET = "seven_day_fable";
 
 export function quotaVisible(bucket: string, showFableQuota: boolean | undefined): boolean {
   return showFableQuota !== false || bucket !== FABLE_QUOTA_BUCKET;
+}
+
+/** The account-wide windows each provider reports; others are model-scoped or third-party. */
+const GENERAL_BUCKETS = /^(?:five_hour|seven_day|codex:(?:primary|secondary)|gemini-(?:5h|weekly))$/;
+const bucketRank = (bucket: string) => GENERAL_BUCKETS.test(bucket) ? 0 : bucket.startsWith("3p-") ? 2 : 1;
+
+/**
+ * Shortest window first, so the one that runs out soonest leads; windows of
+ * unknown length last. Equal lengths put the account-wide window before
+ * model-scoped and third-party ones (`seven_day` before `seven_day_fable`,
+ * `gemini-weekly` before `3p-weekly`), then sort by name.
+ */
+export function sortQuotaWindows<T extends { bucket: string; windowMinutes?: number | null }>(windows: readonly T[]): T[] {
+  const minutes = (w: T) => w.windowMinutes ?? Infinity;
+  return [...windows].sort((a, b) => minutes(a) - minutes(b) || bucketRank(a.bucket) - bucketRank(b.bucket) || a.bucket.localeCompare(b.bucket));
 }
 
 /** Compact labels for quota meters and the account's quota chart. */

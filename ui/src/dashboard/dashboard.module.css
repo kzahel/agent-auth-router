@@ -51,6 +51,10 @@
 .accounts th:nth-child(4) { width: 168px; }
 .accounts th:nth-child(5) { width: 80px; }
 .accounts th:nth-child(6) { width: 96px; }
+/* The header's label with the owner's compact Refresh button at its end. */
+.quotaHeading { display: flex; align-items: flex-end; justify-content: space-between; gap: 4px; }
+.refreshQuota { padding: 0 6px; min-height: 0; font-size: 12px; line-height: 18px; }
+.refreshQuota[aria-busy="true"] { cursor: progress; }
 /* Name over provider, each cut short rather than wrapped; the cell's title has both. */
 .accountName, .accountDetail { overflow: hidden; text-overflow: ellipsis; }
 .accountDetail { color: var(--muted); font-size: 11px; }

@@ -17,14 +17,23 @@ describe("quota cell", () => {
     expect(cell({ windows: [{ ...window, usedPercent: null }], at: NaN, checking: false, error: undefined }).textContent).toBe("not checked");
   });
 
-  it("marks warning levels, and fades readings older than fifteen minutes with their age", () => {
+  it("marks warning levels, and fades readings older than two minutes with their age", () => {
     const fresh = cell({ windows: [window, { ...window, bucket: "seven_day", usedPercent: 120 }], at: Date.now(), checking: false, error: undefined });
     const meters = fresh.querySelectorAll("[data-bucket]");
     expect([...meters].map(m => m.getAttribute("data-level"))).toEqual(["warning", "critical"]);
     expect([...meters].map(m => m.textContent)).toEqual(["5h85%", "7d all100%"]);
     expect(within(fresh).queryByText(/as of/)).toBeNull();
-    const old = cell({ windows: [window], at: Date.now() - 20 * 60_000, checking: false, error: undefined });
-    expect(within(old).getByText("as of 20 min ago")).toBeTruthy();
+    expect(within(cell({ windows: [window], at: Date.now() - 60_000, checking: false, error: undefined })).queryByText(/as of/)).toBeNull();
+    const old = cell({ windows: [window], at: Date.now() - 3 * 60_000, checking: false, error: undefined });
+    expect(within(old).getByText("as of 3 min ago")).toBeTruthy();
+  });
+
+  it("shows the shortest window on top", () => {
+    const at = Date.now();
+    const antigravity = cell({ windows: [{ ...window, bucket: "3p-weekly", windowMinutes: 10_080 }, { ...window, bucket: "gemini-weekly", windowMinutes: 10_080 }, { ...window, bucket: "gemini-5h" }], at, checking: false, error: undefined });
+    expect([...antigravity.querySelectorAll("[role=meter]")].map(m => m.getAttribute("aria-label"))).toEqual(["5h", "7d", "3p 7d"]);
+    const claude = cell({ windows: [{ ...window, bucket: "seven_day_fable", windowMinutes: 10_080 }, { ...window, bucket: "seven_day", windowMinutes: 10_080 }, window], at, checking: false, error: undefined });
+    expect([...claude.querySelectorAll("[role=meter]")].map(m => m.getAttribute("aria-label"))).toEqual(["5h", "7d all", "7d Fable"]);
   });
 
   it("fades a fresh reading whose window has since reset, without a warning level", () => {

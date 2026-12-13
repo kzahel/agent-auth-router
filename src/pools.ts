@@ -95,6 +95,7 @@ export interface Pool {
 }
 export const QUOTA_FRESH_MS = 120_000;
 const QUOTA_REFRESH_UNAVAILABLE = "Quota refresh unavailable";
+const LOGIN_ENDED = "Login expired or was cleared; sign in again";
 /** A failed quota probe, which a later successful quota observation clears. */
 const quotaRefreshFailed = (error: string | null | undefined) => !!error?.startsWith(QUOTA_REFRESH_UNAVAILABLE);
 export const CATALOG_FRESH_MS = 60_000;
@@ -468,7 +469,9 @@ export class PoolEvidence {
   }
   private readonly values = new Map<string, Observation>();
   private readonly jobs = new Map<string, Promise<Observation>>();
-  active(): number { return this.jobs.size; }
+  /** Quota-only reads (refreshQuota); they share the four-read limit with `jobs`. */
+  private readonly quotaJobs = new Map<string, Promise<Observation>>();
+  active(): number { return this.jobs.size + this.quotaJobs.size; }
   private readonly retryAt = new Map<string, number>();
   private readonly catalog: (id: string) => Promise<CatalogModel[]>;
   private readonly quota: (id: string) => Promise<QuotaRead>;
@@ -538,8 +541,8 @@ export class PoolEvidence {
       for (let id = queue.shift(); id; id = queue.shift()) {
         signal.throwIfAborted();
         if (!allowed(id) || !this.needsRefresh(provider, model, id, Date.now(), credits, sessionSize)) continue;
-        while (!this.jobs.has(id) && this.jobs.size >= 4) {
-          await wait(Promise.race([...this.jobs.values()].map(job => job.catch(() => undefined))));
+        while (!this.jobs.has(id) && this.active() >= 4) {
+          await wait(Promise.race([...this.jobs.values(), ...this.quotaJobs.values()].map(job => job.catch(() => undefined))));
           signal.throwIfAborted();
         }
         if (allowed(id) && this.needsRefresh(provider, model, id, Date.now(), credits, sessionSize)) await wait(this.refresh(id).catch(() => undefined));
@@ -610,7 +613,7 @@ export class PoolEvidence {
   refresh(id: string): Promise<Observation> {
     const pending = this.jobs.get(id);
     if (pending) return pending;
-    if (this.jobs.size >= 4) return Promise.reject(new Error("quota refresh busy"));
+    if (this.active() >= 4) return Promise.reject(new Error("quota refresh busy"));
     if ((this.retryAt.get(id) ?? 0) > Date.now()) return Promise.resolve(this.get(id));
     const before = this.get(id), generation = this.generations.get(id);
     const job = (async () => {
@@ -635,7 +638,7 @@ export class PoolEvidence {
       const refusal = catalog.status === "rejected" ? catalog.reason as { message?: unknown; details?: { code?: unknown } } | undefined : undefined;
       const quotaLoginEnded = quota.status === "fulfilled" && quota.value.loginRequired === true;
       const loginEnded = refusal?.details?.code === "login_required" || quotaLoginEnded;
-      const error = loginEnded ? "Login expired or was cleared; sign in again"
+      const error = loginEnded ? LOGIN_ENDED
         // The owner left this provider off, so neither read was sent; say so, not that the account failed.
         : refusal?.details?.code === "provider_disabled" && typeof refusal.message === "string" ? refusal.message
         : catalog.status === "rejected" ? "Account catalog unavailable"
@@ -659,6 +662,52 @@ export class PoolEvidence {
       return result;
     })().finally(() => this.jobs.delete(id));
     this.jobs.set(id, job);
+    return job;
+  }
+  /**
+   * A quota read alone, for display and after a rejection: no catalog read, so
+   * Antigravity starts no `agy acp` process. Models and the catalog time are
+   * kept, and so is a catalog error, which only a catalog read can clear. A
+   * full refresh under way answers for it; it shares refresh's limit of four reads.
+   * `afterRejection` reads even within a second of a successful read, which a
+   * rejection has just contradicted; a failed read's backoff still holds.
+   */
+  refreshQuota(id: string, options: { afterRejection?: boolean } = {}): Promise<Observation> {
+    const pending = this.jobs.get(id) ?? this.quotaJobs.get(id);
+    if (pending) return pending;
+    if (this.active() >= 4) return Promise.reject(new Error("quota refresh busy"));
+    const backoff = !options.afterRejection || quotaRefreshFailed(this.get(id).error);
+    if (backoff && (this.retryAt.get(id) ?? 0) > Date.now()) return Promise.resolve(this.get(id));
+    const before = this.get(id), generation = this.generations.get(id);
+    const job = (async () => {
+      const [quota] = await Promise.allSettled([this.quota(id)]);
+      if (generation !== this.generations.get(id)) return this.get(id);
+      const { blocked, cooldownUntil, ...previous } = this.get(id), attemptedAt = new Date(Date.now()).toISOString();
+      const snapshot = quota.status === "fulfilled" && quota.value.status === "ok" ? snapshotOf(quota.value) : null;
+      const read = quota.status === "fulfilled" ? quota.value : undefined;
+      const loginEnded = read?.loginRequired === true;
+      // A quota read that worked proves the login, so it also clears a login error.
+      const own = (e: string | null) => quotaRefreshFailed(e) || e === LOGIN_ENDED;
+      const error = loginEnded ? LOGIN_ENDED
+        : snapshot ? (own(previous.error) ? null : previous.error)
+        : previous.error && !own(previous.error) ? previous.error
+        : read?.error ? `${QUOTA_REFRESH_UNAVAILABLE}: ${read.error}` : QUOTA_REFRESH_UNAVAILABLE;
+      const claudeUsageObservedAt = snapshot?.provider === "claude" ? snapshot.observedAt : previous.claudeUsageObservedAt;
+      const result: Observation = { ...previous,
+        quota: snapshot ? { ...snapshot, source: "probe" } : previous.quota,
+        ...(claudeUsageObservedAt ? { claudeUsageObservedAt } : {}),
+        catalogAt: loginEnded ? null : previous.catalogAt,
+        attemptedAt, error,
+        ...(read?.cliModels ? { cliModels: read.cliModels, cliModelsAt: attemptedAt } : {}),
+        ...(loginEnded ? { blocked: "auth-unavailable" as const, cooldownUntil: new Date(Date.now() + 60_000).toISOString() }
+          : blocked && (this.get(id) !== before || error || Date.parse(cooldownUntil!) > Date.now()) ? { blocked, cooldownUntil: cooldownUntil! } : {}),
+      };
+      this.values.set(id, result);
+      if (snapshot) { this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, result, { source: "probe", windows: snapshot.windows, ...(read?.probeMeta ? { meta: read.probeMeta } : {}) }); }
+      this.retryAt.set(id, Date.now() + (snapshot ? 1000 : Math.max(5, Math.min(read?.retryAfterSeconds ?? 5, 3600)) * 1000));
+      return result;
+    })().finally(() => this.quotaJobs.delete(id));
+    this.quotaJobs.set(id, job);
     return job;
   }
 }

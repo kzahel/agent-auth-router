@@ -131,6 +131,8 @@ export async function startRouter(store: StateStore, quotaOptions: QuotaReadOpti
         ...(rejectionMeta ? { meta: rejectionMeta } : {}),
       });
     }
+    // Providers without quota headers (Antigravity) show a 429's used-up window and reset only on a read.
+    if (status === 429) control.owner.probeAfterRejection(accountId, () => control?.hub.notifyChange());
     // Every successful proxied turn (or upgraded WebSocket handshake) is quota evidence; rejections keep their cooldown path.
     if (provider && headers && (status === 101 || (status >= 200 && status < 300))) control.evidence.observe(accountId, provider, headers, Date.now(), requestId);
   } });

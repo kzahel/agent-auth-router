@@ -1,6 +1,6 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import type { RequestEntry } from "../protocol/types.ts";
 import { account, fakeApp, overview } from "../test/fake-app.tsx";
 import { DashboardTab } from "./DashboardTab.tsx";
@@ -16,7 +16,7 @@ const entry = (change: Partial<RequestEntry>): RequestEntry => ({
   estimated: false, cost: null, costFlags: 0, ...change,
 });
 
-async function dashboard(visible = true) {
+async function dashboard(visible = true, access: "owner" | "viewer" = "owner") {
   // What the router keeps, newest first, for snapshots after resubscribing.
   const recent: RequestEntry[] = [];
   const app = await fakeApp({
@@ -28,7 +28,7 @@ async function dashboard(visible = true) {
         : { cost: 1.5, low: 1, requests: 3, unpriced: 0, estimated: 0 },
       prices: { date: "2026-10-14" },
     }),
-  }, { snapshots: { history, requests: () => ({ requests: [...recent] }), live: () => ({ at: Date.now(), epoch: "e", scopes: {} }), activity: () => ({ accounts: {} }) } });
+  }, { access, snapshots: { history, requests: () => ({ requests: [...recent] }), live: () => ({ at: Date.now(), epoch: "e", scopes: {} }), activity: () => ({ accounts: {} }) } });
   await app.router.reload();
   const view = app.render(<DashboardTab visible={visible} onAddAccount={() => {}} />);
   const request = (entry: RequestEntry) => {
@@ -39,7 +39,51 @@ async function dashboard(visible = true) {
   return { app, view, request };
 }
 
+let pageState: DocumentVisibilityState = "visible";
+Object.defineProperty(document, "visibilityState", { configurable: true, get: () => pageState });
+const setPage = (state: DocumentVisibilityState) => { pageState = state; document.dispatchEvent(new Event("visibilitychange")); };
+
 describe("DashboardTab", () => {
+  afterEach(() => { pageState = "visible"; });
+
+  it("stops subscribing while the page is hidden and subscribes again when it returns", async () => {
+    const { app } = await dashboard();
+    await waitFor(() => expect(app.subscribed("live")).toHaveLength(1));
+    expect(app.subscribed("activity")).toHaveLength(1);
+    setPage("hidden");
+    await waitFor(() => expect(app.subscribed("live")).toHaveLength(0));
+    expect(app.subscribed("history")).toHaveLength(0);
+    expect(app.subscribed("activity")).toHaveLength(0);
+    setPage("visible");
+    await waitFor(() => expect(app.subscribed("live")).toHaveLength(1));
+    expect(app.subscribed("history")).toHaveLength(1);
+    expect(app.subscribed("activity")).toHaveLength(1);
+  });
+
+  it("does not subscribe when the page returns while another tab is selected", async () => {
+    const { app } = await dashboard(false);
+    setPage("hidden");
+    setPage("visible");
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(app.subscribed("live")).toHaveLength(0);
+  });
+
+  it("offers the owner a quota Refresh button that checks every enabled account", async () => {
+    const { app } = await dashboard();
+    const accounts = document.getElementById("dash-accounts")!;
+    const refresh = within(accounts).getByRole("button", { name: "Refresh quota" });
+    expect(refresh.closest("th")!.textContent).toContain("Quota used");
+    await userEvent.click(refresh);
+    await waitFor(() => expect(app.called("accounts/refresh-quotas")).toEqual([{ operation: "accounts/refresh-quotas", body: {} }]));
+  });
+
+  it("hides the quota Refresh button from view-only access", async () => {
+    const { app } = await dashboard(true, "viewer");
+    const accounts = document.getElementById("dash-accounts")!;
+    expect(within(accounts).queryByRole("button", { name: "Refresh quota" })).toBeNull();
+    expect(app.called("accounts/refresh-quotas")).toEqual([]);
+  });
+
   it("subscribes only while shown", async () => {
     const { app, view } = await dashboard(false);
     expect(app.subscribed("history")).toEqual([]);

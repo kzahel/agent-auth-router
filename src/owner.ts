@@ -132,12 +132,28 @@ export interface OwnerLifecycle {
 export const RESTART_QUIET_MS = 5_000;
 const RESTART_POLL_MS = 500;
 const CACHE_HEALTH_TTL_MS = 30_000;
-/** An open dashboard reprobes an account's quota at most this often. */
-export const DISPLAY_QUOTA_STALE_MS = 15 * 60_000;
+/** While a dashboard stays open, it reprobes an account's quota at most this often. */
+export const DISPLAY_QUOTA_STALE_MS = 2 * 60_000;
+/** Opening the dashboard, or returning to its tab, reprobes readings this old. A failed
+ * attempt counts as a reading, so reconnects and tab switches cannot probe an account more
+ * than once in this interval. */
+export const DISPLAY_QUOTA_OPEN_STALE_MS = 60_000;
+/** The dashboard's Refresh button reprobes readings this old, so repeated clicks cannot hammer upstream. */
+export const MANUAL_QUOTA_STALE_MS = 10_000;
+/** After a provider refuses a request with 429, its quota is reread at most this often per account. */
+export const REJECTION_QUOTA_PROBE_MS = 60_000;
+/** Display probes in flight at once, across accounts. */
+const DISPLAY_QUOTA_CONCURRENCY = 4;
+export interface StaleQuotaOptions {
+  /** Probe readings at least this old; DISPLAY_QUOTA_STALE_MS by default. */
+  staleMs?: number;
+}
 
 export class OwnerService {
   /** Optional services attached after construction by the runtime. */
-  extensions: { metrics?: Metrics; dashboard?: DashboardControl; publicOrigin?: string; readQuotas?: (account: AccountConfig) => Promise<QuotaSnapshot> } = {};
+  extensions: { metrics?: Metrics; dashboard?: DashboardControl; publicOrigin?: string; readQuotas?: (account: AccountConfig) => Promise<QuotaSnapshot>;
+    /** Tells live dashboards that quota changed, as each owner-started probe settles. */
+    notifyChange?: () => void } = {};
   private readonly token: string;
   private readonly store: StateStore;
   private readonly registry: ControlRegistry;
@@ -148,8 +164,12 @@ export class OwnerService {
   private readonly lifecycle: OwnerLifecycle;
   private cacheHealthSnapshot: { at: number; report: CacheHealthReport | undefined } | undefined;
   private restartTimer: NodeJS.Timeout | undefined;
-  private displayRefresh: Promise<void> | undefined;
-  private displayChecking: string | undefined;
+  /** Accounts waiting for a display probe, each with the age that makes it due. */
+  private readonly displayQueue = new Map<string, { staleMs: number; settled: () => void }>();
+  private displayWorkers = 0;
+  /** Accounts whose quota an owner-started probe is reading now. */
+  private readonly displayChecking = new Set<string>();
+  private readonly rejectionProbes = new Map<string, number>();
   private readonly terminals = new Map<string, TerminalLogin>();
   private readonly logins = new Map<
     string,
@@ -608,6 +628,10 @@ export class OwnerService {
       if (!this.extensions.readQuotas) throw new ControlError(409, "quota reads unavailable");
       return this.extensions.readQuotas(account);
     }
+    if (operation === "accounts/refresh-quotas") {
+      this.refreshStaleQuota(this.extensions.notifyChange ?? (() => {}), { staleMs: MANUAL_QUOTA_STALE_MS });
+      return { checking: this.quotaChecking() };
+    }
     if (operation === "accounts/refresh") {
       const account = this.account(body);
       if (account.enabled === false) throw new ControlError(409, "account disabled");
@@ -828,37 +852,75 @@ export class OwnerService {
     throw new ControlError(404, "unknown owner operation");
   }
   /**
-   * Dashboard demand: probes enabled accounts whose quota is unknown, was
-   * last observed or attempted DISPLAY_QUOTA_STALE_MS ago, or has a window
-   * that reset since then, one at a time. Claude's Fable window has its own
-   * observation time because inference only updates shared windows. A failed attempt counts, so an open
-   * dashboard costs at most one probe per account per interval or reset.
-   * Routing never waits on this; admission refreshes what it needs itself.
+   * Dashboard demand: quota-only probes of enabled accounts whose quota is
+   * unknown, was last observed or attempted `staleMs` ago (never less than
+   * MANUAL_QUOTA_STALE_MS), or has a window
+   * that reset since then, at most DISPLAY_QUOTA_CONCURRENCY at a time.
+   * Claude's Fable window has its own observation time because inference only
+   * updates shared windows. A failed attempt counts, so an open dashboard costs
+   * at most one probe per account per interval or reset. `settled` runs as each
+   * probe finishes. Routing never waits on this; admission refreshes what it needs itself.
    */
-  refreshStaleQuota(settled: () => void): void {
-    if (this.displayRefresh) return;
-    const enabled = () => this.store.loadAccounts().filter(a => a.enabled !== false && !a.retired);
-    const due = enabled().filter(a => this.quotaStale(a.id)).map(a => a.id);
-    if (!due.length) return;
-    this.displayRefresh = (async () => {
-      for (const id of due) {
-        if (!enabled().some(a => a.id === id) || !this.quotaStale(id)) continue;
-        this.displayChecking = id;
-        await this.evidence.refresh(id).catch(() => undefined);
-        settled();
-      }
-    })().finally(() => { this.displayRefresh = this.displayChecking = undefined; });
+  refreshStaleQuota(settled: () => void, options: StaleQuotaOptions = {}): void {
+    const staleMs = Math.max(options.staleMs ?? DISPLAY_QUOTA_STALE_MS, MANUAL_QUOTA_STALE_MS);
+    for (const account of this.enabledAccounts()) {
+      const id = account.id, queued = this.displayQueue.get(id);
+      if (this.displayChecking.has(id) || !this.quotaStale(id, staleMs)) continue;
+      if (!queued || staleMs < queued.staleMs) this.displayQueue.set(id, { staleMs, settled });
+    }
+    // Each worker takes its first account before the next one starts.
+    while (this.displayWorkers < DISPLAY_QUOTA_CONCURRENCY && this.displayQueue.size) {
+      this.displayWorkers++;
+      void this.displayWorker().finally(() => { this.displayWorkers--; });
+    }
   }
-  /** The account a dashboard-driven probe is reading now, if any. */
-  quotaChecking(): string[] { return this.displayChecking ? [this.displayChecking] : []; }
-  private quotaStale(id: string): boolean {
+  private async displayWorker(): Promise<void> {
+    for (let next = this.takeDisplay(); next; next = this.takeDisplay()) {
+      const [id, { staleMs, settled }] = next;
+      if (this.displayChecking.has(id) || !this.enabledAccounts().some(a => a.id === id) || !this.quotaStale(id, staleMs)) continue;
+      this.displayChecking.add(id);
+      try { await this.evidence.refreshQuota(id).catch(() => undefined); }
+      finally { this.displayChecking.delete(id); }
+      settled();
+    }
+  }
+  private takeDisplay(): [string, { staleMs: number; settled: () => void }] | undefined {
+    const next = this.displayQueue.entries().next();
+    if (next.done) return undefined;
+    this.displayQueue.delete(next.value[0]);
+    return next.value;
+  }
+  /**
+   * After a provider refuses a request with 429, reread the account's quota so a
+   * provider that sends no quota headers (Antigravity) shows it used up and
+   * when it resets. At most once per REJECTION_QUOTA_PROBE_MS per account;
+   * never for a disabled or retired account. Nothing waits on it.
+   */
+  probeAfterRejection(id: string, settled: () => void): void {
+    const now = Date.now(), last = this.rejectionProbes.get(id);
+    if (last !== undefined && now >= last && now - last < REJECTION_QUOTA_PROBE_MS) return;
+    const account = this.enabledAccounts().find(a => a.id === id);
+    if (!account || !this.store.providerEnabled(account.provider)) return;
+    this.rejectionProbes.set(id, now);
+    // An account another probe is reading joins that read.
+    const joined = this.displayChecking.has(id);
+    this.displayChecking.add(id);
+    void this.evidence.refreshQuota(id, { afterRejection: true }).catch(() => undefined).finally(() => {
+      if (!joined) this.displayChecking.delete(id);
+      settled();
+    });
+  }
+  private enabledAccounts(): AccountConfig[] { return this.store.loadAccounts().filter(a => a.enabled !== false && !a.retired); }
+  /** The accounts owner-started probes are reading now. */
+  quotaChecking(): string[] { return [...this.displayChecking]; }
+  private quotaStale(id: string, staleMs: number): boolean {
     const o = this.evidence.get(id), now = Date.now();
     const attempted = Date.parse(o.attemptedAt ?? "") || 0;
     const last = Math.max(Date.parse(o.quota?.observedAt ?? "") || 0, attempted);
     const fableAt = o.quota?.provider === "claude"
       ? Math.max(Date.parse(o.claudeUsageObservedAt ?? "") || 0, attempted) : last;
     // A reset after the last read or attempt makes the reading wrong, not just old.
-    return now - Math.min(last, fableAt) >= DISPLAY_QUOTA_STALE_MS || !!o.quota?.windows.some(w => {
+    return now - Math.min(last, fableAt) >= staleMs || !!o.quota?.windows.some(w => {
       const reset = Date.parse(w.resetsAt ?? "");
       return reset <= now && reset > (w.bucket === CLAUDE_FABLE_WEEKLY_BUCKET ? fableAt : last);
     });

@@ -9,7 +9,7 @@ import net from "node:net";
 import { ControlError } from "./control.ts";
 import { errorText, log } from "./log.ts";
 import { COUNTERS, isMetric, isRange, isScope, RANGES, type Counter, type Metrics, type PartialBucket, type RangeName } from "./metrics.ts";
-import type { OwnerService } from "./owner.ts";
+import { DISPLAY_QUOTA_OPEN_STALE_MS, DISPLAY_QUOTA_STALE_MS, type OwnerService } from "./owner.ts";
 import { backgroundRoute } from "./providers.ts";
 
 export const APP_PROTOCOL = 1;
@@ -25,7 +25,7 @@ export const VIEWER_OPERATIONS: ReadonlySet<string> = new Set([
 export const UI_OPERATIONS: ReadonlySet<string> = new Set([
   "overview", "providers", "diagnostics", "profiles/discover", "profiles/inspect",
   "accounts/add", "accounts/set-nickname", "accounts/set-enabled", "accounts/removal-preview", "accounts/remove",
-  "accounts/refresh", "accounts/login", "accounts/login-status", "accounts/login-command", "accounts/open-login", "accounts/cancel-login",
+  "accounts/refresh", "accounts/refresh-quotas", "accounts/login", "accounts/login-status", "accounts/login-command", "accounts/open-login", "accounts/cancel-login",
   "pools/save", "pools/remove", "grants/save", "integrations/revoke", "stop", "crashes/acknowledge",
   "metrics/snapshot", "metrics/history", "requests/recent", "sessions/recent", "history/cost", "history/settings", "history/set-retention", "settings/request-compression",
   "settings/limit-resets", "settings/show-fable-quota", "settings/experimental-providers",
@@ -121,12 +121,14 @@ export class AppHub {
     finally { this.calls--; }
   }
   snapshot() { return { ...this.metrics.snapshot(), quotaChecking: this.owner.quotaChecking() }; }
-  /** Live dashboards ask for stale quota; the owner bounds how often it probes. */
-  demandQuota(force = false): void {
+  /** Live dashboards ask for stale quota; the owner bounds how often it probes.
+   * Opening a dashboard (`opened`) asks for readings older than a minute; one
+   * left open asks every QUOTA_DEMAND_INTERVAL_MS for readings older than two. */
+  demandQuota(opened = false): void {
     const now = Date.now();
-    if (!force && now - this.lastQuotaDemand < QUOTA_DEMAND_INTERVAL_MS) return;
+    if (!opened && now - this.lastQuotaDemand < QUOTA_DEMAND_INTERVAL_MS) return;
     this.lastQuotaDemand = now;
-    this.owner.refreshStaleQuota(() => this.notifyChange());
+    this.owner.refreshStaleQuota(() => this.notifyChange(), { staleMs: opened ? DISPLAY_QUOTA_OPEN_STALE_MS : DISPLAY_QUOTA_STALE_MS });
   }
   history(range: RangeName, scope: string, metrics: string[], after?: number) { return this.metrics.history(range, scope, metrics, after); }
   activity(range: RangeName, metrics: readonly Counter[]) { return this.metrics.activity(range, metrics); }

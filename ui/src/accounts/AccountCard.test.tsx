@@ -19,6 +19,16 @@ describe("AccountCard", () => {
     expect(screen.getAllByText("Reset time unknown · scope: all", { selector: "small" })).toHaveLength(2);
   });
 
+  it("lists the shortest quota window first", async () => {
+    const app = await fakeApp();
+    const window = (bucket: string, windowMinutes: number) => ({ bucket, windowMinutes, usedPercent: 10, remainingPercent: 90, resetsAt: null, scope: "gemini" });
+    app.render(<AccountCard {...props} account={account("agy", { provider: "antigravity", windows: [
+      window("3p-weekly", 10_080), window("gemini-weekly", 10_080), window("gemini-5h", 300),
+    ] })} />);
+    expect(screen.getAllByRole("progressbar").map(bar => bar.getAttribute("aria-label")))
+      .toEqual(["gemini-5h remaining", "gemini-weekly remaining", "3p-weekly remaining"]);
+  });
+
   it("shows limit resets with their expiry, an unknown read's reason, and nothing when not read", async () => {
     const app = await fakeApp();
     const expires = "2026-12-10T22:00:00.000Z";

@@ -85,8 +85,9 @@ Official CLI helpers -- login / refresh --> isolated credential stores
 - Each pool holds accounts for one provider. AAR reads quota on demand through
   the provider CLI and uses rate-limit headers when available. While the dashboard
   is open, AAR refreshes enabled accounts with missing or stale quota or a passed
-  reset, one account at a time. It keeps the last reading across restarts for
-  display. Routing decisions use fresh observations.
+  reset, up to four at a time (see [dashboard](docs/dashboard.md#quota-freshness)).
+  It keeps the last reading across restarts for display. Routing decisions use
+  fresh observations.
 - Token usage is read passively from each relayed response (numbers and the
   model name only), so the dashboard can graph traffic without changing the
   stream.

@@ -9,7 +9,7 @@ import { clientSessionId, EventLog, eventLogEnabled } from "../src/events.ts";
 import { generateGatewayToken, hashGatewayToken } from "../src/gateway-auth.ts";
 import { startRouter } from "../src/runtime.ts";
 import { StateStore, writePrivateJson } from "../src/state.ts";
-import { captureLogs, FIXTURES, mockUpstream, tempDir, writeClaudeCredentials } from "./support.ts";
+import { captureLogs, FIXTURES, mockUpstream, tempDir, waitFor, writeClaudeCredentials } from "./support.ts";
 
 const readEvents = (dir: string) => readdirSync(dir).filter(n => n.endsWith(".jsonl")).sort()
   .flatMap(n => readFileSync(join(dir, n), "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as Record<string, any>));
@@ -151,17 +151,20 @@ test("the router records bindings, requests, quota observations and rejections e
   assert.equal((await infer()).status, 200);
   status = 429;
   assert.equal((await infer()).status, 429);
+  const dir = join(store.dir, "events");
+  // A 429 rereads the account's quota in the background; wait for it so the order below is fixed.
+  await waitFor(() => { router.events!.flush(); return readEvents(dir).filter(e => e.type === "quota" && e.source === "probe").length === 2; });
   assert.equal((await control(socket, "/v1/bindings/cancel", ctl, { id: allocation.id })).status, 200);
   assert.equal((await control(socket, "/v1/bindings/cancel", ctl, { id: randomUUID() })).status, 200);
   await router.close();
 
-  const dir = join(store.dir, "events");
   const events = readEvents(dir);
   const text = readdirSync(dir).map(n => readFileSync(join(dir, n), "utf8")).join("");
   assert.doesNotMatch(text, /SECRET|tokenHash|synthetic-provider-secret|profiles|aar_ctl_|"request":/);
   assert.deepEqual(events.map(e => e.type + (e.action ? ":" + e.action : "") + (e.source ? ":" + e.source : "")),
-    ["router:start", "quota:probe", "binding:refuse", "binding:prepare", "binding:commit", "quota:inference", "request", "rejection", "request", "binding:cancel", "binding:cancel", "router:stop"]);
-  const [start, probe, refuse, prepare, commit, observed, ok, rejection, failed, cancel, unprepared, stop] = events as Record<string, any>[];
+    ["router:start", "quota:probe", "binding:refuse", "binding:prepare", "binding:commit", "quota:inference", "request", "rejection", "request", "quota:probe", "binding:cancel", "binding:cancel", "router:stop"]);
+  const [start, probe, refuse, prepare, commit, observed, ok, rejection, failed, reread, cancel, unprepared, stop] = events as Record<string, any>[];
+  assert.equal(reread!.accountId, "fixture", "the 429 rereads that account's quota");
   assert.equal(start!.routerId, stop!.routerId);
   assert.equal(probe!.accountId, "fixture"); assert.ok(probe!.windows.length > 1, "the probe reports every bucket");
   assert.equal(probe!.planType, "team"); assert.equal(probe!.rateLimitTier, "default_claude_max_5x"); assert.equal(probe!.planCapacityUnits, 0.25);

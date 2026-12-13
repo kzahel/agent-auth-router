@@ -2,7 +2,7 @@ import { useRef, useState, type ReactNode } from "react";
 import { useConfirm } from "../app/ConfirmDialog.tsx";
 import { useApp } from "../app/context.tsx";
 import { ActionButton } from "../components/ActionButton.tsx";
-import { FABLE_QUOTA_BUCKET, quotaLabel, quotaVisible } from "../lib/quota.ts";
+import { FABLE_QUOTA_BUCKET, quotaLabel, quotaVisible, sortQuotaWindows } from "../lib/quota.ts";
 import type { Account, LimitResets, LoginStatus, ProviderCredits } from "../protocol/types.ts";
 import { ExpiryBadge } from "../resets/ExpiryBadge.tsx";
 import { useNow } from "../resets/use-now.ts";
@@ -72,7 +72,7 @@ export function AccountCard({ account: a, login, presentation, showFableQuota, o
   const [command, setCommand] = useState<string>();
   const [notes, setNotes] = useState<ReactNode[]>([]);
   const more = useRef<HTMLDetailsElement>(null);
-  const windows = a.windows.filter(w => quotaVisible(w.bucket, showFableQuota));
+  const windows = sortQuotaWindows(a.windows.filter(w => quotaVisible(w.bucket, showFableQuota)));
   const notice = a.retired ? undefined : loginNotice(a.loginExpiresAt);
 
   const signIn = async () => {
