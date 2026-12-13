@@ -403,7 +403,9 @@ provider CLI's quota read alone, never the catalog, so Antigravity starts no
 
 Up to four accounts are read at once, sharing the router's limit of four
 accounts with admission. A probe waits for a free slot rather than being
-dropped; each row reads "checking…" until its read finishes. An admission
+dropped, and yields it to pool admission waiting for one; each row reads
+"checking…" until its read finishes, and a probe is skipped if inference
+refreshed the reading while it waited. An admission
 refresh that finds a quota-only read under way for the same account reuses it
 and adds the catalog read. Proxied responses' rate-limit headers also count as
 readings. Stopping or restarting the router drops queued probes and starts no

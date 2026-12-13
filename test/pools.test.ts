@@ -1188,3 +1188,99 @@ test("a catalog or login error does not hide a failed quota read's backoff from 
   await evidence.refreshQuota("a", { afterRejection: true });
   assert.equal(reads, 4);
 });
+
+test("a read begun before an invalidation is never joined: a full refresh and a quota-only read each read afresh", async () => {
+  const held = gate();
+  const used: number[] = [];
+  const evidence = new PoolEvidence(async () => [{ id: "fixture", name: "Fixture" }], async accountId => {
+    used.push(used.length ? 50 : 10);
+    if (used.length === 1) await held.opened;
+    return okRead(accountId, Date.now(), used.at(-1));
+  });
+  const stale = evidence.refreshQuota("a");
+  await tick();
+  evidence.invalidate("a");
+  const full = await evidence.refresh("a");
+  assert.equal(used.length, 2, "the refresh read quota itself");
+  assert.equal(full.quota?.windows[0]?.usedPercent, 50);
+  held.open(); await stale;
+  assert.equal(evidence.get("a").quota?.windows[0]?.usedPercent, 50, "the stale read's result is discarded");
+
+  const again = gate();
+  const reads: string[] = [];
+  const other = new PoolEvidence(async () => [], async accountId => { reads.push(accountId); if (reads.length === 1) await again.opened; return okRead(accountId, Date.now(), 30); });
+  const first = other.refreshQuota("b");
+  await tick();
+  other.invalidate("b");
+  const second = other.refreshQuota("b");
+  await tick();
+  assert.equal(reads.length, 1, "it waits for the stale read to end");
+  again.open();
+  assert.equal((await second).quota?.windows[0]?.usedPercent, 30);
+  await first;
+  assert.equal(reads.length, 2, "then reads afresh");
+});
+
+test("pool admission takes a freed read slot before a waiting quota-only read", async () => {
+  const holds = new Map<string, ReturnType<typeof gate>>();
+  const reads: string[] = [];
+  const evidence = new PoolEvidence(async () => [{ id: "fixture", name: "Fixture" }], async accountId => {
+    reads.push(accountId);
+    const hold = gate(); holds.set(accountId, hold);
+    if (accountId !== "t") await hold.opened;
+    return { accountId, provider: "codex" as const, status: "ok" as const, observedAt: new Date(Date.now()).toISOString(), windows: [{ bucket: "codex:primary", windowMinutes: 300, usedPercent: 10, remainingPercent: 90, resetsAt: new Date(Date.now() + HOUR).toISOString() }] };
+  });
+  const display = ["p", "q", "r", "s"].map(id => evidence.refreshQuota(id));
+  await tick();
+  const waiting = evidence.refreshQuota("t");
+  const admission = evidence.refreshAdmission(["x"], "codex", "fixture", new AbortController().signal, () => true);
+  await tick();
+  assert.deepEqual(reads, ["p", "q", "r", "s"]);
+  holds.get("p")!.open();
+  for (let i = 0; i < 5; i++) await tick();
+  assert.deepEqual(reads, ["p", "q", "r", "s", "x"], "admission took the freed slot; the display read still waits");
+  for (const id of ["q", "r", "s", "x"]) holds.get(id)!.open();
+  await Promise.all([admission, ...display, waiting]);
+  assert.deepEqual(reads.at(-1), "t");
+});
+
+test("a full refresh keeps a failed quota read's Retry-After, reading only the catalog", async t => {
+  let now = Date.now(); t.mock.method(Date, "now", () => now);
+  let catalogs = 0, reads = 0, fail = false;
+  const evidence = new PoolEvidence(async () => { catalogs++; return [{ id: "fixture", name: "Fixture" }]; }, async accountId => {
+    reads++;
+    return fail ? { accountId, provider: "codex", status: "unavailable", observedAt: new Date(now).toISOString(), windows: [], error: "rate limited", retryAfterSeconds: 300 }
+      : { accountId, provider: "codex", status: "ok", observedAt: new Date(now).toISOString(), windows: [{ bucket: "codex:primary", windowMinutes: 300, usedPercent: 10, remainingPercent: 90, resetsAt: new Date(now + HOUR).toISOString() }] };
+  });
+  const original = await evidence.refresh("a");
+  now += 2000; fail = true;
+  assert.equal((await evidence.refreshQuota("a")).error, "Quota refresh unavailable: rate limited");
+  assert.equal(reads, 2);
+  now += 60_000; fail = false;
+  const refreshed = await evidence.refresh("a");
+  assert.equal(reads, 2, "no quota read during its backoff");
+  assert.equal(catalogs, 2, "the catalog is still read");
+  assert.equal(refreshed.catalogAt, new Date(now).toISOString());
+  assert.deepEqual(refreshed.quota, original.quota, "the last quota is kept");
+  assert.equal(refreshed.error, "Quota refresh unavailable: rate limited", "and so is the failed read's error");
+  now += 240_000;
+  assert.equal((await evidence.refresh("a")).error, null);
+  assert.equal(reads, 3, "the backoff over, quota is read again");
+});
+
+test("a quota reread after a credential renewal in a joined refresh is sampled and reported", async () => {
+  let version = "v1";
+  const catalogGate = gate();
+  const used = [10, 70];
+  const evidence = new PoolEvidence(async () => { await catalogGate.opened; version = "v2"; return [{ id: "fixture", name: "Fixture" }]; },
+    async accountId => okRead(accountId, Date.now(), used.shift()), () => version);
+  const reported: number[] = [];
+  evidence.onQuota = (_id, _o, { windows }) => reported.push(windows[0]!.usedPercent!);
+  const quota = evidence.refreshQuota("a");
+  const full = evidence.refresh("a");
+  await quota;
+  catalogGate.open();
+  const result = await full;
+  assert.equal(result.quota?.windows[0]?.usedPercent, 70);
+  assert.deepEqual(reported, [10, 70], "the shared read once, by the quota-only read; the reread by the refresh");
+});

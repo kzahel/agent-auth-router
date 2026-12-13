@@ -434,7 +434,8 @@ export function eligibility(provider: Provider, enabled: boolean, model: string 
 }
 
 interface BurnSample { at: number; used: number; resetsAt: number }
-interface Job { observation: Promise<Observation>; read: Promise<QuotaRead>; ticket: number }
+/** `generation` is the account's at the job's start; after an invalidation the job's result is discarded, so it is never joined. */
+interface Job { observation: Promise<Observation>; read: Promise<QuotaRead> | undefined; ticket: number; generation: number | undefined }
 export interface QuotaRefreshOptions {
   afterRejection?: boolean;
   /** Asked just before a read starts; false answers from the last observation. */
@@ -487,10 +488,18 @@ export class PoolEvidence {
   /** Accounts with a read under way; at most four, however many reads each has. */
   active(): number { return new Set([...this.jobs.keys(), ...this.quotaJobs.keys()]).size; }
   private holds(id: string): boolean { return this.jobs.has(id) || this.quotaJobs.has(id); }
+  private current(id: string, job: Job | undefined): boolean { return !!job && job.generation === this.generations.get(id); }
   /** Resolves when any read under way settles. */
   private anySettled(): Promise<unknown> {
     return Promise.race([...this.jobs.values(), ...this.quotaJobs.values()].map(job => job.observation.catch(() => undefined)));
   }
+  /** Admission workers waiting for a read slot. Quota-only reads yield to them, so
+   * dashboard and post-rejection reads cannot hold admission past its deadline. */
+  private admissionWaiters = 0;
+  private slotWaiters: (() => void)[] = [];
+  /** Resolves when a read settles or an admission worker stops waiting. */
+  private slotChange(): Promise<void> { return new Promise(resolve => this.slotWaiters.push(resolve)); }
+  private wake(): void { const waiters = this.slotWaiters; this.slotWaiters = []; for (const resolve of waiters) resolve(); }
   /** Full refresh backoff: a refresh within it answers from the last observation. */
   private readonly retryAt = new Map<string, number>();
   /** A quota-only read within a second of a successful quota read answers from it. */
@@ -571,7 +580,9 @@ export class PoolEvidence {
         signal.throwIfAborted();
         if (!allowed(id) || !this.needsRefresh(provider, model, id, Date.now(), credits, sessionSize)) continue;
         while (!this.holds(id) && this.active() >= 4) {
-          await wait(this.anySettled());
+          this.admissionWaiters++;
+          try { await wait(this.anySettled()); }
+          finally { this.admissionWaiters--; this.wake(); }
           signal.throwIfAborted();
         }
         if (allowed(id) && this.needsRefresh(provider, model, id, Date.now(), credits, sessionSize)) await wait(this.refresh(id).catch(() => undefined));
@@ -641,39 +652,49 @@ export class PoolEvidence {
   }
   refresh(id: string): Promise<Observation> {
     const pending = this.jobs.get(id);
-    if (pending) return pending.observation;
+    // A refresh begun before an invalidation will be discarded; start afresh once it ends.
+    if (pending) return this.current(id, pending) ? pending.observation : pending.observation.catch(() => undefined).then(() => this.refresh(id));
     if (!this.holds(id) && this.active() >= 4) return Promise.reject(new Error("quota refresh busy"));
     if ((this.retryAt.get(id) ?? 0) > Date.now()) return Promise.resolve(this.get(id));
     const before = this.get(id), generation = this.generations.get(id);
-    // A quota-only read under way answers for the quota half; it records its own result.
-    const shared = this.quotaJobs.get(id);
-    const read = shared?.read ?? this.quota(id);
+    // A quota-only read under way, begun since the last invalidation, answers for
+    // the quota half and records its own result. A failed quota read's Retry-After
+    // holds here too: the catalog is still read, and the last quota kept.
+    const joined = this.quotaJobs.get(id);
+    const shared = this.current(id, joined) ? joined : undefined;
+    const backoff = !shared && (this.quotaRetryAt.get(id) ?? 0) > Date.now();
+    const read = shared?.read ?? (backoff ? undefined : this.quota(id));
     const job = (async () => {
-      let quotaVersion: string | undefined;
-      const quotaRead = read.then(
+      let quotaVersion: string | undefined, reused = !!shared;
+      const quotaRead = read?.then(
         value => { quotaVersion = this.credentialVersion?.(id); return value; },
         error => { quotaVersion = this.credentialVersion?.(id); throw error; },
       );
-      let [catalog, quota] = await Promise.allSettled([this.catalog(id), quotaRead]);
+      const [catalog, first] = await Promise.allSettled([this.catalog(id), quotaRead]);
+      let quota = quotaRead ? first as PromiseSettledResult<QuotaRead> : undefined;
       // If catalog recovery renewed the credential after quota finished on the
       // prior token (e.g. after a plan upgrade), re-read quota once on the new token.
       const afterVersion = this.credentialVersion?.(id);
-      if (generation === this.generations.get(id) && catalog.status === "fulfilled" && afterVersion && afterVersion !== quotaVersion) {
+      if (quota && generation === this.generations.get(id) && catalog.status === "fulfilled" && afterVersion && afterVersion !== quotaVersion) {
         [quota] = await Promise.allSettled([this.quota(id)]);
+        // This read is this refresh's own, so it is sampled and reported here.
+        reused = false;
       }
       if (generation !== this.generations.get(id)) return this.get(id);
       const previous = this.get(id), attemptedAt = new Date(Date.now()).toISOString();
-      const snapshot = quota.status === "fulfilled" && quota.value.status === "ok" ? snapshotOf(quota.value) : null;
-      const cliModels = quota.status === "fulfilled" ? quota.value.cliModels : undefined;
+      const snapshot = quota?.status === "fulfilled" && quota.value.status === "ok" ? snapshotOf(quota.value) : null;
+      const cliModels = quota?.status === "fulfilled" ? quota.value.cliModels : undefined;
       // The reader's error is fixed text plus an already-scrubbed excerpt.
-      const reason = quota.status === "fulfilled" ? quota.value.error : undefined;
+      const reason = quota?.status === "fulfilled" ? quota.value.error : undefined;
       const refusal = catalog.status === "rejected" ? catalog.reason as { message?: unknown; details?: { code?: unknown } } | undefined : undefined;
-      const quotaLoginEnded = quota.status === "fulfilled" && quota.value.loginRequired === true;
+      const quotaLoginEnded = quota?.status === "fulfilled" && quota.value.loginRequired === true;
       const loginEnded = refusal?.details?.code === "login_required" || quotaLoginEnded;
       const error = loginEnded ? LOGIN_ENDED
         // The owner left this provider off, so neither read was sent; say so, not that the account failed.
         : refusal?.details?.code === "provider_disabled" && typeof refusal.message === "string" ? refusal.message
         : catalog.status === "rejected" ? "Account catalog unavailable"
+        // Not read during its backoff: the failed read's own error stands.
+        : !quota ? (quotaRefreshFailed(previous.error) || previous.error === LOGIN_ENDED ? previous.error : QUOTA_REFRESH_UNAVAILABLE)
         : !snapshot ? (reason ? `${QUOTA_REFRESH_UNAVAILABLE}: ${reason}` : QUOTA_REFRESH_UNAVAILABLE) : null;
       const claudeUsageObservedAt = snapshot?.provider === "claude" ? snapshot.observedAt : previous.claudeUsageObservedAt;
       const result: Observation = {
@@ -687,15 +708,15 @@ export class PoolEvidence {
           : previous.blocked && (previous !== before || error || Date.parse(previous.cooldownUntil!) > Date.now()) ? { blocked: previous.blocked, cooldownUntil: previous.cooldownUntil } : {}),
       };
       this.values.set(id, result);
-      const probeMeta = quota.status === "fulfilled" ? quota.value.probeMeta : undefined;
+      const probeMeta = quota?.status === "fulfilled" ? quota.value.probeMeta : undefined;
       // A shared read was sampled and reported by the quota-only read that made it.
-      if (snapshot && !shared) { this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, result, { source: "probe", windows: snapshot.windows, ...(probeMeta ? { meta: probeMeta } : {}) }); }
-      const retry = quota.status === "fulfilled" ? quota.value.retryAfterSeconds : undefined;
-      this.noteQuotaRead(id, !!snapshot, retry);
+      if (snapshot && !reused) { this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, result, { source: "probe", windows: snapshot.windows, ...(probeMeta ? { meta: probeMeta } : {}) }); }
+      const retry = quota?.status === "fulfilled" ? quota.value.retryAfterSeconds : undefined;
+      if (quota) this.noteQuotaRead(id, !!snapshot, retry);
       this.retryAt.set(id, Date.now() + (error ? Math.max(5, Math.min(retry ?? 5, 3600)) * 1000 : 1000));
       return result;
-    })().finally(() => this.jobs.delete(id));
-    this.jobs.set(id, { observation: job, read, ticket: shared?.ticket ?? ++this.tickets });
+    })().finally(() => { this.jobs.delete(id); this.wake(); });
+    this.jobs.set(id, { observation: job, read, ticket: shared?.ticket ?? ++this.tickets, generation });
     return job;
   }
   /**
@@ -703,7 +724,8 @@ export class PoolEvidence {
    * Antigravity starts no `agy acp` process. Models and the catalog time are
    * kept, and so is a catalog error, which only a catalog read can clear. A read
    * under way for the account answers for it. It waits for one of the four read
-   * slots rather than failing, and `allowed` is asked again once one is free.
+   * slots rather than failing, yielding to admission waiting for one, and
+   * `allowed` is asked again once it has a slot.
    * A failed quota read's backoff always holds. `afterRejection` also reads within
    * a second of a successful read, and does not join a read that began before
    * the call: a rejection has just contradicted both. `onRead` runs when a read
@@ -713,12 +735,13 @@ export class PoolEvidence {
     const after = this.tickets;
     for (;;) {
       const pending = this.jobs.get(id) ?? this.quotaJobs.get(id);
-      if (pending && (!options.afterRejection || pending.ticket > after)) {
+      // A read begun before an invalidation, or before a rejection, cannot answer; wait for it to end.
+      if (pending && this.current(id, pending) && (!options.afterRejection || pending.ticket > after)) {
         if (pending.ticket > after) options.onRead?.();
         return pending.observation;
       }
       if (pending) { await pending.observation.catch(() => undefined); continue; }
-      if (this.active() >= 4) { await this.anySettled(); continue; }
+      if (this.active() >= 4 || this.admissionWaiters > 0) { await this.slotChange(); continue; }
       if (options.allowed && !options.allowed()) return this.get(id);
       const now = Date.now();
       if ((this.quotaRetryAt.get(id) ?? 0) > now || (!options.afterRejection && (this.quotaFreshUntil.get(id) ?? 0) > now)) return this.get(id);
@@ -756,8 +779,8 @@ export class PoolEvidence {
       if (snapshot) { this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, result, { source: "probe", windows: snapshot.windows, ...(value?.probeMeta ? { meta: value.probeMeta } : {}) }); }
       this.noteQuotaRead(id, !!snapshot, value?.retryAfterSeconds);
       return result;
-    })().finally(() => this.quotaJobs.delete(id));
-    this.quotaJobs.set(id, { observation: job, read, ticket: ++this.tickets });
+    })().finally(() => { this.quotaJobs.delete(id); this.wake(); });
+    this.quotaJobs.set(id, { observation: job, read, ticket: ++this.tickets, generation });
     return job;
   }
 }

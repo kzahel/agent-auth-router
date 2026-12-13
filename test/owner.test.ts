@@ -14,11 +14,13 @@ import { startRouter } from "../src/runtime.ts";
 import { StateStore, writePrivateJson } from "../src/state.ts";
 import { mockUpstream, tempDir, writeClaudeCredentials } from "./support.ts";
 
-/** Waits for the owner's quota probes to finish; a leaked entry fails within the deadline instead of hanging. */
-async function settle(owner: OwnerService, timeoutMs = 2000): Promise<void> {
+/** Waits for the owner's quota probes to finish, running `step` (e.g. releasing a held read)
+ * on each turn; a leaked entry fails within the deadline instead of hanging. */
+async function settle(owner: OwnerService, timeoutMs = 2000, step: () => void = () => {}): Promise<void> {
   const deadline = performance.now() + timeoutMs;
   while (owner.quotaChecking().length) {
     if (performance.now() > deadline) assert.fail(`quota probes still checking after ${timeoutMs} ms: ${owner.quotaChecking().join(", ")}`);
+    step();
     await new Promise((resolve) => setTimeout(resolve, 1));
   }
 }
@@ -39,7 +41,7 @@ function probeFixture(ids: string[], read: (accountId: string) => Promise<void> 
   return { store, registry, evidence, probes };
 }
 /** Takes all four read slots with admission refreshes, which the fixture's `read` holds. */
-const saturate = (evidence: PoolEvidence) => ["busy1", "busy2", "busy3", "busy4"].map((id) => evidence.refresh(id));
+const saturate = (evidence: PoolEvidence, round = "") => [1, 2, 3, 4].map((n) => evidence.refresh(`busy${round}${n}`));
 
 const token = (n: number) => `aar_ctl_${Buffer.alloc(32, n).toString("base64url")}`;
 function request(
@@ -271,7 +273,7 @@ test("display probes run at most four at a time and report progress as each sett
   await tick();
   assert.equal(settledIds.length, 1, "the first probe to finish notifies before the rest");
   assert.deepEqual(owner.quotaChecking(), ["b", "c", "d", "e"], "a freed slot takes the next account");
-  while (owner.quotaChecking().length) { releases.shift()?.(); await tick(); }
+  await settle(owner, 2000, () => releases.shift()?.());
   assert.equal(peak, 4);
   assert.equal(settledIds.length, 6);
 });
@@ -476,6 +478,85 @@ test("an idle restart waits again when work starts during its code check, and th
   owner.probeAfterRejection("a", () => {});
   await settle(owner);
   assert.deepEqual(probes, [], "a restarting router starts no probes");
+});
+
+test("cancelling an idle restart while it checks the new code stops it", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"] });
+  const wait = (ms: number) => { for (let i = 0; i < ms / 500; i++) t.mock.timers.tick(500); };
+  const { store, registry, evidence } = probeFixture([]);
+  let checks = 0, checking: ReturnType<typeof gate> | undefined;
+  const restarts: boolean[] = [], notes: string[] = [];
+  const owner = new OwnerService(store, registry, new Map(), evidence, () => {}, "http://127.0.0.1", { active: () => 0, stop: () => {},
+    restart: { note: (message) => notes.push(message), now: (force) => restarts.push(force), check: () => { checks++; checking = gate(); return checking.opened; } } });
+  await owner.operation("restart", { routerId: registry.routerId, quietSeconds: 1 });
+  wait(1500);
+  assert.equal(checks, 1);
+  assert.deepEqual(await owner.operation("restart", { routerId: registry.routerId, cancel: true }), { cancelled: true }, "pending while it checks");
+  checking!.open(); await tick();
+  wait(3000);
+  assert.deepEqual(restarts, [], "neither restarted");
+  assert.equal(checks, 1, "nor waiting again");
+  assert.deepEqual(await owner.operation("restart", { routerId: registry.routerId, cancel: true }), { cancelled: false });
+  assert.ok(notes.includes("restart cancelled"));
+
+  // A new request during the check replaces it; only the new one restarts.
+  await owner.operation("restart", { routerId: registry.routerId, quietSeconds: 1 });
+  wait(1500);
+  const first = checking!;
+  await owner.operation("restart", { routerId: registry.routerId, quietSeconds: 1 });
+  first.open(); await tick();
+  assert.deepEqual(restarts, []);
+  wait(1500);
+  checking!.open(); await tick();
+  assert.deepEqual(restarts, [false]);
+});
+
+test("a display probe that waited for a slot skips an account inference refreshed meanwhile", async () => {
+  const hold = gate();
+  const { store, registry, evidence, probes } = probeFixture(["a", "b"], (id) => id.startsWith("busy") ? hold.opened : undefined);
+  const owner = new OwnerService(store, registry, new Map(), evidence, () => {}, "http://127.0.0.1", { active: () => 0, stop: () => {} });
+  const admission = saturate(evidence);
+  owner.refreshStaleQuota(() => {});
+  await tick();
+  assert.deepEqual(owner.quotaChecking(), ["a", "b"]);
+  evidence.observe("a", "codex", { "x-codex-primary-used-percent": "40", "x-codex-primary-window-minutes": "300" });
+  hold.open();
+  await Promise.all(admission);
+  await settle(owner);
+  assert.deepEqual(probes.filter((id) => !id.startsWith("busy")), ["b"]);
+});
+
+test("a post-rejection probe that waited for a slot rechecks the provider and account, and keeps its allowance if it does not read", async () => {
+  let hold = gate();
+  const { store, registry, evidence, probes } = probeFixture(["a", "b"], (id) => id.startsWith("busy") ? hold.opened : undefined, "antigravity");
+  const owner = new OwnerService(store, registry, new Map(), evidence, () => {}, "http://127.0.0.1", { active: () => 0, stop: () => {} });
+  let admission = saturate(evidence);
+  owner.probeAfterRejection("a", () => {});
+  owner.probeAfterRejection("b", () => {});
+  await tick();
+  store.saveSettings({ ...store.loadSettings(), experimentalProviders: {} });
+  hold.open();
+  await Promise.all(admission);
+  await settle(owner);
+  assert.deepEqual(probes.filter((id) => !id.startsWith("busy")), [], "turned off while waiting");
+  store.saveSettings({ ...store.loadSettings(), experimentalProviders: { antigravity: true } });
+
+  // Fresh accounts take the slots: the first round's are within their one-second floor.
+  hold = gate();
+  admission = saturate(evidence, "again");
+  owner.probeAfterRejection("a", () => {});
+  await tick();
+  store.saveAccounts(store.loadAccounts().map((a) => a.id === "a" ? { ...a, enabled: false } : a));
+  hold.open();
+  await Promise.all(admission);
+  await settle(owner);
+  assert.deepEqual(probes.filter((id) => !id.startsWith("busy")), [], "disabled while waiting");
+  store.saveAccounts(store.loadAccounts().map((a) => ({ ...a, enabled: true })));
+
+  owner.probeAfterRejection("a", () => {});
+  owner.probeAfterRejection("b", () => {});
+  await settle(owner);
+  assert.deepEqual(probes.filter((id) => !id.startsWith("busy")).sort(), ["a", "b"], "reads that did not run used no allowance");
 });
 
 test("owner overview caches cache health for 30 seconds and the explicit operation refreshes it", async t => {

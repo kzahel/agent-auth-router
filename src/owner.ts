@@ -164,6 +164,9 @@ export class OwnerService {
   private readonly lifecycle: OwnerLifecycle;
   private cacheHealthSnapshot: { at: number; report: CacheHealthReport | undefined } | undefined;
   private restartTimer: NodeJS.Timeout | undefined;
+  /** The pending idle restart, from request until it restarts or is cancelled,
+   * including while it checks the new code; a later request or cancel replaces it. */
+  private pendingRestart: object | undefined;
   /** Accounts waiting for a display probe, each with the age that makes it due. */
   private readonly displayQueue = new Map<string, { staleMs: number; settled: () => void }>();
   private displayWorkers = 0;
@@ -812,8 +815,8 @@ export class OwnerService {
         throw new ControlError(409, "router identity changed");
       const restart = this.lifecycle.restart ?? (() => { throw new ControlError(409, "restart is available only under aar serve"); })();
       if (body.cancel === true) {
-        const pending = this.restartTimer !== undefined;
-        clearInterval(this.restartTimer); this.restartTimer = undefined;
+        const pending = this.pendingRestart !== undefined;
+        clearInterval(this.restartTimer); this.restartTimer = undefined; this.pendingRestart = undefined;
         if (pending) restart.note("restart cancelled");
         return { cancelled: pending };
       }
@@ -824,7 +827,7 @@ export class OwnerService {
         // Killing an official CLI mid-renewal could lose a rotated credential; requests are retried by clients.
         if (this.credentialWork()) throw new ControlError(409, "a renewal or sign-in is running; try again when it finishes");
         // Replaces a pending idle restart, which must not fire during the check and wait on streams.
-        clearInterval(this.restartTimer); this.restartTimer = undefined;
+        clearInterval(this.restartTimer); this.restartTimer = undefined; this.pendingRestart = undefined;
         await this.checkRestart(restart);
         if (this.credentialWork()) throw new ControlError(409, "a renewal or sign-in is running; try again when it finishes");
         restart.note("restarting now; open requests are cut off");
@@ -837,6 +840,7 @@ export class OwnerService {
         : typeof quiet === "number" && Number.isInteger(quiet) && quiet >= 1 && quiet <= 600 ? quiet * 1000
         : (() => { throw new ControlError(400, "quietSeconds must be a whole number from 1 to 600"); })();
       clearInterval(this.restartTimer);
+      const token = this.pendingRestart = {};
       // Idle means nothing at all in flight, including this caller once it returns.
       const arm = () => {
         let quietSince: number | undefined;
@@ -847,12 +851,19 @@ export class OwnerService {
           if (now - quietSince < quietMs) return;
           clearInterval(this.restartTimer); this.restartTimer = undefined;
           this.checkRestart(restart).then(() => {
+            // Cancelled or replaced during the check.
+            if (this.pendingRestart !== token) return;
             // Work that began during the check (a request, a quota probe) is not cut off.
             if (this.busy(false)) { restart.note("work started during the restart check; waiting again"); arm(); return; }
+            this.pendingRestart = undefined;
             restart.note("idle; restarting");
             this.quiesce();
             restart.now(false);
-          }, (error: unknown) => restart.note(`restart abandoned: ${error instanceof Error ? error.message : String(error)}`));
+          }, (error: unknown) => {
+            if (this.pendingRestart !== token) return;
+            this.pendingRestart = undefined;
+            restart.note(`restart abandoned: ${error instanceof Error ? error.message : String(error)}`);
+          });
         }, RESTART_POLL_MS);
         this.restartTimer.unref();
       };
@@ -892,7 +903,8 @@ export class OwnerService {
       const [id, { staleMs, settled }] = next;
       if (this.closing || this.checking.has(id) || !this.enabled(id) || !this.quotaStale(id, staleMs)) continue;
       this.check(id, 1);
-      try { await this.evidence.refreshQuota(id, { allowed: () => !this.closing && this.enabled(id) }).catch(() => undefined); }
+      // Asked again once a slot is free: inference may have refreshed the reading meanwhile.
+      try { await this.evidence.refreshQuota(id, { allowed: () => !this.closing && this.enabled(id) && this.quotaStale(id, staleMs) }).catch(() => undefined); }
       finally { this.check(id, -1); }
       settled();
     }
@@ -925,7 +937,8 @@ export class OwnerService {
     this.check(id, 1);
     void this.evidence.refreshQuota(id, {
       afterRejection: true,
-      allowed: () => !this.closing && this.enabled(id),
+      // Asked again once a slot is free; onRead runs only if a read then starts.
+      allowed: () => !this.closing && this.enabled(id) && this.store.providerEnabled(account.provider),
       onRead: () => this.rejectionProbes.set(id, Date.now()),
     }).catch(() => undefined).finally(() => {
       this.rejectionPending.delete(id);
@@ -973,7 +986,7 @@ export class OwnerService {
   }
   async close(): Promise<void> {
     this.quiesce();
-    clearInterval(this.restartTimer); this.restartTimer = undefined;
+    clearInterval(this.restartTimer); this.restartTimer = undefined; this.pendingRestart = undefined;
     for (const login of this.logins.values()) login.process.terminate();
     await Promise.all([...this.logins.values()].map((l) => l.process.done));
     await Promise.all([...this.terminals.values()].map(t => t.close()));
