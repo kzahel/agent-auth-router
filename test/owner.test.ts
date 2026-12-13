@@ -511,6 +511,29 @@ test("cancelling an idle restart while it checks the new code stops it", async (
   assert.deepEqual(restarts, [false]);
 });
 
+test("stopping or closing while an idle restart checks the new code never restarts", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"] });
+  const wait = (ms: number) => { for (let i = 0; i < ms / 500; i++) t.mock.timers.tick(500); };
+  for (const end of ["stop", "close"] as const) {
+    const { store, registry, evidence } = probeFixture([]);
+    let checks = 0, stops = 0, checking: ReturnType<typeof gate> | undefined;
+    const restarts: boolean[] = [], notes: string[] = [];
+    const owner = new OwnerService(store, registry, new Map(), evidence, () => {}, "http://127.0.0.1", { active: () => 0, stop: () => { stops++; },
+      restart: { note: (message) => notes.push(message), now: (force) => restarts.push(force), check: () => { checks++; checking = gate(); return checking.opened; } } });
+    await owner.operation("restart", { routerId: registry.routerId, quietSeconds: 1 });
+    wait(1500);
+    assert.equal(checks, 1, end);
+    if (end === "stop") assert.deepEqual(await owner.operation("stop", { routerId: registry.routerId }), { stopping: true });
+    else await owner.close();
+    checking!.open(); await tick();
+    wait(3000);
+    assert.deepEqual(restarts, [], `${end} is not a restart`);
+    assert.equal(checks, 1, `${end}: no further check`);
+    assert.equal(stops, end === "stop" ? 1 : 0);
+    assert.deepEqual(await owner.operation("restart", { routerId: registry.routerId, cancel: true }), { cancelled: false }, `${end} dropped the pending restart`);
+  }
+});
+
 test("a display probe that waited for a slot skips an account inference refreshed meanwhile", async () => {
   const hold = gate();
   const { store, registry, evidence, probes } = probeFixture(["a", "b"], (id) => id.startsWith("busy") ? hold.opened : undefined);

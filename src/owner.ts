@@ -851,8 +851,8 @@ export class OwnerService {
           if (now - quietSince < quietMs) return;
           clearInterval(this.restartTimer); this.restartTimer = undefined;
           this.checkRestart(restart).then(() => {
-            // Cancelled or replaced during the check.
-            if (this.pendingRestart !== token) return;
+            // Cancelled, replaced, or the router began stopping during the check.
+            if (this.closing || this.pendingRestart !== token) return;
             // Work that began during the check (a request, a quota probe) is not cut off.
             if (this.busy(false)) { restart.note("work started during the restart check; waiting again"); arm(); return; }
             this.pendingRestart = undefined;
@@ -860,7 +860,7 @@ export class OwnerService {
             this.quiesce();
             restart.now(false);
           }, (error: unknown) => {
-            if (this.pendingRestart !== token) return;
+            if (this.closing || this.pendingRestart !== token) return;
             this.pendingRestart = undefined;
             restart.note(`restart abandoned: ${error instanceof Error ? error.message : String(error)}`);
           });
@@ -955,6 +955,8 @@ export class OwnerService {
   quiesce(): void {
     this.closing = true;
     this.displayQueue.clear();
+    // An explicit stop is not a restart: drop a pending idle one, even mid-check.
+    clearInterval(this.restartTimer); this.restartTimer = undefined; this.pendingRestart = undefined;
   }
   private quotaStale(id: string, staleMs: number): boolean {
     const o = this.evidence.get(id), now = Date.now();
