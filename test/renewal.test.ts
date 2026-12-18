@@ -195,6 +195,56 @@ describe("credential coordinator", () => {
     });
   }
 
+  for (const transition of ["upstream rejection", "failed forced renewal"] as const) {
+    test(`early renewal warning and deadline clear after ${transition}`, async () => {
+      captureLogs();
+      const now = 1_900_000_000;
+      let clock = now * 1000;
+      const account = codexAccount("rejected-early", "unused");
+      const expiresAt = (now + 60) * 1000;
+      writeCodexAuth(account.home, fakeJwt(expiresAt / 1000, "due"));
+      const coordinator = coordinatorFor(account, async () => ({
+        outcome: "login_required", detail: clock === now * 1000 ? "early login failure" : "forced login failure",
+      }), () => clock);
+      const credential = await coordinator.credential();
+      assert.equal(coordinator.status().renewalWarning?.state, "login_required");
+      assert.equal(coordinator.status().loginExpiresAt, new Date(expiresAt).toISOString());
+
+      let detail = "upstream rejected the token";
+      if (transition === "upstream rejection") {
+        coordinator.markRejected(detail, credential);
+      } else {
+        clock += 30_000;
+        assert.equal(await coordinator.recoverFromUnauthorized(credential), undefined);
+        assert.equal(coordinator.status().helperRuns, 2);
+        detail = "forced login failure";
+      }
+      assert.equal(coordinator.status().state, "login_required");
+      assert.equal(coordinator.status().renewalWarning, undefined);
+      assert.equal(coordinator.status().loginExpiresAt, undefined);
+      assert.deepEqual(await coordinator.signIn(), { state: "login_required", expiresAt, loginExpiresAt: undefined, detail });
+    });
+  }
+
+  for (const storeStatus of ["malformed", "unsupported"] as const) {
+    test(`clears the early renewal warning when the credential store becomes ${storeStatus}`, async () => {
+      captureLogs();
+      const now = 1_900_000_000;
+      const account = codexAccount("store-changed", "unused");
+      writeCodexAuth(account.home, fakeJwt(now + 60, "due"));
+      const coordinator = coordinatorFor(account, async () => ({ outcome: "login_required", detail: "early login failure" }), () => now * 1000);
+      await coordinator.credential();
+      assert.equal(coordinator.status().renewalWarning?.state, "login_required");
+
+      if (storeStatus === "malformed") writeFileSync(join(account.home, "auth.json"), '{"tokens":{}}');
+      else writeFileSync(join(account.home, "config.toml"), 'cli_auth_credentials_store = "keyring"');
+      const signIn = await coordinator.signIn();
+      assert.equal(signIn.state, "unusable");
+      assert.equal(signIn.loginExpiresAt, undefined);
+      assert.equal(coordinator.status().renewalWarning, undefined);
+    });
+  }
+
   test("early transient failure warns without a login deadline and clears after verified renewal", async () => {
     captureLogs();
     const now = 1_900_000_000;
@@ -239,15 +289,38 @@ describe("credential coordinator", () => {
     const now = 1_900_000_000;
     let clock = now * 1000;
     const account = codexAccount("expiring", "unused");
-    writeCodexAuth(account.home, fakeJwt(now + 10, "due"));
-    const coordinator = coordinatorFor(account, async () => ({ outcome: "login_required", detail: "sign in again" }), () => clock);
+    const expiresAt = (now + 10) * 1000, detail = "refresh token revoked";
+    writeCodexAuth(account.home, fakeJwt(expiresAt / 1000, "due"));
+    const coordinator = coordinatorFor(account, async () => ({ outcome: "login_required", detail }), () => clock);
     await coordinator.credential();
 
-    clock += 10_000;
+    clock = expiresAt;
     assert.equal(coordinator.status().renewalWarning, undefined);
-    assert.equal((await coordinator.signIn()).state, "login_required");
+    assert.deepEqual(await coordinator.signIn(), { state: "login_required", expiresAt, loginExpiresAt: expiresAt, detail });
+    clock = (now + 30) * 1000;
+    assert.deepEqual(await coordinator.signIn(), { state: "login_required", expiresAt, loginExpiresAt: expiresAt, detail });
     await assert.rejects(coordinator.credential(), (error: unknown) => error instanceof CredentialUnavailable && error.state === "login_required");
-    assert.equal(coordinator.status().helperRuns, 1, "still in backoff");
+    assert.equal(coordinator.status().helperRuns, 2);
+    assert.equal(coordinator.status().renewalWarning, undefined);
+    assert.equal(coordinator.status().loginExpiresAt, undefined, "failed expired renewal clears the earlier deadline");
+  });
+
+  test("an access token that expires during transient renewal backoff still reports the failure", async () => {
+    captureLogs();
+    const now = 1_900_000_000;
+    let clock = now * 1000;
+    const account = codexAccount("transient-expiry", "unused");
+    const expiresAt = (now + 10) * 1000, detail = "provider unavailable";
+    writeCodexAuth(account.home, fakeJwt(expiresAt / 1000, "due"));
+    const coordinator = coordinatorFor(account, async () => ({ outcome: "failed", detail }), () => clock);
+    await coordinator.credential();
+
+    clock = expiresAt;
+    assert.equal(coordinator.status().renewalWarning, undefined);
+    assert.deepEqual(await coordinator.signIn(), { state: "renewal_failed", expiresAt, loginExpiresAt: undefined, detail });
+    clock = (now + 30) * 1000;
+    assert.equal((await coordinator.signIn()).state, "idle");
+    assert.equal(coordinator.status().helperRuns, 1, "sign-in status never retries renewal");
   });
 
   test("early warning preserves an earlier saved login deadline", async () => {

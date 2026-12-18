@@ -229,13 +229,12 @@ export class CredentialCoordinator {
     if (credential.revision === this.failedRevision && (this.state === "login_required" || this.state === "unavailable")) {
       return { state: this.state === "login_required" ? "login_required" : "renewal_failed", expiresAt: credential.expiresAt, loginExpiresAt, detail: this.lastError };
     }
-    if (!this.isExpired(credential)) {
-      const warning = this.earlyRenewalFailure;
-      if (warning?.revision === credential.revision) {
-        return { state: warning.state, expiresAt: credential.expiresAt, loginExpiresAt, detail: warning.detail };
-      }
-      return { state: "ready", expiresAt: credential.expiresAt, loginExpiresAt, detail: undefined };
+    const expired = this.isExpired(credential);
+    const failure = this.earlyRenewalFailure;
+    if (failure?.revision === credential.revision && (!expired || failure.state === "login_required" || this.retryAt > this.now())) {
+      return { state: failure.state, expiresAt: credential.expiresAt, loginExpiresAt, detail: failure.detail };
     }
+    if (!expired) return { state: "ready", expiresAt: credential.expiresAt, loginExpiresAt, detail: undefined };
     if (loginExpiresAt !== undefined && loginExpiresAt <= this.now()) {
       return { state: "login_required", expiresAt: credential.expiresAt, loginExpiresAt, detail: loginEndedReason(loginExpiresAt, this.now()) };
     }
@@ -248,9 +247,10 @@ export class CredentialCoordinator {
     if (result.status === "ok") {
       this.loginExpiresAt = result.credential.loginExpiresAt;
       this.observedRevision = result.credential.revision;
-    } else if (result.status === "signed_out" || result.status === "missing") {
-      this.loginExpiresAt = result.status === "signed_out" ? result.loginExpiresAt : undefined;
+    } else {
       this.observedRevision = undefined;
+      if (result.status === "signed_out") this.loginExpiresAt = result.loginExpiresAt;
+      else if (result.status === "missing") this.loginExpiresAt = undefined;
     }
     if (this.earlyRenewalFailure && this.earlyRenewalFailure.revision !== this.observedRevision) {
       this.failures = 0;
@@ -289,6 +289,7 @@ export class CredentialCoordinator {
     this.failures = sameRevision ? this.failures + 1 : 1;
     const delay = Math.min(this.backoffInitialMs * 2 ** (this.failures - 1), this.backoffMaxMs);
     this.retryAt = Math.max(this.retryAt, this.now() + delay);
+    this.setEarlyRenewalFailure(undefined);
     log("account.rejected", { account: this.account.id, provider: this.account.provider, detail });
   }
 
@@ -361,6 +362,7 @@ export class CredentialCoordinator {
       this.state = state;
       this.failedRevision = previous.revision;
       const retryAfterMs = this.retryAt > this.now() ? this.retryAt - this.now() : undefined;
+      this.setEarlyRenewalFailure(undefined);
       throw new CredentialUnavailable(state, message, retryAfterMs);
     };
 
