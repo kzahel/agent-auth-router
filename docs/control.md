@@ -184,14 +184,15 @@ telemetry without owner credentials, filesystem paths (`home`,
     binding belongs to this integration). When `grantAll` is true, visible
     router traffic is returned with accurate `isSelf` tags; when `grantAll` is
     false, only `isSelf` requests and sessions are returned.
-  - `activity` and `cost`: populated for visible accounts and enabled providers
-    when `grantAll` is true (`activity` from `cacheWrite`/`input`/`output`,
-    `cost` as `{total, estimated, unpriced}`), and `null` when `grantAll` is
-    false.
+  - `activity` and `cost`: populated when `grantAll` is true — `activity`
+    (`cacheWrite`/`input`/`output`) is filtered to visible accounts, while
+    `cost` (`{total, estimated, unpriced}`) is router-wide across enabled
+    providers; both are `null` when `grantAll` is false.
 - `GET /v1/dashboard/stream` (optional `?range=2m|10m|1h|24h|30d`, default
   `"24h"`): Server-Sent Events stream (`text/event-stream`,
   `cache-control: no-store`, `x-accel-buffering: no`). Authentication,
-  `Origin`/`Host`, `range`, and stream capacity (max 8 concurrent streams) are
+  `Origin`/`Host`, `range`, and stream capacity (max 2 concurrent streams per
+  integration, max 8 total) are
   validated before sending SSE headers. Open streams do not count against the
   16-request control concurrency limit or router `busy` checks for idle
   `stop`/`restart`, and run a shared 1-second timer and metrics listener only

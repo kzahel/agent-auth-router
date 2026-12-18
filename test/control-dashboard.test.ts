@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdirSync } from "node:fs";
 import http, { type IncomingHttpHeaders } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ControlRegistry, startControl } from "../src/control.ts";
-import { DashboardTelemetryHub, MAX_DASHBOARD_STREAMS } from "../src/control-dashboard.ts";
+import { DashboardTelemetryHub, MAX_DASHBOARD_STREAMS, MAX_DASHBOARD_STREAMS_PER_INTEGRATION } from "../src/control-dashboard.ts";
 import { generateGatewayToken, hashGatewayToken } from "../src/gateway-auth.ts";
 import { HistoryStore } from "../src/history.ts";
 import { Metrics } from "../src/metrics.ts";
@@ -438,7 +439,7 @@ test("GET /v1/dashboard/stream emits snapshot, live, filtered requests, coalesce
   await waitFor(() => adminSse.ended());
 });
 
-test("DashboardTelemetryHub enforces stream cap, emits keepalives, and tears down all timers/subscribers on disconnect", { skip }, async (t) => {
+test("DashboardTelemetryHub enforces per-integration and total stream caps, emits keepalives, caches scopes, and tears down cleanly", { skip }, async (t) => {
   const store = new StateStore(tempDir("adh-"));
   store.init();
   const home = join(store.profilesDir, "a1");
@@ -454,27 +455,49 @@ test("DashboardTelemetryHub enforces stream cap, emits keepalives, and tears dow
   t.after(() => control.close());
 
   assert.equal(control.dashboardTelemetry.idle(), true, "starts completely idle with zero timers or listeners");
-  const token = ctlToken(), id = randomUUID();
-  control.registry.pair({ id, name: "Cap Test", tokenHash: hashGatewayToken(token) });
-  control.registry.grant({ id, revision: 1, grantAll: true, poolIds: [], accountIds: [] });
+  const pairIntegration = (name: string) => {
+    const token = ctlToken(), id = randomUUID();
+    control.registry.pair({ id, name, tokenHash: hashGatewayToken(token) });
+    control.registry.grant({ id, revision: 1, grantAll: true, poolIds: [], accountIds: [] });
+    return { id, token };
+  };
+  const integrations = Array.from({ length: 5 }, (_, idx) => pairIntegration(`Cap Test ${idx + 1}`));
+  const first = integrations[0]!;
+  const second = integrations[1]!;
 
-  // Open MAX_DASHBOARD_STREAMS concurrent streams
+  // Per-integration cap: 2 streams for the same integration succeed, 3rd returns 503 JSON,
+  // while another integration can still connect.
   const opened: SseClient[] = [];
   t.after(() => { for (const c of opened) c.close(); });
-  for (let i = 0; i < MAX_DASHBOARD_STREAMS; i++) {
-    const client = await openSse({ socketPath: control.socketPath }, "/v1/dashboard/stream", { host: "localhost", authorization: `Bearer ${token}` });
+  for (let i = 0; i < MAX_DASHBOARD_STREAMS_PER_INTEGRATION; i++) {
+    const client = await openSse({ socketPath: control.socketPath }, "/v1/dashboard/stream", { host: "localhost", authorization: `Bearer ${first.token}` });
     assert.equal(client.status, 200);
     await client.waitForEvent((e) => e.event === "snapshot");
     opened.push(client);
   }
+  const perIntegrationOverflow = await openSse({ socketPath: control.socketPath }, "/v1/dashboard/stream", { host: "localhost", authorization: `Bearer ${first.token}` });
+  assert.equal(perIntegrationOverflow.status, 503);
+  assert.match(String(perIntegrationOverflow.headers["content-type"]), /application\/json/);
+  perIntegrationOverflow.close();
+
+  // Fill remaining global slots across distinct integrations up to MAX_DASHBOARD_STREAMS (8)
+  for (const integration of integrations.slice(1, 4)) {
+    for (let i = 0; i < MAX_DASHBOARD_STREAMS_PER_INTEGRATION; i++) {
+      const client = await openSse({ socketPath: control.socketPath }, "/v1/dashboard/stream", { host: "localhost", authorization: `Bearer ${integration.token}` });
+      assert.equal(client.status, 200);
+      await client.waitForEvent((e) => e.event === "snapshot");
+      opened.push(client);
+    }
+  }
+  assert.equal(opened.length, MAX_DASHBOARD_STREAMS);
   assert.equal(control.dashboardTelemetry.activeStreams(), MAX_DASHBOARD_STREAMS);
   assert.equal(control.dashboardTelemetry.idle(), false);
 
-  // Exceeding cap returns 503 JSON before SSE headers
-  const overflow = await openSse({ socketPath: control.socketPath }, "/v1/dashboard/stream", { host: "localhost", authorization: `Bearer ${token}` });
-  assert.equal(overflow.status, 503);
-  assert.match(String(overflow.headers["content-type"]), /application\/json/);
-  overflow.close();
+  // Exceeding global cap from a fresh integration returns 503 JSON before SSE headers
+  const globalOverflow = await openSse({ socketPath: control.socketPath }, "/v1/dashboard/stream", { host: "localhost", authorization: `Bearer ${integrations[4]!.token}` });
+  assert.equal(globalOverflow.status, 503);
+  assert.match(String(globalOverflow.headers["content-type"]), /application\/json/);
+  globalOverflow.close();
 
   // Normal control requests still work even when all 8 SSE stream slots are full
   const info = await controlReq(control.socketPath, "/v1/info");
@@ -486,7 +509,12 @@ test("DashboardTelemetryHub enforces stream cap, emits keepalives, and tears dow
   assert.equal(control.dashboardTelemetry.activeStreams(), 0);
   assert.equal(control.dashboardTelemetry.idle(), true);
 
-  // Direct fast-interval keepalive check on DashboardTelemetryHub
+  // Direct fast-interval keepalive + scope-cache check on DashboardTelemetryHub
+  let accountLoads = 0;
+  const origLoadAccounts = store.loadAccounts.bind(store);
+  store.loadAccounts = () => { accountLoads++; return origLoadAccounts(); };
+  t.after(() => { store.loadAccounts = origLoadAccounts; });
+
   const fastHub = new DashboardTelemetryHub(
     { store, registry: control.registry, evidence: control.evidence, metrics, owner: { quotaChecking: () => [] } },
     { tickIntervalMs: 30, keepaliveIntervalMs: 50 },
@@ -496,9 +524,127 @@ test("DashboardTelemetryHub enforces stream cap, emits keepalives, and tears dow
   await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
   t.after(() => { srv.closeAllConnections(); srv.close(); });
   const port = (srv.address() as { port: number }).port;
-  const fastClient = await openSse({ host: "127.0.0.1", port }, "/v1/dashboard/stream", { host: "localhost", authorization: `Bearer ${token}` });
+  const fastClient = await openSse({ host: "127.0.0.1", port }, "/v1/dashboard/stream", { host: "localhost", authorization: `Bearer ${second.token}` });
   t.after(() => fastClient.close());
-  await waitFor(() => fastClient.comments.includes("keepalive"), 2000);
+  await fastClient.waitForEvent((e) => e.event === "live", 2000);
+  const loadsAfterFirstTick = accountLoads;
+
+  // Subsequent ticks and live request events reuse the cached scope without disk reads
+  const h = metrics.begin({ provider: "claude", route: "/v1/messages", accountId: "a1", client: "synthetic", tapped: true });
+  h.end(200);
+  await waitFor(() => fastClient.comments.includes("keepalive") && fastClient.events.filter((e) => e.event === "live").length >= 4, 2000);
+  assert.equal(accountLoads, loadsAfterFirstTick, "steady-state ticks and requests must not re-read accounts.json");
+
   fastClient.close();
   await waitFor(() => fastHub.idle());
+});
+
+test("DashboardTelemetryHub close() and revokeStream() destroy stalled responses instead of hanging", { skip }, async (t) => {
+  const store = new StateStore(tempDir("ads-"));
+  store.init();
+  const home = join(store.profilesDir, "a1");
+  mkdirSync(home);
+  writeClaudeCredentials(home, "synthetic-secret", Date.now() + 3600_000);
+  store.saveAccounts([{ id: "a1", provider: "claude", home, helper: { kind: "none" } }]);
+
+  const metrics = new Metrics();
+  t.after(() => metrics.close());
+  const control = await startControl(store, "http://127.0.0.1:1", new Map(), {}, undefined, metrics);
+  t.after(() => control.close());
+
+  class StalledResponse extends EventEmitter {
+    writableEnded = false;
+    writableFinished = false;
+    destroyed = false;
+    writableLength = 0;
+    socket = { writableLength: 0 };
+    readonly chunks: string[] = [];
+    private readonly bufferedAfterWrite: boolean;
+    constructor(bufferedAfterWrite: boolean) {
+      super();
+      this.bufferedAfterWrite = bufferedAfterWrite;
+    }
+    setTimeout() { return this; }
+    writeHead() { return this; }
+    write(chunk: string) {
+      this.chunks.push(chunk);
+      if (this.bufferedAfterWrite) this.writableLength += Buffer.byteLength(chunk);
+      return !this.bufferedAfterWrite;
+    }
+    end() { this.writableEnded = true; return this; }
+    destroy() {
+      if (!this.destroyed) {
+        this.destroyed = true;
+        this.emit("close");
+      }
+      return this;
+    }
+  }
+
+  const makeStalledPair = (token: string, opts: { bufferedAfterWrite?: boolean } = {}) => {
+    const req = Object.assign(new EventEmitter(), {
+      url: "/v1/dashboard/stream",
+      headers: { host: "localhost", authorization: `Bearer ${token}` },
+      socket: { setTimeout() {}, setNoDelay() {}, writableLength: 0 },
+      setTimeout() {},
+      resume() {},
+    }) as unknown as http.IncomingMessage;
+    const stalled = new StalledResponse(opts.bufferedAfterWrite === true);
+    return {
+      req,
+      res: stalled as unknown as http.ServerResponse,
+      isDestroyed: () => stalled.destroyed,
+      isEnded: () => stalled.writableEnded,
+      chunks: stalled.chunks,
+    };
+  };
+
+  // 1) Revoking a stream with buffered data destroys immediately without waiting
+  const hub1 = new DashboardTelemetryHub(
+    { store, registry: control.registry, evidence: control.evidence, metrics, owner: { quotaChecking: () => [] } },
+    { closeGraceMs: 50 },
+  );
+  t.after(() => hub1.close());
+  const tok1 = ctlToken(), id1 = randomUUID();
+  control.registry.pair({ id: id1, name: "Stalled Revoke Buffered", tokenHash: hashGatewayToken(tok1) });
+  control.registry.grant({ id: id1, revision: 1, grantAll: true, poolIds: [], accountIds: [] });
+  const stalledBuffered = makeStalledPair(tok1, { bufferedAfterWrite: true });
+  hub1.handleStream(stalledBuffered.req, stalledBuffered.res, { kind: "local" }, false);
+  assert.equal(hub1.activeStreams(), 1);
+  control.registry.revokeById(id1);
+  hub1.onRegistryChange();
+  assert.equal(stalledBuffered.isDestroyed(), true, "buffered stalled response must be destroyed immediately on revoke");
+  assert.equal(hub1.idle(), true);
+
+  // 2) Revoking a stream with 0 buffered bytes that never finishes/closes destroys after closeGraceMs
+  const tok2 = ctlToken(), id2 = randomUUID();
+  control.registry.pair({ id: id2, name: "Stalled Revoke Grace", tokenHash: hashGatewayToken(tok2) });
+  control.registry.grant({ id: id2, revision: 1, grantAll: true, poolIds: [], accountIds: [] });
+  const stalledGraceRevoke = makeStalledPair(tok2, { bufferedAfterWrite: false });
+  hub1.handleStream(stalledGraceRevoke.req, stalledGraceRevoke.res, { kind: "local" }, false);
+  control.registry.revokeById(id2);
+  hub1.onRegistryChange();
+  assert.equal(stalledGraceRevoke.isEnded(), true);
+  assert.ok(stalledGraceRevoke.chunks.some((c) => c.includes("event: revoked")));
+  assert.equal(stalledGraceRevoke.isDestroyed(), false, "gives brief grace period before force-destroying");
+  await waitFor(() => stalledGraceRevoke.isDestroyed(), 1000);
+
+  // 3) close() destroys both buffered (immediately) and silent-stalled (after grace) responses
+  const hub2 = new DashboardTelemetryHub(
+    { store, registry: control.registry, evidence: control.evidence, metrics, owner: { quotaChecking: () => [] } },
+    { closeGraceMs: 50 },
+  );
+  const tok3 = ctlToken(), id3 = randomUUID();
+  control.registry.pair({ id: id3, name: "Stalled Close", tokenHash: hashGatewayToken(tok3) });
+  control.registry.grant({ id: id3, revision: 1, grantAll: true, poolIds: [], accountIds: [] });
+  const stalledCloseBuffered = makeStalledPair(tok3, { bufferedAfterWrite: true });
+  const stalledCloseGrace = makeStalledPair(tok3, { bufferedAfterWrite: false });
+  hub2.handleStream(stalledCloseBuffered.req, stalledCloseBuffered.res, { kind: "local" }, false);
+  hub2.handleStream(stalledCloseGrace.req, stalledCloseGrace.res, { kind: "local" }, false);
+  assert.equal(hub2.activeStreams(), 2);
+  hub2.close();
+  assert.equal(stalledCloseBuffered.isDestroyed(), true, "buffered stalled stream destroyed immediately on close()");
+  assert.equal(stalledCloseGrace.isEnded(), true);
+  await waitFor(() => stalledCloseGrace.isDestroyed(), 1000);
+  assert.equal(hub2.idle(), true);
 });

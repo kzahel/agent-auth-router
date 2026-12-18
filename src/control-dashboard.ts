@@ -13,12 +13,15 @@ import type { PoolEvidence } from "./pools.ts";
 import { backgroundRoute } from "./providers.ts";
 import type { QuotaWindow } from "./quotas.ts";
 import type { StateStore } from "./state.ts";
+import type { Provider } from "./types.ts";
 
 export const MAX_DASHBOARD_STREAMS = 8;
+export const MAX_DASHBOARD_STREAMS_PER_INTEGRATION = 2;
 const DEFAULT_TICK_MS = 1_000;
 const DEFAULT_KEEPALIVE_MS = 15_000;
 const DEFAULT_COALESCE_MS = 250;
-const MAX_BUFFERED_BYTES = 16 * 1024 * 1024;
+const DEFAULT_CLOSE_GRACE_MS = 500;
+const MAX_BUFFERED_BYTES = 512 * 1024;
 const ACTIVITY_METRICS = ["cacheWrite", "input", "output"] as const;
 
 export interface DashboardLivePayload {
@@ -52,9 +55,16 @@ export interface DashboardSnapshotPayload {
 
 export interface DashboardTelemetryOptions {
   maxStreams?: number;
+  maxStreamsPerIntegration?: number;
   tickIntervalMs?: number;
   keepaliveIntervalMs?: number;
   coalesceMs?: number;
+  closeGraceMs?: number;
+}
+
+interface CachedScope {
+  visibleAccounts: Set<string>;
+  grantedPools: Set<string>;
 }
 
 interface DashboardStream {
@@ -79,11 +89,15 @@ export class DashboardTelemetryHub {
   private readonly metrics: Metrics;
   private readonly owner: Pick<OwnerService, "quotaChecking">;
   private readonly maxStreams: number;
+  private readonly maxStreamsPerIntegration: number;
   private readonly tickIntervalMs: number;
   private readonly keepaliveIntervalMs: number;
   private readonly coalesceMs: number;
+  private readonly closeGraceMs: number;
 
   private readonly streams = new Set<DashboardStream>();
+  private readonly scopeCache = new Map<string, CachedScope>();
+  private disabledProvidersCache: Set<Provider> | undefined;
   private tick: NodeJS.Timeout | undefined;
   private unsubscribeMetrics: (() => void) | undefined;
   private changeTimer: NodeJS.Timeout | undefined;
@@ -106,9 +120,11 @@ export class DashboardTelemetryHub {
     this.metrics = deps.metrics;
     this.owner = deps.owner;
     this.maxStreams = options.maxStreams ?? MAX_DASHBOARD_STREAMS;
+    this.maxStreamsPerIntegration = options.maxStreamsPerIntegration ?? MAX_DASHBOARD_STREAMS_PER_INTEGRATION;
     this.tickIntervalMs = options.tickIntervalMs ?? DEFAULT_TICK_MS;
     this.keepaliveIntervalMs = options.keepaliveIntervalMs ?? DEFAULT_KEEPALIVE_MS;
     this.coalesceMs = options.coalesceMs ?? DEFAULT_COALESCE_MS;
+    this.closeGraceMs = options.closeGraceMs ?? DEFAULT_CLOSE_GRACE_MS;
   }
 
   /** Current active SSE stream count (never counted as router `busy` work). */
@@ -127,9 +143,10 @@ export class DashboardTelemetryHub {
     const grantAll = current.grantAll === true;
     const settings = this.store.loadSettings();
     const visibleAccounts = this.registry.visibleAccountIds(current);
+    const grantedPools = grantAll ? this.registry.grantedPoolIds(current) : new Set<string>();
     const disabledProviders = this.registry.disabledProviders();
     const overview = this.registry.overview(current, this.evidence, {});
-    const live = this.scopeLive(current, this.metrics.snapshot(), this.owner.quotaChecking(), visibleAccounts);
+    const live = this.scopeLive(current, this.metrics.snapshot(), this.owner.quotaChecking(), { visibleAccounts, grantedPools });
 
     const requests: (RequestEntry & { isSelf: boolean })[] = [];
     for (const entry of this.metrics.recentRequests()) {
@@ -212,6 +229,9 @@ export class DashboardTelemetryHub {
       if (ranges.length > 1) throw new ControlError(400, "invalid range");
       const range = parseDashboardRange(ranges.length === 0 ? undefined : ranges[0]);
       if (this.streams.size >= this.maxStreams) throw new ControlError(503, "too many dashboard streams");
+      let forIntegration = 0;
+      for (const existing of this.streams) if (existing.integrationId === integration.id) forIntegration++;
+      if (forIntegration >= this.maxStreamsPerIntegration) throw new ControlError(503, "too many dashboard streams for this integration");
       initial = this.snapshot(integration, { range });
     } catch (error: unknown) {
       if (error instanceof ControlError) replyError(error.status, { ...error.details, error: error.message });
@@ -262,6 +282,7 @@ export class DashboardTelemetryHub {
    * remaining streams.
    */
   onRegistryChange(): void {
+    this.invalidateScopeCache();
     if (this.closed || this.streams.size === 0) return;
     for (const stream of [...this.streams]) this.validateStream(stream);
     if (this.streams.size > 0) this.notifyChange();
@@ -269,6 +290,7 @@ export class DashboardTelemetryHub {
 
   /** Schedules a coalesced `overview` push to active streams (no-op when idle). */
   notifyChange(): void {
+    this.invalidateScopeCache();
     if (this.closed || this.streams.size === 0 || this.changeTimer) return;
     const delay = Math.max(0, this.coalesceMs - (Date.now() - this.lastChangeAt));
     this.changeTimer = setTimeout(() => {
@@ -283,24 +305,46 @@ export class DashboardTelemetryHub {
   close(): void {
     this.closed = true;
     for (const stream of [...this.streams]) {
-      if (!stream.res.writableEnded && !stream.res.destroyed) {
-        try { stream.res.end(); } catch { /* Already closed. */ }
-      }
+      this.endStreamResponse(stream.res);
       this.dropStream(stream);
     }
     this.syncResources();
+  }
+
+  private invalidateScopeCache(): void {
+    this.scopeCache.clear();
+    this.disabledProvidersCache = undefined;
+  }
+
+  private cachedScope(integration: Integration): CachedScope {
+    let cached = this.scopeCache.get(integration.id);
+    if (!cached) {
+      cached = {
+        visibleAccounts: this.registry.visibleAccountIds(integration),
+        grantedPools: integration.grantAll === true ? this.registry.grantedPoolIds(integration) : new Set<string>(),
+      };
+      this.scopeCache.set(integration.id, cached);
+    }
+    return cached;
+  }
+
+  private providerEnabledCached(provider: Provider): boolean {
+    if (!this.disabledProvidersCache) {
+      this.disabledProvidersCache = new Set(this.registry.disabledProviders());
+    }
+    return !this.disabledProvidersCache.has(provider);
   }
 
   private scopeLive(
     integration: Integration,
     raw: ReturnType<Metrics["snapshot"]>,
     checking: readonly string[],
-    visibleAccounts = this.registry.visibleAccountIds(integration),
+    scope = this.cachedScope(integration),
   ): DashboardLivePayload {
     const grantAll = integration.grantAll === true;
+    const { visibleAccounts, grantedPools } = scope;
     const scopes: Record<string, ScopeSnapshot> = {};
     if (grantAll) {
-      const grantedPools = this.registry.grantedPoolIds(integration);
       for (const [key, value] of Object.entries(raw.scopes)) {
         if (
           key === "all"
@@ -332,14 +376,58 @@ export class DashboardTelemetryHub {
     return current;
   }
 
+  /**
+   * Ends an SSE response cleanly, destroying immediately if already buffered
+   * or arming a short unref'd grace timer so a stalled peer cannot hang
+   * shutdown or linger after revocation.
+   */
+  private endStreamResponse(res: http.ServerResponse, finalFrame?: string): void {
+    if (res.destroyed) return;
+    const buffered = () => res.writableLength > 0 || (res.socket?.writableLength ?? 0) > 0;
+    if (buffered()) {
+      res.destroy();
+      return;
+    }
+    let timer: NodeJS.Timeout | undefined;
+    const clear = () => {
+      if (timer) { clearTimeout(timer); timer = undefined; }
+      res.removeListener("close", clear);
+      res.removeListener("finish", onFinish);
+    };
+    const onFinish = () => {
+      if (!buffered()) clear();
+    };
+    res.once("close", clear);
+    res.once("finish", onFinish);
+    if (!res.writableEnded) {
+      try {
+        if (finalFrame) res.write(finalFrame);
+        res.end();
+      } catch {
+        clear();
+        res.destroy();
+        return;
+      }
+    }
+    if (res.destroyed || (res.writableFinished && !buffered())) {
+      clear();
+      return;
+    }
+    if (buffered()) {
+      clear();
+      res.destroy();
+      return;
+    }
+    timer = setTimeout(() => {
+      clear();
+      if (!res.destroyed) res.destroy();
+    }, this.closeGraceMs);
+    timer.unref();
+  }
+
   private revokeStream(stream: DashboardStream): void {
     if (stream.closed) return;
-    if (!stream.res.writableEnded && !stream.res.destroyed) {
-      try {
-        stream.res.write("event: revoked\ndata: {}\n\n");
-        stream.res.end();
-      } catch { /* Socket already gone. */ }
-    }
+    this.endStreamResponse(stream.res, "event: revoked\ndata: {}\n\n");
     this.dropStream(stream);
   }
 
@@ -396,6 +484,7 @@ export class DashboardTelemetryHub {
         clearTimeout(this.changeTimer);
         this.changeTimer = undefined;
       }
+      this.invalidateScopeCache();
     }
   }
 
@@ -426,9 +515,9 @@ export class DashboardTelemetryHub {
       if (!current) continue;
       const isSelf = this.registry.bindingOwnedBy(current.id, entry.bindingId);
       if (current.grantAll === true) {
-        if (!this.registry.visibleAccountIds(current).has(entry.accountId)) continue;
+        if (!this.cachedScope(current).visibleAccounts.has(entry.accountId)) continue;
         this.writeEvent(stream, "request", { ...entry, isSelf });
-      } else if (isSelf && this.store.providerEnabled(entry.provider)) {
+      } else if (isSelf && this.providerEnabledCached(entry.provider)) {
         this.writeEvent(stream, "request", { ...entry, isSelf: true });
       }
     }
