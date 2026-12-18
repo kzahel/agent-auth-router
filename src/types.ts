@@ -28,6 +28,8 @@ export interface UpstreamCredential {
   accessToken: string;
   /** Epoch milliseconds, when the store or token reveals it. */
   expiresAt: number | undefined;
+  /** Epoch milliseconds when the access token was issued, if known. */
+  issuedAt?: number;
   /** Provider workspace/account identifier needed on upstream requests. */
   accountId: string | undefined;
   /** Opaque comparison value for detecting replacement. Never logged. */

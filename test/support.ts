@@ -46,10 +46,10 @@ export function uiBuild(): string {
   return dir;
 }
 
-/** Unsigned JWT-shaped fixture; the router only reads `exp`. */
-export function fakeJwt(expSeconds: number, nonce: string): string {
+/** Unsigned JWT-shaped fixture for testing access-token timestamps. */
+export function fakeJwt(expSeconds: number, nonce: string, issuedSeconds?: number): string {
   const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-  return `${encode({ alg: "none", typ: "JWT" })}.${encode({ exp: expSeconds, nonce, sub: "synthetic" })}.c2lnbmF0dXJl`;
+  return `${encode({ alg: "none", typ: "JWT" })}.${encode({ exp: expSeconds, iat: issuedSeconds, nonce, sub: "synthetic" })}.c2lnbmF0dXJl`;
 }
 
 export function writeCodexAuth(home: string, accessToken: string, accountId = "acct-synthetic"): void {

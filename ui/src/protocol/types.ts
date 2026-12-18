@@ -64,6 +64,7 @@ export interface Account {
   blocked?: string | null;
   /** When the saved login needs an interactive sign-in, as last read by the router. */
   loginExpiresAt?: string | null;
+  renewalWarning?: { state: "login_required" | "renewal_failed"; expiresAt: string } | null;
 }
 
 export interface Pool {

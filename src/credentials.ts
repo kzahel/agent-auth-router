@@ -86,16 +86,23 @@ async function readAntigravityFile(home: string): Promise<ReadResult> {
   return { status: "ok", credential: { accessToken, expiresAt, accountId: undefined, revision: revisionOf(accessToken), refreshable: typeof token?.refresh_token === "string" && !!token.refresh_token } };
 }
 
-/** Reads `exp` from a JWT payload for scheduling only; no signature check. */
-export function jwtExpiryMs(token: string): number | undefined {
+/** Reads JWT timestamps for scheduling only; no signature check. */
+function jwtTiming(token: string): { expiresAt: number | undefined; issuedAt?: number } {
   const payload = token.split(".")[1];
-  if (!payload) return undefined;
+  if (!payload) return { expiresAt: undefined };
   try {
-    const exp = record(JSON.parse(Buffer.from(payload, "base64url").toString("utf8")))?.exp;
-    return typeof exp === "number" && Number.isFinite(exp) ? exp * 1000 : undefined;
+    const claims = record(JSON.parse(Buffer.from(payload, "base64url").toString("utf8")));
+    const expiresAt = typeof claims?.exp === "number" ? claims.exp * 1000 : NaN;
+    if (!Number.isFinite(expiresAt)) return { expiresAt: undefined };
+    const issuedAt = typeof claims?.iat === "number" ? claims.iat * 1000 : NaN;
+    return { expiresAt, ...(Number.isFinite(issuedAt) && issuedAt < expiresAt ? { issuedAt } : {}) };
   } catch {
-    return undefined;
+    return { expiresAt: undefined };
   }
+}
+
+export function jwtExpiryMs(token: string): number | undefined {
+  return jwtTiming(token).expiresAt;
 }
 
 export async function readCodexFile(home: string): Promise<ReadResult> {
@@ -113,7 +120,7 @@ export async function readCodexFile(home: string): Promise<ReadResult> {
   const accountId = typeof tokens.account_id === "string" && tokens.account_id ? tokens.account_id : undefined;
   return {
     status: "ok",
-    credential: { accessToken, expiresAt: jwtExpiryMs(accessToken), accountId, revision: revisionOf(accessToken),
+    credential: { accessToken, ...jwtTiming(accessToken), accountId, revision: revisionOf(accessToken),
       refreshable: typeof tokens.refresh_token === "string" && tokens.refresh_token.length > 0 },
   };
 }

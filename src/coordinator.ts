@@ -18,6 +18,15 @@ export type AccountState = "not_enrolled" | "ready" | "renewing" | "unavailable"
  */
 export type SignInState = "ready" | "idle" | "renewing" | "renewal_failed" | "login_required" | "signed_out" | "unusable";
 
+type RenewalWarningState = "login_required" | "renewal_failed";
+
+interface EarlyRenewalFailure {
+  revision: string;
+  state: RenewalWarningState;
+  detail: string;
+  expiresAt: number;
+}
+
 export interface AccountStatus {
   id: string;
   provider: string;
@@ -25,6 +34,7 @@ export interface AccountStatus {
   expiresAt: string | undefined;
   /** When the stored login needs an interactive sign-in, as last read. */
   loginExpiresAt: string | undefined;
+  renewalWarning?: { state: RenewalWarningState; detail: string; expiresAt: string };
   lastRenewedAt: string | undefined;
   lastError: string | undefined;
   retryAfter: string | undefined;
@@ -65,9 +75,13 @@ export interface CoordinatorOptions {
   now?: () => number;
   backoffInitialMs?: number;
   backoffMaxMs?: number;
+  /** Called when an early renewal warning is recorded, updated or cleared. */
+  onStatusChange?: (() => void) | undefined;
 }
 
 const DEFAULT_RENEW_BEFORE_SECONDS = 5 * 60;
+const DEFAULT_CODEX_RENEW_BEFORE_SECONDS = 3 * 86_400;
+const CODEX_MAX_RENEW_BEFORE_FRACTION = 0.3;
 
 export class CredentialCoordinator {
   readonly account: AccountConfig;
@@ -78,10 +92,13 @@ export class CredentialCoordinator {
   private readonly now: () => number;
   private readonly backoffInitialMs: number;
   private readonly backoffMaxMs: number;
+  private readonly onStatusChange: (() => void) | undefined;
 
   private state: AccountState = "not_enrolled";
   private expiresAt: number | undefined;
   private loginExpiresAt: number | undefined;
+  private observedRevision: string | undefined;
+  private earlyRenewalFailure: EarlyRenewalFailure | undefined;
   private lastRenewedAt: number | undefined;
   private lastError: string | undefined;
   /** Revision of the credential a failed renewal or rejection applied to. */
@@ -92,7 +109,12 @@ export class CredentialCoordinator {
   private externalLogin = false;
   private profileProbe: { pending: Promise<unknown>; abort: AbortController } | undefined;
   beginLogin(): boolean { if (this.authenticationBusy()) return false; this.externalLogin = true; return true; }
-  endLogin(): void { this.externalLogin = false; this.retryAt = 0; this.failures = 0; }
+  endLogin(): void {
+    this.externalLogin = false;
+    this.retryAt = 0;
+    this.failures = 0;
+    this.setEarlyRenewalFailure(undefined);
+  }
   authenticationBusy(): boolean { return !!this.inflight || !!this.profileProbe || this.externalLogin; }
   isAccountEnabled(): boolean { return this.account.enabled !== false; }
   private inflight: Promise<UpstreamCredential> | undefined;
@@ -106,16 +128,21 @@ export class CredentialCoordinator {
     this.now = options.now ?? Date.now;
     this.backoffInitialMs = options.backoffInitialMs ?? 30_000;
     this.backoffMaxMs = options.backoffMaxMs ?? 10 * 60_000;
+    this.onStatusChange = options.onStatusChange;
   }
 
   status(): AccountStatus {
     const iso = (ms: number | undefined) => (ms === undefined ? undefined : new Date(ms).toISOString());
+    const warning = this.earlyRenewalFailure;
     return {
       id: this.account.id,
       provider: this.account.provider,
       state: this.inflight ? "renewing" : this.state,
       expiresAt: iso(this.expiresAt),
-      loginExpiresAt: iso(this.loginExpiresAt),
+      loginExpiresAt: iso(this.effectiveLoginExpiry()),
+      ...(warning && warning.expiresAt > this.now() ? {
+        renewalWarning: { state: warning.state, detail: warning.detail, expiresAt: new Date(warning.expiresAt).toISOString() },
+      } : {}),
       lastRenewedAt: iso(this.lastRenewedAt),
       lastError: this.lastError,
       retryAfter: this.retryAt > this.now() ? iso(this.retryAt) : undefined,
@@ -192,7 +219,7 @@ export class CredentialCoordinator {
    */
   async signIn(): Promise<{ state: SignInState; expiresAt: number | undefined; loginExpiresAt: number | undefined; detail: string | undefined }> {
     const result = this.observe(await this.read());
-    const loginExpiresAt = this.loginExpiresAt;
+    const loginExpiresAt = this.effectiveLoginExpiry();
     if (this.inflight) return { state: "renewing", expiresAt: this.expiresAt, loginExpiresAt, detail: undefined };
     if (result.status === "missing") return { state: "signed_out", expiresAt: undefined, loginExpiresAt, detail: result.reason };
     if (result.status === "signed_out") return { state: "login_required", expiresAt: undefined, loginExpiresAt, detail: loginEndedReason(result.loginExpiresAt, this.now()) };
@@ -202,17 +229,49 @@ export class CredentialCoordinator {
     if (credential.revision === this.failedRevision && (this.state === "login_required" || this.state === "unavailable")) {
       return { state: this.state === "login_required" ? "login_required" : "renewal_failed", expiresAt: credential.expiresAt, loginExpiresAt, detail: this.lastError };
     }
-    if (!this.isExpired(credential)) return { state: "ready", expiresAt: credential.expiresAt, loginExpiresAt, detail: undefined };
-    if (this.loginLapsed(credential)) return { state: "login_required", expiresAt: credential.expiresAt, loginExpiresAt, detail: loginEndedReason(loginExpiresAt, this.now()) };
+    if (!this.isExpired(credential)) {
+      const warning = this.earlyRenewalFailure;
+      if (warning?.revision === credential.revision) {
+        return { state: warning.state, expiresAt: credential.expiresAt, loginExpiresAt, detail: warning.detail };
+      }
+      return { state: "ready", expiresAt: credential.expiresAt, loginExpiresAt, detail: undefined };
+    }
+    if (loginExpiresAt !== undefined && loginExpiresAt <= this.now()) {
+      return { state: "login_required", expiresAt: credential.expiresAt, loginExpiresAt, detail: loginEndedReason(loginExpiresAt, this.now()) };
+    }
     if (credential.refreshable && this.helper) return { state: "idle", expiresAt: credential.expiresAt, loginExpiresAt, detail: "access token expired; the official CLI renews it on next use" };
     return { state: "login_required", expiresAt: credential.expiresAt, loginExpiresAt, detail: credential.refreshable ? "access token expired and no renewal helper is configured" : "access token expired and no refresh token is stored" };
   }
 
-  /** Remembers the login deadline of every read, so status needs no store access. */
+  /** Remembers the login deadline and revision so status needs no store access. */
   private observe(result: ReadResult): ReadResult {
-    if (result.status === "ok") this.loginExpiresAt = result.credential.loginExpiresAt;
-    else if (result.status === "signed_out") this.loginExpiresAt = result.loginExpiresAt;
+    if (result.status === "ok") {
+      this.loginExpiresAt = result.credential.loginExpiresAt;
+      this.observedRevision = result.credential.revision;
+    } else if (result.status === "signed_out" || result.status === "missing") {
+      this.loginExpiresAt = result.status === "signed_out" ? result.loginExpiresAt : undefined;
+      this.observedRevision = undefined;
+    }
+    if (this.earlyRenewalFailure && this.earlyRenewalFailure.revision !== this.observedRevision) {
+      this.failures = 0;
+      this.retryAt = 0;
+      this.setEarlyRenewalFailure(undefined);
+    }
     return result;
+  }
+
+  private effectiveLoginExpiry(): number | undefined {
+    const failure = this.earlyRenewalFailure;
+    if (failure?.state !== "login_required") return this.loginExpiresAt;
+    return Math.min(this.loginExpiresAt ?? failure.expiresAt, failure.expiresAt);
+  }
+
+  private setEarlyRenewalFailure(failure: EarlyRenewalFailure | undefined): void {
+    const last = this.earlyRenewalFailure;
+    if (last?.revision === failure?.revision && last?.state === failure?.state &&
+        last?.detail === failure?.detail && last?.expiresAt === failure?.expiresAt) return;
+    this.earlyRenewalFailure = failure;
+    this.onStatusChange?.();
   }
 
   private loginLapsed(credential: UpstreamCredential): boolean {
@@ -233,11 +292,18 @@ export class CredentialCoordinator {
     log("account.rejected", { account: this.account.id, provider: this.account.provider, detail });
   }
 
-  private isDue(credential: UpstreamCredential): boolean {
-    if (credential.expiresAt === undefined) return false;
-    const defaultRenewBefore = this.account.provider === "antigravity" ? 0 : DEFAULT_RENEW_BEFORE_SECONDS;
-    const renewBeforeMs = (this.account.renewBeforeSeconds ?? defaultRenewBefore) * 1000;
-    return credential.expiresAt - this.now() <= renewBeforeMs;
+  private isDue({ issuedAt, expiresAt }: UpstreamCredential): boolean {
+    if (expiresAt === undefined) return false;
+    let renewBefore = this.account.renewBeforeSeconds;
+    if (renewBefore === undefined) {
+      renewBefore = DEFAULT_RENEW_BEFORE_SECONDS;
+      if (this.account.provider === "antigravity") renewBefore = 0;
+      else if (this.account.provider === "codex" && issuedAt !== undefined && expiresAt > issuedAt) {
+        const fractionSeconds = Math.floor(((expiresAt - issuedAt) / 1000) * CODEX_MAX_RENEW_BEFORE_FRACTION);
+        renewBefore = Math.max(DEFAULT_RENEW_BEFORE_SECONDS, Math.min(DEFAULT_CODEX_RENEW_BEFORE_SECONDS, fractionSeconds));
+      }
+    }
+    return expiresAt - this.now() <= renewBefore * 1000;
   }
 
   private isExpired(credential: UpstreamCredential): boolean {
@@ -276,7 +342,16 @@ export class CredentialCoordinator {
     return this.inflight;
   }
 
-  private async renewOnce(previous: UpstreamCredential, force: boolean): Promise<UpstreamCredential> {
+  private async renewOnce(current: UpstreamCredential, force: boolean): Promise<UpstreamCredential> {
+    // Another managed helper (or an earlier run) may already have renewed.
+    const previous = await this.readUsable();
+    if (previous.revision !== current.revision && !this.isDue(previous)) {
+      this.failures = 0;
+      this.retryAt = 0;
+      this.markReady(previous);
+      return previous;
+    }
+
     const fallback = (state: AccountState, message: string): UpstreamCredential => {
       // A due but unexpired credential remains usable while renewal fails.
       if (!force && !this.isExpired(previous)) {
@@ -289,23 +364,15 @@ export class CredentialCoordinator {
       throw new CredentialUnavailable(state, message, retryAfterMs);
     };
 
-    // Another managed helper (or an earlier run) may already have renewed.
-    const reread = await this.readUsable();
-    if (reread.revision !== previous.revision && !this.isDue(reread)) {
-      this.failures = 0;
-      this.retryAt = 0;
-      this.markReady(reread);
-      return reread;
-    }
-
-    if (this.failedRevision !== undefined && reread.revision !== this.failedRevision) {
+    if (this.failedRevision !== undefined && previous.revision !== this.failedRevision) {
       this.failures = 0;
       this.retryAt = 0;
       this.failedRevision = undefined;
     }
 
     if (this.retryAt > this.now()) {
-      return fallback(this.state === "login_required" ? "login_required" : "unavailable", "renewal is backing off");
+      const needsLogin = this.state === "login_required" || this.earlyRenewalFailure?.state === "login_required";
+      return fallback(needsLogin ? "login_required" : "unavailable", "renewal is backing off");
     }
 
     if (this.account.enabled === false) {
@@ -341,6 +408,7 @@ export class CredentialCoordinator {
       this.lastError = undefined;
       this.lastRenewedAt = this.now();
       this.markReady(verified.credential);
+      this.setEarlyRenewalFailure(undefined);
       log("helper.renewed", { account: this.account.id, provider: this.account.provider, durationMs });
       return verified.credential;
     }
@@ -362,6 +430,16 @@ export class CredentialCoordinator {
       retryInMs: delay,
       detail: verified.detail,
     });
+    if (!force && previous.expiresAt !== undefined && !this.isExpired(previous) && previous.revision === this.observedRevision) {
+      this.markReady(previous);
+      this.setEarlyRenewalFailure({
+        revision: previous.revision,
+        state: state === "login_required" ? "login_required" : "renewal_failed",
+        detail: this.lastError,
+        expiresAt: previous.expiresAt,
+      });
+      return previous;
+    }
     return fallback(state, state !== "login_required" ? "credential renewal failed" : verified.loginEnded ?? "interactive login required");
   }
 

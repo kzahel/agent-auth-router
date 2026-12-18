@@ -73,7 +73,8 @@ export function AccountCard({ account: a, login, presentation, showFableQuota, o
   const [notes, setNotes] = useState<ReactNode[]>([]);
   const more = useRef<HTMLDetailsElement>(null);
   const windows = sortQuotaWindows(a.windows.filter(w => quotaVisible(w.bucket, showFableQuota)));
-  const notice = a.retired ? undefined : loginNotice(a.loginExpiresAt);
+  const warning = a.retired ? undefined : a.renewalWarning;
+  const notice = a.retired || warning ? undefined : loginNotice(a.loginExpiresAt);
 
   const signIn = async () => {
     if (native) {
@@ -123,6 +124,11 @@ export function AccountCard({ account: a, login, presentation, showFableQuota, o
       {a.quota?.credits && <p className={ui.hint}>{creditsText(a.quota.credits, a.quota.ordinaryUsageAllowed, a.creditUse)}</p>}
       {a.quota?.limitResets && <LimitResetList resets={a.quota.limitResets} />}
       {(a.error || a.blocked) && <p className={ui.unknown}>{a.blocked ?? a.error}</p>}
+      {warning && <p className={ui.unknown} role="status">
+        {warning.state === "login_required"
+          ? `Automatic renewal needs a new login. Sign in again by ${new Date(a.loginExpiresAt ?? warning.expiresAt).toLocaleString()} to keep this account available.`
+          : `Automatic renewal failed. Access expires on ${new Date(warning.expiresAt).toLocaleString()}. Refresh usage to retry.`}
+      </p>}
       {notice && <p className={notice.urgent ? ui.unknown : ui.hint}>{notice.text}</p>}
       {login && <p className={ui.hint}>{`Sign-in: ${login.status}`}</p>}
       {command && (

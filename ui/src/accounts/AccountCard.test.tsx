@@ -110,6 +110,25 @@ describe("AccountCard", () => {
     expect(screen.getByText(/^Login expired .* · sign in again$/)).toBeTruthy();
   });
 
+  it.each([
+    ["login_required", /Automatic renewal needs a new login.*Sign in again/],
+    ["renewal_failed", /Automatic renewal failed.*Refresh usage to retry/],
+  ] as const)("shows one urgent renewal notice for %s and hides it for retired accounts", async (state, message) => {
+    const app = await fakeApp();
+    const expiresAt = new Date(Date.now() + 2 * 86_400_000).toISOString();
+    const work = account("work", { provider: "codex", loginExpiresAt: expiresAt, renewalWarning: { state, expiresAt } });
+    const { rerender } = app.render(<AccountCard {...props} account={work} />);
+    const notices = screen.getAllByRole("status");
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.textContent).toMatch(message);
+    expect(notices[0]!.textContent).toContain(new Date(expiresAt).toLocaleString());
+    expect(screen.queryByText(/^Login expires /)).toBeNull();
+
+    rerender(<AccountCard {...props} account={{ ...work, retired: true }} />);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.queryByText(/^Login expires /)).toBeNull();
+  });
+
   it("keeps Remove for retired accounts, without More", async () => {
     const app = await fakeApp();
     app.render(<AccountCard {...props} account={account("old", { retired: true, enabled: false })} />);

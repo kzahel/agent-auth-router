@@ -13,7 +13,7 @@ import { Metrics } from "../src/metrics.ts";
 import { ownerRequest } from "../src/owner.ts";
 import { startRouter } from "../src/runtime.ts";
 import { StateStore, writePrivateJson } from "../src/state.ts";
-import { FIXTURES, mockUpstream, tempDir, waitFor, writeClaudeCredentials } from "./support.ts";
+import { fakeJwt, FIXTURES, mockUpstream, tempDir, waitFor, writeClaudeCredentials, writeCodexAuth } from "./support.ts";
 
 const skip = process.platform === "win32";
 const ctlToken = () => "aar_ctl_" + randomBytes(32).toString("base64url");
@@ -173,6 +173,66 @@ async function multiAccountFixture(t: { after(fn: () => unknown): void }) {
   t.after(() => router.close(true));
   return { store, router, upstream, directToken, socket: router.controlSocket! };
 }
+
+test("early Codex renewal warnings reach account lists and live overview while inference still works", { skip }, async t => {
+  const store = new StateStore(tempDir("ad-renew-"));
+  store.init();
+  const home = join(store.profilesDir, "codex");
+  mkdirSync(home);
+  const now = Math.floor(Date.now() / 1000), day = 86_400;
+  const expiry = now + 2 * day;
+  const accessToken = fakeJwt(expiry, "due", expiry - 10 * day);
+  writeCodexAuth(home, accessToken);
+  store.saveAccounts([{ id: "codex", provider: "codex", home,
+    helper: { kind: "codex-app-server", command: process.execPath, args: [join(FIXTURES, "fake-codex-app-server.ts"), "logged-out"] } }]);
+  const gateway = generateGatewayToken();
+  store.saveClients([{ id: randomUUID(), name: "fixture", tokenSha256: hashGatewayToken(gateway), createdAt: new Date().toISOString(), accounts: { codex: "codex" } }]);
+  const upstream = await mockUpstream((_req, res) => res.end("{}"));
+  writePrivateJson(store.configPath, { listen: { host: "127.0.0.1", port: 0 }, upstreams: { codex: upstream.origin } });
+  const router = await startRouter(store, {}, { eventLog: false });
+  t.after(() => router.close(true));
+
+  const socketPath = router.controlSocket!, token = ctlToken(), id = randomUUID();
+  await controlReq(socketPath, "/v1/pair", { body: { id, name: "Codex fixture", tokenHash: hashGatewayToken(token) } });
+  await ownerRequest(store, "grants/save", { id, revision: 1, poolIds: [], accountIds: ["codex"] });
+  const stream = await openSse({ socketPath }, "/v1/dashboard/stream", { host: "localhost", authorization: `Bearer ${token}` });
+  t.after(() => stream.close());
+  const initial = await stream.waitForEvent(e => e.event === "snapshot");
+  assert.equal(initial.data.overview.accounts[0].renewalWarning, null);
+
+  // A credential read alone must publish the warning, before any inference or quota events.
+  const coordinator = router.coordinators.get("codex")!;
+  assert.equal((await coordinator.credential()).accessToken, accessToken);
+  const event = await stream.waitForEvent(e => e.event === "overview" && !!e.data.accounts[0].renewalWarning);
+  const expiresAt = new Date(expiry * 1000).toISOString(), warning = { state: "login_required", expiresAt };
+  assert.deepEqual(event.data.accounts[0].renewalWarning, warning);
+  assert.equal(event.data.accounts[0].loginExpiresAt, expiresAt);
+
+  const listed = await controlReq(socketPath, "/v1/accounts", { token });
+  assert.equal(listed.status, 200);
+  assert.deepEqual(listed.value.accounts[0].renewalWarning, warning);
+  const overview = await ownerRequest(store, "overview");
+  assert.deepEqual(overview.accounts[0].renewalWarning, warning);
+  const signIn = await ownerRequest(store, "accounts/login-status", { id: "codex" });
+  assert.equal(signIn.signIn, "login_required");
+  assert.equal(signIn.loginExpiresAt, expiresAt);
+  assert.match(signIn.detail, /app-server reports no signed-in account/);
+  assert.ok(!listed.text.includes(signIn.detail));
+  assert.ok(!stream.rawText().includes(signIn.detail));
+
+  const response = await fetch(`${router.origin}/codex/responses`, {
+    method: "POST", headers: { authorization: `Bearer ${gateway}` }, body: "{}",
+  });
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.equal(upstream.requests[0]?.headers.authorization, `Bearer ${accessToken}`);
+
+  writeCodexAuth(home, fakeJwt(now + 10 * day, "re-login", now));
+  assert.equal((await ownerRequest(store, "accounts/login-status", { id: "codex" })).signIn, "ready");
+  const cleared = await stream.waitForEvent(e => e.event === "overview" && stream.events.indexOf(e) > stream.events.indexOf(event)
+    && e.data.accounts[0].renewalWarning === null);
+  assert.equal(cleared.data.accounts[0].loginExpiresAt, null);
+});
 
 test("POST /v1/dashboard enforces grantAll vs scoped boundaries, isSelf tagging, settings, and no secret/path leaks", { skip }, async (t) => {
   const { store, router, directToken, socket } = await multiAccountFixture(t);

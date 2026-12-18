@@ -41,6 +41,11 @@ export interface DiagnosticRuntime {
 }
 export interface ProviderVersion { provider: Provider; available: boolean; version?: string }
 
+function activeRenewalWarning(status: AccountStatus | undefined): AccountStatus["renewalWarning"] {
+  const warning = status?.renewalWarning;
+  return warning && Date.parse(warning.expiresAt) > Date.now() ? warning : undefined;
+}
+
 export function diagnosticOptions(body: Record<string, unknown>): DiagnosticOptions {
   if (Object.keys(body).some(k => !["accountId", "checkLogin", "refreshUsage"].includes(k))
     || (body.accountId !== undefined && (typeof body.accountId !== "string" || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(body.accountId)))
@@ -211,7 +216,11 @@ export async function diagnose(store: StateStore, options: DiagnosticOptions = {
             : read.credential.expiresAt === undefined || read.credential.expiresAt > Date.now() ? "ready"
             : read.credential.refreshable && accountHelper(account) ? "idle" : "login_required";
         }
-        add(`login-${state}`, ["login_required", "signed_out", "unusable", "renewal_failed"].includes(state) ? "error" : state === "ready" ? "ok" : "warning", subject, LOGIN_MESSAGES[state], "accounts");
+        // The renewal finding below describes this sign-in state while access remains usable.
+        const status = runtime?.status(account.id);
+        if (status?.state !== "ready" || activeRenewalWarning(status)?.state !== state) {
+          add(`login-${state}`, ["login_required", "signed_out", "unusable", "renewal_failed"].includes(state) ? "error" : state === "ready" ? "ok" : "warning", subject, LOGIN_MESSAGES[state], "accounts");
+        }
       } catch { add("login-unreadable", "error", subject, "Credential status could not be read; no raw error output is included.", "accounts"); }
     } else add("login-unchecked", "unknown", subject, "Credential store was not read. Select this account and request Check sign-in to inspect it.", "accounts");
 
@@ -227,9 +236,15 @@ export async function diagnose(store: StateStore, options: DiagnosticOptions = {
     } else add("quota-unknown", "unknown", subject, "No live quota observation is available in this router process.", "accounts");
     const status = runtime?.status(account.id);
     if (status?.lastRenewedAt) add("renewal-observed", "ok", subject, "Credential replacement was verified in this router process; this history resets at restart.", undefined, status.lastRenewedAt);
+    const warning = activeRenewalWarning(status);
+    if (warning) {
+      add("renewal-failing", "warning", subject, warning.state === "login_required"
+        ? "Automatic renewal needs a new login. Sign in again before the current access token expires."
+        : "Automatic renewal failed. Refresh usage to retry, or sign in again if failures continue.", "accounts");
+    }
     const loginEnds = status?.loginExpiresAt ? Date.parse(status.loginExpiresAt) : NaN;
     if (loginEnds <= Date.now()) add("login-expired", "error", subject, "The saved login has expired; sign in again.", "accounts");
-    else if (loginEnds - Date.now() <= LOGIN_EXPIRY_WARNING_MS) add("login-expiring", "warning", subject, "The saved login expires within three days; sign in again before then.", "accounts");
+    else if (!warning && loginEnds - Date.now() <= LOGIN_EXPIRY_WARNING_MS) add("login-expiring", "warning", subject, "The saved login expires within three days; sign in again before then.", "accounts");
   }
 
   // Read the registry without constructing ControlRegistry (which migrates and

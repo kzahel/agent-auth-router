@@ -22,6 +22,7 @@ export function buildCoordinators(
   workDir: string,
   routerOrigin: string | undefined,
   providerEnabled: (provider: Provider) => boolean = () => true,
+  onStatusChange?: () => void,
 ): Map<string, CredentialCoordinator> {
   const coordinators = new Map<string, CredentialCoordinator>();
   for (const account of accounts) {
@@ -33,6 +34,7 @@ export function buildCoordinators(
         helper: accountHelper(account),
         helperContext: routerOrigin ? { workDir, routerOrigin } : { workDir },
         enabled: () => providerEnabled(account.provider),
+        onStatusChange,
       }),
     );
   }
@@ -70,7 +72,9 @@ export async function startRouter(store: StateStore, quotaOptions: QuotaReadOpti
   if (events) metrics.onEvent(({ entry }) => { if (entry.outcome !== "active") { const { id: _id, ...rest } = entry; events.write("request", rest); } });
   const config = store.loadConfig();
   const origin = `http://${config.listen.host.includes(":") ? `[${config.listen.host}]` : config.listen.host}:${config.listen.port}`;
-  const coordinators = buildCoordinators(store.loadAccounts(), store.workDir, origin, provider => store.providerEnabled(provider));
+  let control: Awaited<ReturnType<typeof startControl>> | undefined;
+  const coordinators = buildCoordinators(store.loadAccounts(), store.workDir, origin,
+    provider => store.providerEnabled(provider), () => control?.registry.onChange?.());
   const clients = new LiveClients(store);
   let closing: Promise<void> | undefined;
   let cancelling: Promise<void> | undefined;
@@ -105,7 +109,6 @@ export async function startRouter(store: StateStore, quotaOptions: QuotaReadOpti
       lifecycle.onClosed?.();
     })();
   };
-  let control: Awaited<ReturnType<typeof startControl>> | undefined;
   let dashboard: Dashboard | undefined;
   let publicListener: PublicListener | undefined;
   const router = createRouter({ config, clients: () => [...clients.current(), ...(control?.registry.clients() ?? [])], coordinators, observer: metrics,

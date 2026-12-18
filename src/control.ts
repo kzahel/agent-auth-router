@@ -152,12 +152,13 @@ export function assertPrivatePath(path: string, socket = false): void {
 }
 
 export class ControlRegistry {
-  /** Called after each persisted change, so live UIs can refresh. */
+  /** Called after a registry or credential-status change, so live UIs can refresh. */
   onChange?: () => void;
   /** Optional analysis log for binding decisions; never sees token hashes. */
   events?: EventLog;
   /** When an account's login needs an interactive sign-in, as last read; owner wiring supplies it. */
   loginExpiry: (id: string) => string | undefined = () => undefined;
+  renewalWarning: (id: string) => { state: "login_required" | "renewal_failed"; expiresAt: string } | undefined = () => undefined;
   private clientCache: Map<string, { name: string; poolId?: string; bindingId?: string }> | undefined;
   private bindingOwnerCache: Map<string, string> | undefined;
   private state: ControlState;
@@ -732,7 +733,7 @@ export class ControlRegistry {
   accounts(integration?: Integration, offered = false) {
     const current = integration ? this.current(integration) : undefined;
     const visible = current ? this.visibleIds(current) : undefined;
-    return this.store.loadAccounts().filter((a) => (!current || (visible!.has(a.id) && (!offered || this.store.providerEnabled(a.provider))))).map((a) => ({ id: a.id, ...(current && a.nickname ? { displayName: a.nickname } : {}), ...(!current ? { home: a.home, nickname: a.nickname ?? null, credentialStore: a.credentialStore ?? "file", usageCeiling: a.usageCeiling ?? null } : {}), provider: a.provider, enabled: a.enabled !== false, ...(a.provider === "codex" ? { creditUse: a.blockCredits ? "blocked" : "on-request" } : {}), directAccountAccess: !current || current.accountIds.includes(a.id) || (current.grantAll === true && !a.retired), retired: a.retired === true, bindingCount: this.state.bindings.filter(b => b.accountId === a.id && b.state === "committed" && (!current || b.integrationId === current.id)).length, revision: a.revision ?? 0, renewal: accountHelper(a) ? "unverified" : "manual", loginExpiresAt: this.loginExpiry(a.id) ?? null }));
+    return this.store.loadAccounts().filter((a) => (!current || (visible!.has(a.id) && (!offered || this.store.providerEnabled(a.provider))))).map((a) => ({ id: a.id, ...(current && a.nickname ? { displayName: a.nickname } : {}), ...(!current ? { home: a.home, nickname: a.nickname ?? null, credentialStore: a.credentialStore ?? "file", usageCeiling: a.usageCeiling ?? null } : {}), provider: a.provider, enabled: a.enabled !== false, ...(a.provider === "codex" ? { creditUse: a.blockCredits ? "blocked" : "on-request" } : {}), directAccountAccess: !current || current.accountIds.includes(a.id) || (current.grantAll === true && !a.retired), retired: a.retired === true, bindingCount: this.state.bindings.filter(b => b.accountId === a.id && b.state === "committed" && (!current || b.integrationId === current.id)).length, revision: a.revision ?? 0, renewal: accountHelper(a) ? "unverified" : "manual", loginExpiresAt: this.loginExpiry(a.id) ?? null, renewalWarning: this.renewalWarning(a.id) ?? null }));
   }
   prepare(integration: Integration, body: Record<string, unknown>): object {
     const id = field(body, "id", UUID), accountId = field(body, "accountId"), model = field(body, "model"), tokenHash = field(body, "tokenHash", HASH);
@@ -1069,6 +1070,10 @@ export async function startControl(store: StateStore, origin: string, coordinato
   try {
     registry = new ControlRegistry(store);
     registry.loginExpiry = id => coordinators.get(id)?.status().loginExpiresAt;
+    registry.renewalWarning = id => {
+      const warning = coordinators.get(id)?.status().renewalWarning;
+      return warning && { state: warning.state, expiresAt: warning.expiresAt };
+    };
     // One store read per account, so login deadlines show before first use.
     void Promise.allSettled([...coordinators.values()].map(c => c.signIn())).then(() => hub?.notifyChange());
     if (events) registry.events = events;

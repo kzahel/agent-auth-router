@@ -25,7 +25,13 @@ while running. Neither uses background polling.
   enrolled accounts; later enrollment does not automatically widen it.
 - All remaining operations require `Authorization: Bearer <control token>`.
 - `GET /v1/accounts`: granted enrollment IDs, provider, enabled state and renewal
-  support, never profile paths or provider account identity.
+  support, without profile paths or provider account identity. Account entries
+  here and in `/v1/overview` include `renewalWarning`, either `null` or
+  `{state, expiresAt}`. It reports a failed early renewal while the current
+  access token remains usable. The state is `login_required` or
+  `renewal_failed`, and `expiresAt` is the ISO access-token expiry. When a new
+  login is required, `loginExpiresAt` is the earlier of the access-token
+  expiry and any saved login expiry. See [credential lifecycle](auth-lifecycle.md).
 - `POST /v1/catalog`, `POST /v1/quotas`: `{accountId}`. Catalog discovery is
   possible before allocation. Catalog entries are evidence of model availability,
   not guaranteed entitlement. Quotas preserve the existing normalizer's limits.
@@ -172,9 +178,9 @@ telemetry without owner credentials, filesystem paths (`home`,
   (default `"24h"`, 400 on invalid range). Returns `{integrationId,
   integrationName, grantAll, showFableQuota, limitResetsEnabled, range,
   overview, live, requests, sessions, activity, cost}`:
-  - `overview`: integration-scoped `/v1/overview` metadata (includes
-    `loginExpiresAt` on accounts and `quota.limitResets` when
-    `limitResetsEnabled` is true).
+  - `overview`: integration-scoped `/v1/overview` metadata, including
+    `loginExpiresAt` and `renewalWarning` on accounts. It also includes
+    `quota.limitResets` when `limitResetsEnabled` is true.
   - `live`: `{at, scopes, quota, quotaAt, quotaChecking}`. When `grantAll` is
     true, `scopes` includes `"all"`, granted `pool:<id>`, and visible
     `account:<id>`; when `grantAll` is false, `scopes` is `{}` and

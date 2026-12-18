@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
-import { CredentialCoordinator, CredentialUnavailable, ProviderTurnedOff } from "../src/coordinator.ts";
+import { CredentialCoordinator, CredentialUnavailable, ProviderTurnedOff, type AccountStatus } from "../src/coordinator.ts";
 import { credentialReaderFor } from "../src/credentials.ts";
 import { accountHelper, CLAUDE_CLI_ARGS, directProviderProblem, helperFor, probeClaudeCli, type HelperOutcome, type RenewalHelper } from "../src/helpers.ts";
 import { helperEnv } from "../src/process.ts";
@@ -54,6 +54,54 @@ describe("credential coordinator", () => {
     assert.ok(credential.accessToken.length > 0);
   });
 
+  const day = 86_400;
+  for (const { name, lifetime, before, due, override } of [
+    { name: "ten-day JWT opens the window at three days", lifetime: 10 * day, before: 4 * day, due: 3 * day },
+    { name: "shorter lifetime uses 30%, rounded down", lifetime: 3_602, before: 1_081, due: 1_080 },
+    { name: "longer lifetime is capped at three days", lifetime: 20 * day, before: 3 * day + 1, due: 3 * day },
+    { name: "short lifetime keeps the five-minute floor", lifetime: 600, before: 301, due: 300 },
+    { name: "missing iat keeps the five-minute default", lifetime: undefined, before: 301, due: 300 },
+    { name: "explicit lead time overrides the JWT window", lifetime: 10 * day, before: 121, due: 120, override: 120 },
+    { name: "an explicit zero waits for expiry", lifetime: 10 * day, before: 1, due: 0, override: 0 },
+  ]) {
+    test(`Codex renewal window: ${name}`, async () => {
+      captureLogs();
+      const expires = 1_900_000_000;
+      const iat = lifetime === undefined ? undefined : expires - lifetime;
+      const account = codexAccount("window", "unused");
+      if (override !== undefined) account.renewBeforeSeconds = override;
+      const original = fakeJwt(expires, "before", iat);
+      const renewed = fakeJwt(expires + 10 * day, "after", expires);
+      writeCodexAuth(account.home, original);
+      let clock = (expires - before) * 1000;
+      const coordinator = coordinatorFor(account, async () => {
+        writeCodexAuth(account.home, renewed);
+        return { outcome: "completed" };
+      }, () => clock);
+      const credential = await coordinator.credential();
+      assert.equal(credential.accessToken, original);
+      assert.equal(credential.expiresAt, expires * 1000);
+      assert.equal(credential.issuedAt, iat === undefined ? undefined : iat * 1000);
+      assert.equal(coordinator.status().helperRuns, 0);
+
+      clock = (expires - due) * 1000;
+      assert.equal((await coordinator.credential()).accessToken, renewed);
+      assert.equal(coordinator.status().helperRuns, 1);
+    });
+  }
+
+  test("Codex ignores non-finite issuance and timestamps at or after expiry", async () => {
+    const account = codexAccount("bad-iat", "unused");
+    const read = credentialReaderFor(account.provider, account.home);
+    const expires = 1_900_000_000;
+    for (const iat of [expires, expires + 1, 1e308]) {
+      writeCodexAuth(account.home, fakeJwt(expires, "bad-iat", iat));
+      const result = await read();
+      assert.equal(result.status, "ok");
+      assert.equal(result.credential.issuedAt, undefined);
+    }
+  });
+
   test("concurrent demand for a due credential runs one helper; another account stays independent", async () => {
     captureLogs();
     let running = 0;
@@ -102,15 +150,124 @@ describe("credential coordinator", () => {
     assert.equal(runs, 2, "retries after backoff elapses");
   });
 
-  test("a due but unexpired credential stays usable when renewal fails", async () => {
+  for (const clearVia of ["a sign-in status read", "an inference read", "endLogin"] as const) {
+    test(`a usable Codex token keeps serving after login-required renewal and clears the warning via ${clearVia}`, async () => {
+      captureLogs();
+      const now = 1_900_000_000;
+      const expiresAt = (now + 3 * day) * 1000;
+      const account = codexAccount("due", "unused");
+      const original = fakeJwt(expiresAt / 1000, "due", now - 7 * day);
+      writeCodexAuth(account.home, original);
+      const changes: AccountStatus["renewalWarning"][] = [];
+      const coordinator = new CredentialCoordinator({
+        account,
+        read: credentialReaderFor(account.provider, account.home),
+        helper: async () => ({ outcome: "login_required", detail: "refresh token revoked" }),
+        helperContext: { workDir: tempDir("aar-cwd-") },
+        now: () => now * 1000,
+        onStatusChange: () => changes.push(coordinator.status().renewalWarning),
+      });
+
+      assert.equal((await coordinator.credential()).accessToken, original);
+      const warning = { state: "login_required", detail: "refresh token revoked", expiresAt: new Date(expiresAt).toISOString() };
+      assert.equal(coordinator.status().state, "ready");
+      assert.deepEqual(coordinator.status().renewalWarning, warning);
+      assert.deepEqual(changes, [warning]);
+      assert.equal(coordinator.status().loginExpiresAt, warning.expiresAt);
+      assert.deepEqual(await coordinator.signIn(), { state: "login_required", detail: warning.detail, expiresAt, loginExpiresAt: expiresAt });
+      assert.equal((await coordinator.credential()).accessToken, original);
+      assert.equal(coordinator.status().helperRuns, 1, "uses the existing backoff");
+      assert.deepEqual(changes, [warning], "backoff leaves the warning intact");
+
+      if (clearVia === "endLogin") {
+        assert.equal(coordinator.beginLogin(), true);
+        coordinator.endLogin();
+      } else {
+        const replacement = fakeJwt(now + 10 * day, "replacement", now);
+        writeCodexAuth(account.home, replacement);
+        if (clearVia === "an inference read") assert.equal((await coordinator.credential()).accessToken, replacement);
+        else assert.equal((await coordinator.signIn()).state, "ready");
+      }
+      assert.equal(coordinator.status().renewalWarning, undefined);
+      assert.equal(coordinator.status().loginExpiresAt, undefined);
+      assert.deepEqual(changes, [warning, undefined]);
+      assert.equal((await coordinator.signIn()).state, "ready");
+    });
+  }
+
+  test("early transient failure warns without a login deadline and clears after verified renewal", async () => {
     captureLogs();
-    const account = codexAccount("due", "unused");
-    writeCodexAuth(account.home, fakeJwt(nowSeconds() + 60, "due"));
-    const coordinator = coordinatorFor(account, async (): Promise<HelperOutcome> => ({ outcome: "failed", detail: "synthetic" }));
-    const credential = await coordinator.credential();
-    assert.ok(credential.accessToken);
+    const now = 1_900_000_000;
+    let clock = now * 1000;
+    const account = codexAccount("transient", "unused");
+    const expiresAt = (now + 3 * day) * 1000;
+    const original = fakeJwt(expiresAt / 1000, "due", now - 7 * day);
+    const replacement = fakeJwt(now + 10 * day, "replacement", now);
+    writeCodexAuth(account.home, original);
+    const changes: AccountStatus["renewalWarning"][] = [];
+    const coordinator = new CredentialCoordinator({
+      account,
+      read: credentialReaderFor(account.provider, account.home),
+      helper: async () => {
+        if (clock === now * 1000) return { outcome: "failed", detail: "provider unavailable" };
+        writeCodexAuth(account.home, replacement);
+        return { outcome: "completed" };
+      },
+      helperContext: { workDir: tempDir("aar-cwd-") },
+      now: () => clock,
+      onStatusChange: () => changes.push(coordinator.status().renewalWarning),
+    });
+
+    assert.equal((await coordinator.credential()).accessToken, original);
+    const warning = { state: "renewal_failed", detail: "provider unavailable", expiresAt: new Date(expiresAt).toISOString() };
     assert.equal(coordinator.status().state, "ready");
-    assert.equal(coordinator.status().lastError, "synthetic");
+    assert.deepEqual(coordinator.status().renewalWarning, warning);
+    assert.equal(coordinator.status().loginExpiresAt, undefined);
+    assert.deepEqual(await coordinator.signIn(), { state: "renewal_failed", detail: warning.detail, expiresAt, loginExpiresAt: undefined });
+    assert.deepEqual(changes, [warning]);
+
+    clock += 30_000;
+    assert.equal((await coordinator.credential()).accessToken, replacement);
+    assert.equal(coordinator.status().renewalWarning, undefined);
+    assert.ok(coordinator.status().lastRenewedAt);
+    assert.equal((await coordinator.signIn()).state, "ready");
+    assert.deepEqual(changes, [warning, undefined]);
+  });
+
+  test("an access token that expires after login-required renewal still needs sign-in", async () => {
+    captureLogs();
+    const now = 1_900_000_000;
+    let clock = now * 1000;
+    const account = codexAccount("expiring", "unused");
+    writeCodexAuth(account.home, fakeJwt(now + 10, "due"));
+    const coordinator = coordinatorFor(account, async () => ({ outcome: "login_required", detail: "sign in again" }), () => clock);
+    await coordinator.credential();
+
+    clock += 10_000;
+    assert.equal(coordinator.status().renewalWarning, undefined);
+    assert.equal((await coordinator.signIn()).state, "login_required");
+    await assert.rejects(coordinator.credential(), (error: unknown) => error instanceof CredentialUnavailable && error.state === "login_required");
+    assert.equal(coordinator.status().helperRuns, 1, "still in backoff");
+  });
+
+  test("early warning preserves an earlier saved login deadline", async () => {
+    captureLogs();
+    let clock = Date.now();
+    const expiresAt = clock + 60_000, loginExpiresAt = clock + 30_000;
+    const account: AccountConfig = { id: "earlier-login", provider: "claude", home: tempDir() };
+    writeFileSync(join(account.home, ".credentials.json"), JSON.stringify({
+      claudeAiOauth: { accessToken: "synthetic", refreshToken: "synthetic-refresh", expiresAt, refreshTokenExpiresAt: loginExpiresAt },
+    }));
+    const coordinator = coordinatorFor(account, async () => ({ outcome: "login_required", detail: "sign in again" }), () => clock);
+    await coordinator.credential();
+    assert.equal(coordinator.status().loginExpiresAt, new Date(loginExpiresAt).toISOString());
+    assert.equal((await coordinator.signIn()).loginExpiresAt, loginExpiresAt);
+    assert.equal(coordinator.status().renewalWarning?.expiresAt, new Date(expiresAt).toISOString());
+
+    clock = expiresAt;
+    assert.equal(coordinator.status().renewalWarning, undefined);
+    await assert.rejects(coordinator.credential(), CredentialUnavailable);
+    assert.equal(coordinator.status().state, "login_required");
   });
 
   test("expired credential without a helper reports login required", async () => {

@@ -49,11 +49,16 @@ the credential unchanged. Handle sleep/wake and service restart by checking
 current state before routing; background timers alone cannot guarantee renewal.
 Inactive accounts should not cause indefinite background helper activity.
 
-The current coordinator checks expiry on demand, with a configurable renewal
-window defaulting to five minutes. There is no background keep-warm loop. A
-failed due renewal can leave an unexpired credential usable with backoff. When
-the helper completed but the CLI left an unexpired credential unchanged, the
-retry is never deferred past that credential's expiry;
+The coordinator checks expiry on demand. For Codex tokens with readable
+issuance and expiry timestamps, the default renewal window is 30% of the token
+lifetime, up to three days and with a five-minute minimum. A ten-day Codex
+token gets the full three days. The default is five minutes for Claude and
+for Codex tokens without usable timestamps, and zero for Antigravity.
+An explicit account setting overrides these defaults. There is no background
+keep-warm loop. If an early renewal attempt fails, the coordinator continues
+serving the unexpired access token with backoff and reports a renewal warning.
+When the helper completed but the CLI left an unexpired credential unchanged,
+the retry is never deferred past that credential's expiry;
 forced 401 recovery requires a different readable credential. An expired
 credential without a helper requires official CLI login. These paths are
 fixture-tested, not proof of real provider renewal.
@@ -138,7 +143,7 @@ timestamp or a successful helper launch.
 The owner `accounts/login-status` operation reports a sign-in state from the
 stored credential and the coordinator, without running a helper:
 
-- `ready`: the access token is unexpired.
+- `ready`: the access token is unexpired and there is no recorded renewal failure for it.
 - `idle`: the access token expired, a refresh token is stored and a helper is
   configured; the official CLI renews it on next use.
 - `renewing`: a helper or official login is running.
@@ -151,9 +156,12 @@ A recorded failure applies only while the same credential is stored, so a new
 sign-in clears it immediately. Expiry of the short-lived access token alone
 never means the account is signed out.
 
-The current coordinator's `ready` state means a locally usable credential,
-not a fresh provider health check. Its renewal/error/backoff metadata is
-process-local. There is no persisted account-health dashboard or control API.
+Routing stays `ready` while an early failure leaves the access token usable.
+The dashboard, control overview and `aar doctor` show the warning until the
+token expires, the router observes a replacement, or a managed sign-in ends.
+When renewal requires a new login, the reported sign-in deadline is the
+earlier of the access-token expiry and any recorded login expiry. Renewal
+warnings and backoff are process-local.
 
 Gateway-token revocation and provider-account expiration are separate states.
 Upstream token rotation must not require changing a client's gateway token.

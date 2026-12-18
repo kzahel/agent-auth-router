@@ -4,6 +4,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync,
 import { join } from "node:path";
 import { test } from "node:test";
 import http from "node:http";
+import type { AccountStatus } from "../src/coordinator.ts";
 import { diagnose, diagnosticOptions, type DiagnosticReport, type DiagnosticRuntime } from "../src/diagnostics.ts";
 import { HistoryStore } from "../src/history.ts";
 import { Metrics } from "../src/metrics.ts";
@@ -11,7 +12,7 @@ import { emptyObservation } from "../src/pools.ts";
 import { ownerRequest } from "../src/owner.ts";
 import { startRouter } from "../src/runtime.ts";
 import { StateStore } from "../src/state.ts";
-import { tempDir, writeClaudeCredentials } from "./support.ts";
+import { fakeJwt, FIXTURES, tempDir, writeClaudeCredentials, writeCodexAuth } from "./support.ts";
 
 const versions = async () => [{ provider: "claude" as const, available: true, version: "1.2.3" }, { provider: "codex" as const, available: true }];
 function fixture() {
@@ -96,6 +97,43 @@ test("explicit credential and usage checks require an account and preserve sign-
   assert.doesNotMatch(failed.copyText, /personal|work|doctor-|profiles/);
   assert.equal((await diagnose(store, { accountId: "missing" }, undefined, versions)).exitCode, 2);
   assert.equal((await diagnose(store, { accountId: "work", refreshUsage: true }, undefined, versions)).exitCode, 1);
+});
+
+test("doctor reports actionable early renewal warnings without duplicate deadlines or raw details", async () => {
+  const store = fixture();
+  const expiresAt = new Date(Date.now() + 2 * 86_400_000).toISOString();
+  const status: AccountStatus = {
+    id: "work", provider: "claude", state: "ready", expiresAt, loginExpiresAt: expiresAt,
+    lastRenewedAt: undefined, lastError: undefined, retryAfter: undefined, helperRuns: 1,
+  };
+  const runtime: DiagnosticRuntime = {
+    signIn: async () => status.renewalWarning?.state ?? "ready", refresh: async () => {},
+    observation: () => emptyObservation(), status: () => status,
+  };
+  for (const state of ["login_required", "renewal_failed"] as const) {
+    status.renewalWarning = { state, expiresAt, detail: "SECRET-RAW-ERROR" };
+    if (state === "renewal_failed") status.loginExpiresAt = undefined;
+    for (const checkLogin of [false, true]) {
+      const report = await diagnose(store, { accountId: "work", checkLogin }, runtime, versions);
+      const warnings = report.findings.filter(f => f.code === "renewal-failing");
+      assert.equal(warnings.length, 1);
+      assert.equal(warnings[0]!.status, "warning");
+      assert.equal(warnings[0]!.action, "accounts");
+      assert.match(warnings[0]!.message, state === "login_required" ? /Sign in again before/ : /Refresh usage to retry/);
+      assert.equal(report.exitCode, 0);
+      assert.ok(!report.findings.some(f => ["login-expiring", `login-${state}`].includes(f.code)));
+      assert.doesNotMatch(JSON.stringify(report), /SECRET-RAW-ERROR/);
+    }
+  }
+  status.expiresAt = new Date(Date.now() - 1).toISOString();
+  status.renewalWarning = { state: "renewal_failed", expiresAt: status.expiresAt, detail: "SECRET-EXPIRED-ERROR" };
+  const expired = await diagnose(store, { accountId: "work" }, runtime, versions);
+  assert.ok(!expired.findings.some(f => f.code === "renewal-failing"));
+
+  delete status.renewalWarning;
+  status.loginExpiresAt = expiresAt;
+  const ordinary = await diagnose(store, { accountId: "work" }, runtime, versions);
+  assert.ok(ordinary.findings.some(f => f.code === "login-expiring"));
 });
 
 test("pool, grant and physical-profile consistency checks are passive and never expose names or hashes", async () => {
@@ -189,12 +227,19 @@ console.log('1.2.3 SECRET-OUTPUT person@example.invalid');
 
 test("running owner diagnostics are scoped and reject unauthenticated callers and invalid requests", { skip: process.platform === "win32" }, async t => {
   const store = fixture();
+  const [work, personal] = store.loadAccounts();
+  const now = Math.floor(Date.now() / 1000);
+  writeCodexAuth(work!.home, fakeJwt(now + 2 * 86_400, "due", now - 8 * 86_400));
+  store.saveAccounts([{ ...work!, provider: "codex", helper: {
+    kind: "codex-app-server", command: process.execPath, args: [join(FIXTURES, "fake-codex-app-server.ts"), "logged-out"],
+  } }, personal!]);
   writeFileSync(store.configPath, JSON.stringify({ listen: { host: "127.0.0.1", port: 0 } }), { mode: 0o600 });
   const bin = join(store.dir, "bin"); mkdirSync(bin);
   for (const p of ["claude", "codex"]) writeFileSync(join(bin, p), "#!/bin/sh\necho 1.2.3\n", { mode: 0o700 });
   const saved = process.env.PATH; process.env.PATH = `${bin}:${saved}`;
   t.after(() => { process.env.PATH = saved; });
   const router = await startRouter(store, {}, { eventLog: false }); t.after(() => router.close());
+  await router.coordinators.get("work")!.credential();
   const before = fingerprint(store.profilesDir);
   const report = await ownerRequest(store, "diagnostics", { accountId: "work" }) as DiagnosticReport;
   assert.ok(report.findings.some(f => f.code === "router-running"));
@@ -219,4 +264,7 @@ test("running owner diagnostics are scoped and reject unauthenticated callers an
   const { findings } = JSON.parse(output) as DiagnosticReport;
   assert.ok(findings.some(f => f.code === "router-running"));
   assert.ok(findings.some(f => f.code === "usage-tap-blind" && f.subject === "claude" && f.status === "error"));
+  assert.ok(findings.some(f => f.code === "renewal-failing" && f.subject === "account:work" && f.status === "warning"));
+  assert.ok(!findings.some(f => f.code === "login-expiring" && f.subject === "account:work"));
+  assert.doesNotMatch(output, /app-server reports no signed-in account/);
 });

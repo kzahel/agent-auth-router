@@ -242,6 +242,7 @@ export class OwnerService {
       helper: accountHelper(account),
       helperContext: { workDir: this.store.workDir, routerOrigin: this.origin },
       enabled: () => this.store.providerEnabled(account.provider),
+      onStatusChange: () => this.registry.onChange?.(),
     });
   }
   async operation(operation: string, body: Record<string, unknown>): Promise<object> {
