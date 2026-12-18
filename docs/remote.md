@@ -73,6 +73,12 @@ The same protocol-1 operations as the socket ([control](control.md)), under
   browsers.
 - Public requests have their own concurrency limit of 16, separate from the
   socket's, and count as busy for idle restarts.
+- Read-only dashboard telemetry (`dashboard-telemetry-v1`) is also served at
+  `POST /control/v1/dashboard` and `GET /control/v1/dashboard/stream`
+  (preserving `?range=…`) under the same `Host`, `Origin`, and bearer-token
+  checks. SSE streams disable HTTP request/socket timeouts, stay bounded (max 8
+  total across local and public listeners), do not count as busy for idle
+  stops/restarts, and end cleanly on revocation or shutdown.
 
 ## Device-login pairing
 

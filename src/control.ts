@@ -5,6 +5,7 @@ import { modelCapabilities, supportsThinking, validThinking, supportsServiceTier
 export type { AccountCatalog, CatalogModel, CliModel } from "./contract.ts";
 import { OwnerService, type OwnerLifecycle } from "./owner.ts";
 import { AppHub, startAppSocket } from "./app.ts";
+import { DashboardTelemetryHub } from "./control-dashboard.ts";
 import type { EventLog } from "./events.ts";
 import { Metrics } from "./metrics.ts";
 import { randomInt, randomUUID, timingSafeEqual } from "node:crypto";
@@ -23,7 +24,7 @@ import { CredentialUnavailable, LOGIN_IN_PROGRESS, ProviderTurnedOff, type Crede
 import type { StateStore } from "./state.ts";
 import { EXPERIMENTAL_PROVIDERS, isProvider, providerDisabledMessage, type AccountConfig, type GatewayClientRecord, type Provider, type UpstreamCredential, type UsageCeiling } from "./types.ts";
 
-interface Integration { id: string; name: string; tokenHash: string; accountIds: string[]; poolIds: string[]; grantAll?: boolean; revision: number; revoked: boolean }
+export interface Integration { id: string; name: string; tokenHash: string; accountIds: string[]; poolIds: string[]; grantAll?: boolean; revision: number; revoked: boolean }
 interface Binding {
   id: string; integrationId: string; accountId: string; provider: Provider;
   model: string; tokenHash: string; state: "prepared" | "committed" | "cancelled";
@@ -51,7 +52,7 @@ const reject = (status: number, message: string): never => { throw new ControlEr
 export function providerDisabled(provider: Provider): ControlError {
   return new ControlError(409, providerDisabledMessage(provider), { code: "provider_disabled", provider });
 }
-type ControlSite = { kind: "local" } | { kind: "public"; origin: string };
+export type ControlSite = { kind: "local" } | { kind: "public"; origin: string };
 
 /** At most `limit` attempts per key within a sliding window; memory stays bounded. */
 class AttemptLimiter {
@@ -158,6 +159,7 @@ export class ControlRegistry {
   /** When an account's login needs an interactive sign-in, as last read; owner wiring supplies it. */
   loginExpiry: (id: string) => string | undefined = () => undefined;
   private clientCache: Map<string, { name: string; poolId?: string; bindingId?: string }> | undefined;
+  private bindingOwnerCache: Map<string, string> | undefined;
   private state: ControlState;
   private readonly path: string;
   private readonly store: StateStore;
@@ -206,6 +208,30 @@ export class ControlRegistry {
   }
   private current(integration: Integration): Integration {
     return this.state.integrations.find(i => i.id === integration.id && !i.revoked) ?? reject(401, "integration revoked");
+  }
+  /** Live integration record if still active; undefined once revoked or unknown. */
+  activeIntegration(id: string): Integration | undefined {
+    return this.state.integrations.find(i => i.id === id && !i.revoked);
+  }
+  /** Enabled-provider accounts visible to this integration. */
+  visibleAccountIds(integration: Integration): Set<string> {
+    return new Set(this.accounts(integration, true).map(a => a.id));
+  }
+  /** Enabled-provider pools granted to this integration. */
+  grantedPoolIds(integration: Integration): Set<string> {
+    return new Set(this.pools(integration).map(p => p.id));
+  }
+  /** True iff `bindingId` belongs to a binding owned by `integrationId`. */
+  bindingOwnedBy(integrationId: string, bindingId: string | null | undefined): boolean {
+    if (typeof bindingId !== "string") return false;
+    if (!this.bindingOwnerCache) {
+      this.bindingOwnerCache = new Map(this.state.bindings.map(b => [b.id, b.integrationId]));
+    }
+    return this.bindingOwnerCache.get(bindingId) === integrationId;
+  }
+  /** All binding IDs owned by `integrationId`. */
+  integrationBindingIds(integrationId: string): string[] {
+    return this.state.bindings.filter(b => b.integrationId === integrationId).map(b => b.id);
   }
   private directAccountAccess(integration: Integration, accountId: string): boolean {
     const i = this.current(integration);
@@ -593,6 +619,7 @@ export class ControlRegistry {
     persist(this.path, next);
     this.state = next;
     this.clientCache = undefined;
+    this.bindingOwnerCache = undefined;
     this.onChange?.();
   }
   /** Display name and pool for traffic accounting; bindings show their integration. */
@@ -848,6 +875,7 @@ export async function startControl(store: StateStore, origin: string, coordinato
   let registry: ControlRegistry;
   let owner: OwnerService;
   let hub: AppHub | undefined;
+  let dashboardTelemetry: DashboardTelemetryHub | undefined;
   let appSocket: Awaited<ReturnType<typeof startAppSocket>> | undefined;
   const generations = new Map<string, number>();
   const catalogJobs = new Map<string, Promise<CatalogModel[]>>();
@@ -914,11 +942,12 @@ export async function startControl(store: StateStore, origin: string, coordinato
       ...(observed.source === "probe" && q?.credits ? { credits: q.credits } : {}),
       ...(observed.meta ? { meta: observed.meta } : {}),
     });
+    dashboardTelemetry?.notifyChange();
   };
   let active = 0, publicActive = 0;
   let stopping = false;
   let closing: Promise<void> | undefined;
-  const capabilities = ["manual-bindings", "account-catalogs", "account-quotas", "pools-v1", "router-owned-pools-v1", "most-remaining-v1", "weekly-pace-v1", "admission-refresh-v1", "quota-inference-headers-v1", "catalog-cli-models-v1", "service-tiers-v1", "credits-v1", "gateway-token-header-v1", "antigravity-control-v1", "binding-transport-v1", "weekly-pace-warm-v1", "session-size-v1", "codex-websocket-v1"];
+  const capabilities = ["manual-bindings", "account-catalogs", "account-quotas", "pools-v1", "router-owned-pools-v1", "most-remaining-v1", "weekly-pace-v1", "admission-refresh-v1", "quota-inference-headers-v1", "catalog-cli-models-v1", "service-tiers-v1", "credits-v1", "gateway-token-header-v1", "antigravity-control-v1", "binding-transport-v1", "weekly-pace-warm-v1", "session-size-v1", "codex-websocket-v1", "dashboard-telemetry-v1"];
   /**
    * One handler for both transports. The owner-only socket also carries owner
    * administration and trusted pairing; the public listener (behind a TLS
@@ -926,6 +955,13 @@ export async function startControl(store: StateStore, origin: string, coordinato
    */
   const handle = (req: http.IncomingMessage, res: http.ServerResponse, site: ControlSite) => {
     const reply = (status: number, body: object) => { res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" }); res.end(JSON.stringify(body)); };
+    if (req.method === "GET" && (req.url === "/v1/dashboard/stream" || (req.url?.startsWith("/v1/dashboard/stream?") ?? false))) {
+      // Tracked separately from active/publicActive so open SSE streams never
+      // starve control requests or count as busy for stop/restart.
+      if (!dashboardTelemetry) { reply(503, { error: "control operation unavailable" }); req.resume(); return; }
+      dashboardTelemetry.handleStream(req, res, site, stopping);
+      return;
+    }
     if (stopping) { reply(503, { error: "router stopping" }); req.resume(); return; }
     const remote = site.kind === "public";
     if ((remote ? ++publicActive : ++active) > 16) { if (remote) publicActive--; else active--; reply(503, { error: "control busy" }); req.resume(); return; }
@@ -949,7 +985,8 @@ export async function startControl(store: StateStore, origin: string, coordinato
       for await (const chunk of req) { size += chunk.length; if (size > 16_384) reject(413, "request too large"); chunks.push(chunk); }
       if (stopping) reject(503, "router stopping");
       let body: Record<string, unknown>;
-      try { body = record(JSON.parse(Buffer.concat(chunks).toString())); } catch { return reject(400, "invalid JSON request"); }
+      const rawBody = Buffer.concat(chunks).toString();
+      try { body = path === "/v1/dashboard" && !rawBody.trim() ? {} : record(JSON.parse(rawBody)); } catch { return reject(400, "invalid JSON request"); }
       if (isOwner) { owner.authenticate(req.headers.authorization); return reply(200, await owner.operation(path!.slice("/v1/owner/".length), body)); }
       if (path === "/v1/pair") {
         if (!remote) return reply(200, registry.pair(body));
@@ -976,6 +1013,7 @@ export async function startControl(store: StateStore, origin: string, coordinato
         } finally { clearTimeout(timer); controller.abort(); res.removeListener("close", cancel); }
       }
       if (path === "/v1/overview") return reply(200, registry.overview(integration, evidence, body));
+      if (path === "/v1/dashboard") return reply(200, dashboardTelemetry!.snapshot(integration, body));
       if (path === "/v1/overview/refresh") {
         const account = registry.account(integration, field(body, "accountId"));
         await evidence.refresh(account.id);
@@ -1040,16 +1078,19 @@ export async function startControl(store: StateStore, origin: string, coordinato
     owner.extensions.metrics = metrics;
     owner.extensions.readQuotas = readQuotas;
     const liveHub = hub = new AppHub(owner, metrics, () => registry.routerId);
+    const liveDashboard = dashboardTelemetry = new DashboardTelemetryHub({ store, registry, evidence, metrics, owner });
+    liveHub.onNotifyChange = () => liveDashboard.notifyChange();
     owner.extensions.notifyChange = () => liveHub.notifyChange();
-    registry.onChange = () => liveHub.notifyChange();
+    registry.onChange = () => { liveDashboard.onRegistryChange(); liveHub.notifyChange(); };
     store.onWrite = () => liveHub.notifyChange();
     appSocket = await startAppSocket(join(store.dir, "app.sock"), liveHub);
-  } catch (error) { hub?.close(); server.close(); if (existsSync(socketPath) && lstatSync(socketPath).ino === identity.ino) unlinkSync(socketPath); throw error; }
+  } catch (error) { dashboardTelemetry?.close(); hub?.close(); server.close(); if (existsSync(socketPath) && lstatSync(socketPath).ino === identity.ino) unlinkSync(socketPath); throw error; }
   /** The request listener the public listener mounts under /control for one public origin. */
   const publicHandler = (publicOrigin: string) => (req: http.IncomingMessage, res: http.ServerResponse) => handle(req, res, { kind: "public", origin: publicOrigin });
-  return { registry, evidence, socketPath, hub, owner, metrics, publicHandler, close: () => closing ??= (async () => {
+  return { registry, evidence, socketPath, hub, dashboardTelemetry, owner, metrics, publicHandler, close: () => closing ??= (async () => {
     stopping = true;
     owner.quiesce();
+    dashboardTelemetry?.close();
     hub?.close();
     await appSocket?.close();
     server.closeAllConnections();

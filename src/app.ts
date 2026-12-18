@@ -68,6 +68,8 @@ export class AppHub {
   private calls = 0;
   private lastQuotaDemand = 0;
   private readonly unsubscribeMetrics: () => void;
+  /** Optional hook notified whenever `notifyChange()` is invoked (e.g., integration dashboard streams). */
+  onNotifyChange?: () => void;
   constructor(owner: OwnerService, metrics: Metrics, routerId: () => string) {
     this.owner = owner;
     this.metrics = metrics;
@@ -91,6 +93,7 @@ export class AppHub {
   }
   /** Coalesced to at most four notifications a second. */
   notifyChange(): void {
+    this.onNotifyChange?.();
     if (this.changeTimer) return;
     const delay = Math.max(0, 250 - (Date.now() - this.lastChange));
     this.changeTimer = setTimeout(() => {

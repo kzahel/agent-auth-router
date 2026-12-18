@@ -1,0 +1,504 @@
+import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import http, { type IncomingHttpHeaders } from "node:http";
+import { join } from "node:path";
+import { test } from "node:test";
+import { ControlRegistry, startControl } from "../src/control.ts";
+import { DashboardTelemetryHub, MAX_DASHBOARD_STREAMS } from "../src/control-dashboard.ts";
+import { generateGatewayToken, hashGatewayToken } from "../src/gateway-auth.ts";
+import { HistoryStore } from "../src/history.ts";
+import { Metrics } from "../src/metrics.ts";
+import { ownerRequest } from "../src/owner.ts";
+import { startRouter } from "../src/runtime.ts";
+import { StateStore, writePrivateJson } from "../src/state.ts";
+import { FIXTURES, mockUpstream, tempDir, waitFor, writeClaudeCredentials } from "./support.ts";
+
+const skip = process.platform === "win32";
+const ctlToken = () => "aar_ctl_" + randomBytes(32).toString("base64url");
+const fakeClaude = { claudeCommand: process.execPath, claudeArgs: [join(FIXTURES, "fake-claude-cli.ts"), "ok"] };
+
+function controlReq(
+  socketPath: string,
+  path: string,
+  options: { method?: string; token?: string; body?: object | string; headers?: Record<string, string> } = {},
+): Promise<{ status: number; headers: IncomingHttpHeaders; text: string; value: any }> {
+  const rawBody = typeof options.body === "string" ? options.body : options.body !== undefined ? JSON.stringify(options.body) : undefined;
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        socketPath,
+        path,
+        method: options.method ?? (rawBody !== undefined ? "POST" : "GET"),
+        headers: {
+          host: "localhost",
+          ...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
+          ...(rawBody !== undefined ? { "content-type": "application/json" } : {}),
+          ...options.headers,
+        },
+      },
+      (res) => {
+        let text = "";
+        res.on("data", (c) => { text += c; });
+        res.on("end", () => {
+          let value;
+          try { value = JSON.parse(text); } catch { value = undefined; }
+          resolve({ status: res.statusCode!, headers: res.headers, text, value });
+        });
+      },
+    );
+    req.on("error", reject);
+    req.end(rawBody);
+  });
+}
+
+interface SseEvent {
+  event: string;
+  data: any;
+}
+
+interface SseClient {
+  status: number;
+  headers: IncomingHttpHeaders;
+  events: SseEvent[];
+  comments: string[];
+  rawText: () => string;
+  ended: () => boolean;
+  close: () => void;
+  waitForEvent: (predicate: (e: SseEvent) => boolean, timeoutMs?: number) => Promise<SseEvent>;
+}
+
+function openSse(
+  connectOptions: { socketPath: string } | { host: string; port: number },
+  path: string,
+  headers: Record<string, string>,
+): Promise<SseClient> {
+  return new Promise((resolve, reject) => {
+    const events: SseEvent[] = [];
+    const comments: string[] = [];
+    let buffer = "";
+    let rawText = "";
+    let ended = false;
+    const req = http.request({ ...connectOptions, path, method: "GET", headers }, (res) => {
+      res.setEncoding("utf8");
+      const parse = (chunk: string) => {
+        rawText += chunk;
+        buffer += chunk;
+        let idx: number;
+        while ((idx = buffer.indexOf("\n\n")) >= 0) {
+          const frame = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          if (!frame.trim()) continue;
+          let eventName = "message";
+          const dataLines: string[] = [];
+          for (const line of frame.split("\n")) {
+            if (line.startsWith(":")) {
+              comments.push(line.slice(1).trim());
+            } else if (line.startsWith("event:")) {
+              eventName = line.slice(6).trim();
+            } else if (line.startsWith("data:")) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+          if (dataLines.length) {
+            const raw = dataLines.join("\n");
+            let parsed: any = raw;
+            try { parsed = JSON.parse(raw); } catch { /* leave as string */ }
+            events.push({ event: eventName, data: parsed });
+          }
+        }
+      };
+      res.on("data", parse);
+      res.on("end", () => { ended = true; });
+      res.on("close", () => { ended = true; });
+      resolve({
+        status: res.statusCode!,
+        headers: res.headers,
+        events,
+        comments,
+        rawText: () => rawText,
+        ended: () => ended,
+        close: () => { req.destroy(); res.destroy(); },
+        async waitForEvent(predicate, timeoutMs = 4000) {
+          await waitFor(() => events.some(predicate), timeoutMs);
+          return events.find(predicate)!;
+        },
+      });
+    });
+    req.on("error", (error: NodeJS.ErrnoException) => {
+      if (error.code === "ECONNRESET" && ended) return;
+      reject(error);
+    });
+    req.end();
+  });
+}
+
+async function multiAccountFixture(t: { after(fn: () => unknown): void }) {
+  const upstream = await mockUpstream((_req, res, recorded) => {
+    res.setHeader("content-type", "application/json");
+    if (recorded.url === "/v1/models") {
+      res.end(JSON.stringify({ data: [{ id: "claude-sonnet-4-5-20250929", display_name: "Sonnet" }] }));
+      return;
+    }
+    res.setHeader("anthropic-ratelimit-unified-5h-utilization", "0.25");
+    res.setHeader("anthropic-ratelimit-unified-5h-reset", String(Math.floor(Date.now() / 1000) + 3600));
+    res.setHeader("anthropic-ratelimit-unified-7d-utilization", "0.40");
+    res.setHeader("anthropic-ratelimit-unified-7d-reset", String(Math.floor(Date.now() / 1000) + 86400));
+    res.end(JSON.stringify({
+      id: "msg_fixture",
+      type: "message",
+      model: "claude-sonnet-4-5-20250929",
+      usage: { input_tokens: 120, output_tokens: 45, cache_creation_input_tokens: 10, cache_read_input_tokens: 30 },
+    }));
+  });
+  const store = new StateStore(tempDir("ad-"));
+  store.init();
+  for (const id of ["acct-a", "acct-b", "acct-ag"]) {
+    const home = join(store.profilesDir, id);
+    mkdirSync(home);
+    if (id !== "acct-ag") writeClaudeCredentials(home, `synthetic-secret-${id}`, Date.now() + 3600_000);
+  }
+  store.saveAccounts([
+    { id: "acct-a", provider: "claude", home: join(store.profilesDir, "acct-a"), nickname: "Alpha", helper: { kind: "none" } },
+    { id: "acct-b", provider: "claude", home: join(store.profilesDir, "acct-b"), nickname: "Beta", helper: { kind: "none" } },
+    { id: "acct-ag", provider: "antigravity", home: join(store.profilesDir, "acct-ag"), nickname: "Hidden AG" },
+  ]);
+  const directToken = generateGatewayToken();
+  store.saveClients([
+    { id: randomUUID(), name: "direct-cli", tokenSha256: hashGatewayToken(directToken), createdAt: new Date().toISOString(), accounts: { claude: "acct-a" } },
+  ]);
+  writePrivateJson(store.configPath, { listen: { host: "127.0.0.1", port: 0 }, upstreams: { claude: upstream.origin } });
+  const router = await startRouter(store, fakeClaude);
+  t.after(() => router.close(true));
+  return { store, router, upstream, directToken, socket: router.controlSocket! };
+}
+
+test("POST /v1/dashboard enforces grantAll vs scoped boundaries, isSelf tagging, settings, and no secret/path leaks", { skip }, async (t) => {
+  const { store, router, directToken, socket } = await multiAccountFixture(t);
+
+  // Capability advertisement
+  const info = await controlReq(socket, "/v1/info");
+  assert.equal(info.status, 200);
+  assert.ok(info.value.capabilities.includes("dashboard-telemetry-v1"));
+
+  // Create pools: poolA (acct-a) and poolB (acct-b)
+  const poolA = randomUUID();
+  const poolB = randomUUID();
+  await ownerRequest(store, "pools/save", { id: poolA, revision: 0, name: "Pool A", provider: "claude", policy: "manual", accountIds: ["acct-a"] });
+  await ownerRequest(store, "pools/save", { id: poolB, revision: 0, name: "Pool B", provider: "claude", policy: "manual", accountIds: ["acct-b"] });
+
+  // Pair two integrations: admin (grantAll: true) and scoped (only poolA / acct-a)
+  const adminToken = ctlToken(), adminId = randomUUID();
+  const scopedToken = ctlToken(), scopedId = randomUUID();
+  await controlReq(socket, "/v1/pair", { body: { id: adminId, name: "Admin YA", tokenHash: hashGatewayToken(adminToken) } });
+  await controlReq(socket, "/v1/pair", { body: { id: scopedId, name: "Scoped YA", tokenHash: hashGatewayToken(scopedToken) } });
+  await ownerRequest(store, "grants/save", { id: adminId, revision: 1, grantAll: true, poolIds: [], accountIds: [] });
+  await ownerRequest(store, "grants/save", { id: scopedId, revision: 1, grantAll: false, poolIds: [poolA], accountIds: [] });
+
+  // Prepare + commit bindings for both integrations on shared acct-a, and admin on acct-b
+  const adminGwA = generateGatewayToken(), adminBindingA = randomUUID();
+  const adminGwB = generateGatewayToken(), adminBindingB = randomUUID();
+  const scopedGwA = generateGatewayToken(), scopedBindingA = randomUUID();
+
+  assert.equal((await controlReq(socket, "/v1/pools/prepare", { token: adminToken, body: { id: adminBindingA, poolId: poolA, accountId: "acct-a", provider: "claude", model: "claude-sonnet-4-5-20250929", tokenHash: hashGatewayToken(adminGwA) } })).status, 200);
+  assert.equal((await controlReq(socket, "/v1/bindings/commit", { token: adminToken, body: { id: adminBindingA } })).status, 200);
+
+  assert.equal((await controlReq(socket, "/v1/pools/prepare", { token: adminToken, body: { id: adminBindingB, poolId: poolB, accountId: "acct-b", provider: "claude", model: "claude-sonnet-4-5-20250929", tokenHash: hashGatewayToken(adminGwB) } })).status, 200);
+  assert.equal((await controlReq(socket, "/v1/bindings/commit", { token: adminToken, body: { id: adminBindingB } })).status, 200);
+
+  assert.equal((await controlReq(socket, "/v1/pools/prepare", { token: scopedToken, body: { id: scopedBindingA, poolId: poolA, accountId: "acct-a", provider: "claude", model: "claude-sonnet-4-5-20250929", tokenHash: hashGatewayToken(scopedGwA) } })).status, 200);
+  assert.equal((await controlReq(socket, "/v1/bindings/commit", { token: scopedToken, body: { id: scopedBindingA } })).status, 200);
+
+  // Send inference requests with distinct session IDs (plus a shared session ID collision test!)
+  const infer = async (gwToken: string, sessionId: string) => {
+    const res = await fetch(`${router.origin}/claude/v1/messages`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${gwToken}`, "content-type": "application/json", "x-claude-code-session-id": sessionId },
+      body: JSON.stringify({ model: "claude-sonnet-4-5-20250929", messages: [{ role: "user", content: "hi" }] }),
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+  };
+  await infer(adminGwA, "sess-admin-a");
+  await infer(adminGwB, "sess-admin-b");
+  await infer(scopedGwA, "sess-scoped-a");
+  await infer(directToken, "sess-direct-a");
+  // Also test collision on the same sessionId between scoped and admin on shared acct-a
+  await infer(adminGwA, "sess-shared-id");
+  await infer(scopedGwA, "sess-shared-id");
+
+  // Validate auth/origin/host/range rejection
+  assert.equal((await controlReq(socket, "/v1/dashboard", { body: {} })).status, 401);
+  assert.equal((await controlReq(socket, "/v1/dashboard", { token: adminToken, body: {}, headers: { origin: "https://evil.example" } })).status, 403);
+  assert.equal((await controlReq(socket, "/v1/dashboard", { token: adminToken, body: {}, headers: { host: "evil.example" } })).status, 403);
+  assert.equal((await controlReq(socket, "/v1/dashboard", { token: adminToken, body: { range: "5y" } })).status, 400);
+
+  // Optional empty body works and defaults to 24h
+  const emptyBodyRes = await controlReq(socket, "/v1/dashboard", { method: "POST", token: adminToken, body: "" });
+  assert.equal(emptyBodyRes.status, 200);
+  assert.equal(emptyBodyRes.value.range, "24h");
+
+  // Toggle settings and verify showFableQuota & limitResetsEnabled reflect store settings
+  await ownerRequest(store, "settings/show-fable-quota", { enabled: false });
+  await ownerRequest(store, "settings/limit-resets", { enabled: true });
+
+  // 1) grantAll: true dashboard snapshot
+  const adminDash = await controlReq(socket, "/v1/dashboard", { token: adminToken, body: { range: "1h" } });
+  assert.equal(adminDash.status, 200);
+  const a = adminDash.value;
+  assert.equal(a.integrationId, adminId);
+  assert.equal(a.integrationName, "Admin YA");
+  assert.equal(a.grantAll, true);
+  assert.equal(a.showFableQuota, false);
+  assert.equal(a.limitResetsEnabled, true);
+  assert.equal(a.range, "1h");
+
+  // Overview excludes disabled antigravity and has no filesystem paths or secrets
+  assert.deepEqual(a.overview.accounts.map((x: any) => x.id).sort(), ["acct-a", "acct-b"]);
+  assert.ok("loginExpiresAt" in a.overview.accounts[0]);
+  assert.deepEqual(a.overview.disabledProviders, ["antigravity"]);
+  assert.doesNotMatch(adminDash.text, /synthetic-secret|tokenHash|"home"|"credentialStore"|socketPath|profiles/);
+
+  // Live scopes include all, granted pools, visible accounts, plus quotas for visible accounts only
+  assert.ok(a.live.scopes.all);
+  assert.ok(a.live.scopes[`pool:${poolA}`]);
+  assert.ok(a.live.scopes[`pool:${poolB}`]);
+  assert.ok(a.live.scopes["account:acct-a"]);
+  assert.ok(a.live.scopes["account:acct-b"]);
+  assert.equal(a.live.scopes["account:acct-ag"], undefined);
+  assert.ok(a.live.quota["acct-a"]?.length);
+  assert.ok(a.live.quota["acct-b"]?.length);
+  assert.equal(typeof a.live.quotaAt["acct-a"], "number");
+  assert.ok(Array.isArray(a.live.quotaChecking));
+
+  // Requests include all router traffic on visible accounts, accurately tagged isSelf
+  assert.equal(a.requests.length, 6);
+  const adminSelfReqs = a.requests.filter((r: any) => r.isSelf);
+  const adminOtherReqs = a.requests.filter((r: any) => !r.isSelf);
+  assert.equal(adminSelfReqs.length, 3); // adminGwA x2 + adminGwB x1
+  assert.equal(adminOtherReqs.length, 3); // scopedGwA x2 + directToken x1
+
+  // Sessions include all visible sessions, tagged with isSelf
+  const adminSessMap = new Map<string, any>(a.sessions.map((s: any) => [s.sessionId, s]));
+  assert.equal(adminSessMap.get("sess-admin-a")?.isSelf, true);
+  assert.equal(adminSessMap.get("sess-admin-b")?.isSelf, true);
+  assert.equal(adminSessMap.get("sess-scoped-a")?.isSelf, false);
+  assert.equal(adminSessMap.get("sess-direct-a")?.isSelf, false);
+  assert.equal(adminSessMap.get("sess-shared-id")?.isSelf, true);
+  assert.equal(adminSessMap.get("sess-shared-id")?.requests, 2);
+
+  // Activity & cost present for grantAll: true
+  assert.ok(a.activity);
+  assert.equal(a.activity.range, "1h");
+  assert.deepEqual(a.activity.metrics, ["cacheWrite", "input", "output"]);
+  assert.ok("acct-a" in a.activity.accounts);
+  assert.ok("acct-b" in a.activity.accounts);
+  assert.equal("acct-ag" in a.activity.accounts, false);
+  assert.ok(a.cost);
+  assert.equal(typeof a.cost.total, "number");
+  assert.ok(a.cost.total > 0);
+  assert.equal(typeof a.cost.estimated, "number");
+  assert.equal(typeof a.cost.unpriced, "number");
+
+  // 2) grantAll: false strictly enforces isolation boundaries
+  const scopedDash = await controlReq(socket, "/v1/dashboard", { token: scopedToken, body: { range: "1h" } });
+  assert.equal(scopedDash.status, 200);
+  const s = scopedDash.value;
+  assert.equal(s.integrationId, scopedId);
+  assert.equal(s.integrationName, "Scoped YA");
+  assert.equal(s.grantAll, false);
+  assert.equal(s.range, "1h");
+
+  // Only granted account/pool visible in overview and live quota
+  assert.deepEqual(s.overview.accounts.map((x: any) => x.id), ["acct-a"]);
+  assert.deepEqual(s.overview.pools.map((p: any) => p.id), [poolA]);
+  assert.deepEqual(s.live.scopes, {}, "grantAll:false must never expose traffic rates on shared accounts");
+  assert.deepEqual(Object.keys(s.live.quota), ["acct-a"]);
+  assert.deepEqual(Object.keys(s.live.quotaAt), ["acct-a"]);
+  assert.equal(s.live.quota["acct-b"], undefined);
+
+  // Requests strictly filtered to isSelf === true (no admin or direct-cli traffic on shared acct-a!)
+  assert.equal(s.requests.length, 2);
+  assert.ok(s.requests.every((r: any) => r.isSelf === true && r.bindingId === scopedBindingA));
+
+  // Sessions strictly filtered to isSelf === true and shared-id only counts self's 1 request
+  assert.deepEqual(s.sessions.map((x: any) => x.sessionId).sort(), ["sess-scoped-a", "sess-shared-id"]);
+  assert.ok(s.sessions.every((x: any) => x.isSelf === true));
+  assert.equal(s.sessions.find((x: any) => x.sessionId === "sess-shared-id")?.requests, 1);
+
+  // Activity and cost must be null for grantAll: false
+  assert.equal(s.activity, null);
+  assert.equal(s.cost, null);
+  assert.doesNotMatch(scopedDash.text, /acct-b|Pool B|sess-admin|sess-direct|synthetic-secret|"home"|"credentialStore"/);
+});
+
+test("GET /v1/dashboard/stream emits snapshot, live, filtered requests, coalesced overview, handles revocation & grantAll flip, and does not block stop", { skip }, async (t) => {
+  const { store, router, socket } = await multiAccountFixture(t);
+
+  const poolA = randomUUID();
+  await ownerRequest(store, "pools/save", { id: poolA, revision: 0, name: "Pool A", provider: "claude", policy: "manual", accountIds: ["acct-a"] });
+
+  const adminToken = ctlToken(), adminId = randomUUID();
+  const scopedToken = ctlToken(), scopedId = randomUUID();
+  await controlReq(socket, "/v1/pair", { body: { id: adminId, name: "Admin Stream", tokenHash: hashGatewayToken(adminToken) } });
+  await controlReq(socket, "/v1/pair", { body: { id: scopedId, name: "Scoped Stream", tokenHash: hashGatewayToken(scopedToken) } });
+  await ownerRequest(store, "grants/save", { id: adminId, revision: 1, grantAll: true, poolIds: [], accountIds: [] });
+  await ownerRequest(store, "grants/save", { id: scopedId, revision: 1, grantAll: false, poolIds: [poolA], accountIds: [] });
+
+  // Pre-SSE validation returns standard JSON errors before sending SSE headers
+  const badAuth = await openSse({ socketPath: socket }, "/v1/dashboard/stream", { host: "localhost" });
+  assert.equal(badAuth.status, 401);
+  assert.match(String(badAuth.headers["content-type"]), /application\/json/);
+  badAuth.close();
+
+  const badOrigin = await openSse({ socketPath: socket }, "/v1/dashboard/stream", { host: "localhost", origin: "https://evil.example", authorization: `Bearer ${adminToken}` });
+  assert.equal(badOrigin.status, 403);
+  assert.match(String(badOrigin.headers["content-type"]), /application\/json/);
+  badOrigin.close();
+
+  const badHost = await openSse({ socketPath: socket }, "/v1/dashboard/stream", { host: "evil.example", authorization: `Bearer ${adminToken}` });
+  assert.equal(badHost.status, 403);
+  badHost.close();
+
+  const badRange = await openSse({ socketPath: socket }, "/v1/dashboard/stream?range=nope", { host: "localhost", authorization: `Bearer ${adminToken}` });
+  assert.equal(badRange.status, 400);
+  assert.match(String(badRange.headers["content-type"]), /application\/json/);
+  badRange.close();
+
+  // Open SSE streams for both admin (grantAll: true) and scoped (grantAll: false)
+  const adminSse = await openSse({ socketPath: socket }, "/v1/dashboard/stream?range=10m", { host: "localhost", authorization: `Bearer ${adminToken}` });
+  t.after(() => adminSse.close());
+  assert.equal(adminSse.status, 200);
+  assert.equal(adminSse.headers["content-type"], "text/event-stream");
+  assert.equal(adminSse.headers["cache-control"], "no-store");
+  assert.equal(adminSse.headers["x-accel-buffering"], "no");
+
+  const scopedSse = await openSse({ socketPath: socket }, "/v1/dashboard/stream?range=10m", { host: "localhost", authorization: `Bearer ${scopedToken}` });
+  t.after(() => scopedSse.close());
+  assert.equal(scopedSse.status, 200);
+
+  // Initial snapshot arrives immediately
+  const adminSnap = await adminSse.waitForEvent((e) => e.event === "snapshot");
+  assert.equal(adminSnap.data.grantAll, true);
+  assert.equal(adminSnap.data.range, "10m");
+  const scopedSnap = await scopedSse.waitForEvent((e) => e.event === "snapshot");
+  assert.equal(scopedSnap.data.grantAll, false);
+  assert.deepEqual(scopedSnap.data.live.scopes, {});
+
+  // 1-second live tick arrives with properly scoped payloads
+  const adminLive = await adminSse.waitForEvent((e) => e.event === "live", 3000);
+  assert.ok(adminLive.data.scopes.all);
+  const scopedLive = await scopedSse.waitForEvent((e) => e.event === "live", 3000);
+  assert.deepEqual(scopedLive.data.scopes, {});
+
+  // Live request event: admin makes a request on shared acct-a
+  const adminGw = generateGatewayToken(), adminBinding = randomUUID();
+  assert.equal((await controlReq(socket, "/v1/pools/prepare", { token: adminToken, body: { id: adminBinding, poolId: poolA, accountId: "acct-a", provider: "claude", model: "claude-sonnet-4-5-20250929", tokenHash: hashGatewayToken(adminGw) } })).status, 200);
+  assert.equal((await controlReq(socket, "/v1/bindings/commit", { token: adminToken, body: { id: adminBinding } })).status, 200);
+
+  const reqRes = await fetch(`${router.origin}/claude/v1/messages`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${adminGw}`, "content-type": "application/json" },
+    body: JSON.stringify({ model: "claude-sonnet-4-5-20250929", messages: [{ role: "user", content: "live" }] }),
+  });
+  assert.equal(reqRes.status, 200);
+  await reqRes.text();
+
+  const adminReqEvent = await adminSse.waitForEvent((e) => e.event === "request" && e.data.outcome === "ok");
+  assert.equal(adminReqEvent.data.isSelf, true);
+  assert.equal(adminReqEvent.data.bindingId, adminBinding);
+
+  // Scoped stream must NOT receive admin's request on shared acct-a
+  assert.equal(scopedSse.events.some((e) => e.event === "request" && e.data.bindingId === adminBinding), false);
+
+  // Overview change event (e.g. account nickname changed by owner)
+  await ownerRequest(store, "accounts/set-nickname", { id: "acct-a", revision: 0, nickname: "Alpha Renamed" });
+  const scopedOverview = await scopedSse.waitForEvent((e) => e.event === "overview" && e.data.accounts.some((a: any) => a.displayName === "Alpha Renamed"));
+  assert.equal(scopedOverview.data.accounts[0].displayName, "Alpha Renamed");
+
+  // Flipping grantAll mid-stream immediately sends event: revoked and closes the stream
+  await ownerRequest(store, "grants/save", { id: scopedId, revision: 2, grantAll: true, poolIds: [poolA], accountIds: [] });
+  const grantChangedEvent = await scopedSse.waitForEvent((e) => e.event === "revoked");
+  assert.deepEqual(grantChangedEvent.data, {});
+  await waitFor(() => scopedSse.ended());
+
+  // Reopen scoped stream (now grantAll: true) and verify revoking the integration immediately sends event: revoked and closes
+  const scopedSse2 = await openSse({ socketPath: socket }, "/v1/dashboard/stream", { host: "localhost", authorization: `Bearer ${scopedToken}` });
+  t.after(() => scopedSse2.close());
+  await scopedSse2.waitForEvent((e) => e.event === "snapshot");
+  await ownerRequest(store, "integrations/revoke", { id: scopedId });
+  const revokedEvent = await scopedSse2.waitForEvent((e) => e.event === "revoked");
+  assert.deepEqual(revokedEvent.data, {});
+  await waitFor(() => scopedSse2.ended());
+
+  // Open SSE stream MUST NOT count as busy for `stop`, and closes cleanly when the router stops
+  const ownerOverview = await ownerRequest(store, "overview", {});
+  const stopResult = await ownerRequest(store, "stop", { routerId: ownerOverview.routerId });
+  assert.deepEqual(stopResult, { stopping: true });
+  await waitFor(() => adminSse.ended());
+});
+
+test("DashboardTelemetryHub enforces stream cap, emits keepalives, and tears down all timers/subscribers on disconnect", { skip }, async (t) => {
+  const store = new StateStore(tempDir("adh-"));
+  store.init();
+  const home = join(store.profilesDir, "a1");
+  mkdirSync(home);
+  writeClaudeCredentials(home, "synthetic-secret", Date.now() + 3600_000);
+  store.saveAccounts([{ id: "a1", provider: "claude", home, helper: { kind: "none" } }]);
+
+  const history = new HistoryStore(join(store.dir, "history.db"));
+  const metrics = new Metrics({ history });
+  t.after(() => { metrics.close(); history.close(); });
+
+  const control = await startControl(store, "http://127.0.0.1:1", new Map(), {}, undefined, metrics);
+  t.after(() => control.close());
+
+  assert.equal(control.dashboardTelemetry.idle(), true, "starts completely idle with zero timers or listeners");
+  const token = ctlToken(), id = randomUUID();
+  control.registry.pair({ id, name: "Cap Test", tokenHash: hashGatewayToken(token) });
+  control.registry.grant({ id, revision: 1, grantAll: true, poolIds: [], accountIds: [] });
+
+  // Open MAX_DASHBOARD_STREAMS concurrent streams
+  const opened: SseClient[] = [];
+  t.after(() => { for (const c of opened) c.close(); });
+  for (let i = 0; i < MAX_DASHBOARD_STREAMS; i++) {
+    const client = await openSse({ socketPath: control.socketPath }, "/v1/dashboard/stream", { host: "localhost", authorization: `Bearer ${token}` });
+    assert.equal(client.status, 200);
+    await client.waitForEvent((e) => e.event === "snapshot");
+    opened.push(client);
+  }
+  assert.equal(control.dashboardTelemetry.activeStreams(), MAX_DASHBOARD_STREAMS);
+  assert.equal(control.dashboardTelemetry.idle(), false);
+
+  // Exceeding cap returns 503 JSON before SSE headers
+  const overflow = await openSse({ socketPath: control.socketPath }, "/v1/dashboard/stream", { host: "localhost", authorization: `Bearer ${token}` });
+  assert.equal(overflow.status, 503);
+  assert.match(String(overflow.headers["content-type"]), /application\/json/);
+  overflow.close();
+
+  // Normal control requests still work even when all 8 SSE stream slots are full
+  const info = await controlReq(control.socketPath, "/v1/info");
+  assert.equal(info.status, 200);
+
+  // Close all streams -> timers and metrics subscribers are cleaned up immediately
+  for (const c of opened) c.close();
+  await waitFor(() => control.dashboardTelemetry.idle());
+  assert.equal(control.dashboardTelemetry.activeStreams(), 0);
+  assert.equal(control.dashboardTelemetry.idle(), true);
+
+  // Direct fast-interval keepalive check on DashboardTelemetryHub
+  const fastHub = new DashboardTelemetryHub(
+    { store, registry: control.registry, evidence: control.evidence, metrics, owner: { quotaChecking: () => [] } },
+    { tickIntervalMs: 30, keepaliveIntervalMs: 50 },
+  );
+  t.after(() => fastHub.close());
+  const srv = http.createServer((req, res) => fastHub.handleStream(req, res, { kind: "local" }, false));
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", resolve));
+  t.after(() => { srv.closeAllConnections(); srv.close(); });
+  const port = (srv.address() as { port: number }).port;
+  const fastClient = await openSse({ host: "127.0.0.1", port }, "/v1/dashboard/stream", { host: "localhost", authorization: `Bearer ${token}` });
+  t.after(() => fastClient.close());
+  await waitFor(() => fastClient.comments.includes("keepalive"), 2000);
+  fastClient.close();
+  await waitFor(() => fastHub.idle());
+});

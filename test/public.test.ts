@@ -8,10 +8,10 @@ import { test } from "node:test";
 import { ControlRegistry, normalizePairingCode } from "../src/control.ts";
 import { generateGatewayToken, hashGatewayToken } from "../src/gateway-auth.ts";
 import { ownerRequest } from "../src/owner.ts";
-import { clientAddress, parsePublicOrigin } from "../src/public.ts";
+import { clientAddress, parsePublicOrigin, startPublic } from "../src/public.ts";
 import { startRouter } from "../src/runtime.ts";
 import { StateStore, writePrivateJson } from "../src/state.ts";
-import { mockUpstream, tempDir, uiBuild, writeClaudeCredentials } from "./support.ts";
+import { mockUpstream, tempDir, uiBuild, waitFor, writeClaudeCredentials } from "./support.ts";
 
 const skip = process.platform === "win32";
 const HOST = "aar.example.com";
@@ -81,7 +81,7 @@ test("public listener: exact host, integration control only, and no owner admini
   const info = await send(port, "/control/v1/info");
   assert.equal(info.status, 200);
   assert.equal(info.value.inferenceOrigin, ORIGIN);
-  for (const capability of ["remote-pairing-v1", "binding-transport-v1"]) assert.ok(info.value.capabilities.includes(capability));
+  for (const capability of ["remote-pairing-v1", "binding-transport-v1", "dashboard-telemetry-v1"]) assert.ok(info.value.capabilities.includes(capability));
   assert.equal(info.value.routerId, (await ownerRequest(store, "overview", {})).routerId);
   // The socket keeps reporting loopback and no remote pairing.
   const local = await new Promise<any>((resolve, reject) => {
@@ -262,4 +262,136 @@ test("device pairing approved with grantAll receives future pools and accounts o
   assert.equal(prepared.status, 200, prepared.text);
   assert.equal((await send(port, "/control/v1/bindings/commit", { headers: bearer(token), body: { id: binding } })).status, 200);
   assert.equal((await send(port, "/claude/v1/messages", { headers: bearer(gateway), body: {} })).status, 200);
+});
+
+test("public HTTPS /control/v1/dashboard and /control/v1/dashboard/stream enforce auth, origin, host, query range, and clean close", { skip }, async t => {
+  const { router, port, store } = await fixture(t);
+  const token = ctlToken(), id = randomUUID();
+  const pending = await send(port, "/control/v1/pair", { body: { id, name: "Remote Dashboard YA", tokenHash: hashGatewayToken(token) } });
+  assert.equal(pending.status, 200);
+  await ownerRequest(store, "pairings/approve", { userCode: pending.value.userCode, grantAll: true });
+
+  // POST /control/v1/dashboard: auth, origin, host, range
+  assert.equal((await send(port, "/control/v1/dashboard", { body: {} })).status, 401);
+  assert.equal((await send(port, "/control/v1/dashboard", { headers: { ...bearer(token), origin: ORIGIN }, body: {} })).status, 403);
+  assert.equal((await send(port, "/control/v1/dashboard", { headers: { ...bearer(token), host: "evil.example" }, body: {} })).status, 421);
+  assert.equal((await send(port, "/control/v1/dashboard", { headers: bearer(token), body: { range: "bogus" } })).status, 400);
+
+  const snap = await send(port, "/control/v1/dashboard", { headers: bearer(token), body: { range: "1h" } });
+  assert.equal(snap.status, 200);
+  assert.equal(snap.value.integrationId, id);
+  assert.equal(snap.value.grantAll, true);
+  assert.equal(snap.value.range, "1h");
+  assert.deepEqual(snap.value.overview.accounts.map((a: any) => a.id), ["work"]);
+  assert.doesNotMatch(snap.text, /synthetic-provider-secret|"home"|"credentialStore"/);
+
+  // GET /control/v1/dashboard/stream: rejects Origin, wrong Host, invalid range, and missing auth before SSE
+  assert.equal((await send(port, "/control/v1/dashboard/stream?range=1h")).status, 401);
+  assert.equal((await send(port, "/control/v1/dashboard/stream?range=1h", { headers: { ...bearer(token), origin: ORIGIN } })).status, 403);
+  assert.equal((await send(port, "/control/v1/dashboard/stream?range=1h", { headers: { ...bearer(token), host: "evil.example" } })).status, 421);
+  assert.equal((await send(port, "/control/v1/dashboard/stream?range=bad", { headers: bearer(token) })).status, 400);
+
+  // Open SSE stream over public listener with query string ?range=1h
+  const events: { event: string; data: any }[] = [];
+  let ended = false;
+  const stream = await new Promise<{ status: number; headers: http.IncomingHttpHeaders; close: () => void }>((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port, path: "/control/v1/dashboard/stream?range=1h", method: "GET", headers: { host: HOST, ...bearer(token) } }, res => {
+      let buf = "";
+      res.setEncoding("utf8");
+      res.on("data", chunk => {
+        buf += chunk;
+        let at: number;
+        while ((at = buf.indexOf("\n\n")) >= 0) {
+          const frame = buf.slice(0, at);
+          buf = buf.slice(at + 2);
+          let event = "message";
+          const dataLines: string[] = [];
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("event:")) event = line.slice(6).trim();
+            else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+          }
+          if (dataLines.length) events.push({ event, data: JSON.parse(dataLines.join("\n")) });
+        }
+      });
+      res.on("end", () => { ended = true; });
+      res.on("close", () => { ended = true; });
+      resolve({ status: res.statusCode!, headers: res.headers, close: () => { req.destroy(); res.destroy(); } });
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  t.after(() => stream.close());
+  assert.equal(stream.status, 200);
+  assert.equal(stream.headers["content-type"], "text/event-stream");
+  assert.equal(stream.headers["cache-control"], "no-store");
+  assert.equal(stream.headers["x-accel-buffering"], "no");
+
+  const deadline = Date.now() + 4000;
+  while (!events.some(e => e.event === "snapshot")) {
+    if (Date.now() > deadline) assert.fail("timed out waiting for public SSE snapshot");
+    await new Promise(r => setTimeout(r, 15));
+  }
+  const initial = events.find(e => e.event === "snapshot")!;
+  assert.equal(initial.data.range, "1h");
+  assert.equal(initial.data.integrationId, id);
+
+  // Live tick arrives over public listener
+  const tickDeadline = Date.now() + 4000;
+  while (!events.some(e => e.event === "live")) {
+    if (Date.now() > tickDeadline) assert.fail("timed out waiting for public SSE live tick");
+    await new Promise(r => setTimeout(r, 25));
+  }
+  assert.ok(events.find(e => e.event === "live")!.data.scopes.all);
+
+  // Router graceful close ends public SSE cleanly without hanging
+  await router.close();
+  await waitFor(() => ended);
+});
+
+test("public HTTPS SSE stream survives past public requestTimeoutMs without dropping", { skip }, async t => {
+  const store = new StateStore(tempDir("ap-")); store.init();
+  const home = join(store.profilesDir, "work"); mkdirSync(home);
+  writeClaudeCredentials(home, "synthetic-provider-secret", Date.now() + 3600_000);
+  store.saveAccounts([{ id: "work", provider: "claude", home, helper: { kind: "none" } }]);
+  const { startControl } = await import("../src/control.ts");
+  const control = await startControl(store, "http://127.0.0.1:1", new Map());
+  t.after(() => control.close());
+  const pub = await startPublic({
+    origin: ORIGIN,
+    port: 0,
+    maxHeaderBytes: 16_384,
+    requestTimeoutMs: 150,
+    surfaces: {
+      inference: (_req, res) => { res.writeHead(404); res.end(); },
+      control: control.publicHandler(ORIGIN),
+    },
+  });
+  t.after(() => pub.close());
+
+  const token = ctlToken(), id = randomUUID();
+  control.registry.pair({ id, name: "Timeout Test", tokenHash: hashGatewayToken(token) });
+  control.registry.grant({ id, revision: 1, grantAll: true, poolIds: [], accountIds: [] });
+
+  const events: string[] = [];
+  let ended = false;
+  const closeClient = await new Promise<() => void>((resolve, reject) => {
+    const req = http.request({ host: "127.0.0.1", port: pub.port, path: "/control/v1/dashboard/stream?range=2m", method: "GET", headers: { host: HOST, ...bearer(token) } }, res => {
+      assert.equal(res.statusCode, 200);
+      res.setEncoding("utf8");
+      res.on("data", chunk => {
+        for (const match of chunk.matchAll(/^event:\s*(\S+)/gm)) events.push(match[1]!);
+      });
+      res.on("end", () => { ended = true; });
+      res.on("close", () => { ended = true; });
+      resolve(() => { req.destroy(); res.destroy(); });
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  t.after(() => closeClient());
+
+  // Wait past requestTimeoutMs (150ms) until a 1-second live tick arrives
+  await waitFor(() => events.includes("snapshot") && events.includes("live"), 3000);
+  assert.equal(ended, false, "SSE stream must remain open past public requestTimeoutMs");
+  closeClient();
 });

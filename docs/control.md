@@ -47,6 +47,8 @@ while running. Neither uses background polling.
 - `POST /v1/disconnect`: `{}`. Revokes the integration and every derived
   inference credential for subsequent requests. Accepted streams may finish.
   Lost acknowledgements can be checked by the credential's subsequent 401.
+- `POST /v1/dashboard` and `GET /v1/dashboard/stream`: read-only dashboard
+  telemetry (capability `dashboard-telemetry-v1`), described below.
 
 Control state stores hashes in one private, fsynced, atomically renamed JSON
 file. State writes finish before acknowledgements or in-memory publication.
@@ -158,6 +160,47 @@ An integration should report that the router owner turned the provider off
 and keep the session's pin: the same binding works again once it is back on.
 Yep Anywhere reports it that way as of its commit `b01a2335a`; an older
 build quotes the refusal's text inside its generic rejection.
+
+## Dashboard telemetry (`dashboard-telemetry-v1`)
+
+With capability `dashboard-telemetry-v1`, an authenticated integration
+(`Authorization: Bearer aar_ctl_…`) may read passive, read-only dashboard
+telemetry without owner credentials, filesystem paths (`home`,
+`credentialStore`), or background polling when no stream is connected:
+
+- `POST /v1/dashboard`: optional JSON body `{range?: "2m" | "10m" | "1h" | "24h" | "30d"}`
+  (default `"24h"`, 400 on invalid range). Returns `{integrationId,
+  integrationName, grantAll, showFableQuota, limitResetsEnabled, range,
+  overview, live, requests, sessions, activity, cost}`:
+  - `overview`: integration-scoped `/v1/overview` metadata (includes
+    `loginExpiresAt` on accounts and `quota.limitResets` when
+    `limitResetsEnabled` is true).
+  - `live`: `{at, scopes, quota, quotaAt, quotaChecking}`. When `grantAll` is
+    true, `scopes` includes `"all"`, granted `pool:<id>`, and visible
+    `account:<id>`; when `grantAll` is false, `scopes` is `{}` and
+    `quota`/`quotaAt`/`quotaChecking` are filtered to granted accounts so
+    traffic rates from other clients on shared accounts are never exposed.
+  - `requests` and `sessions`: each item carries `isSelf` (true when its
+    binding belongs to this integration). When `grantAll` is true, visible
+    router traffic is returned with accurate `isSelf` tags; when `grantAll` is
+    false, only `isSelf` requests and sessions are returned.
+  - `activity` and `cost`: populated for visible accounts and enabled providers
+    when `grantAll` is true (`activity` from `cacheWrite`/`input`/`output`,
+    `cost` as `{total, estimated, unpriced}`), and `null` when `grantAll` is
+    false.
+- `GET /v1/dashboard/stream` (optional `?range=2m|10m|1h|24h|30d`, default
+  `"24h"`): Server-Sent Events stream (`text/event-stream`,
+  `cache-control: no-store`, `x-accel-buffering: no`). Authentication,
+  `Origin`/`Host`, `range`, and stream capacity (max 8 concurrent streams) are
+  validated before sending SSE headers. Open streams do not count against the
+  16-request control concurrency limit or router `busy` checks for idle
+  `stop`/`restart`, and run a shared 1-second timer and metrics listener only
+  while at least one stream is connected.
+  - Emits `event: snapshot` immediately on connect, `event: live` every second,
+    `event: request` on matching request updates, coalesced `event: overview` on
+    registry/store/quota changes, `: keepalive` every ~15 seconds, and
+    `event: revoked` (followed by clean close) immediately if the integration
+    is revoked or its `grantAll` flag changes.
 
 ## Yep Anywhere manual integration
 

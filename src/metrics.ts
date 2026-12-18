@@ -131,6 +131,14 @@ type Scope = Record<RangeName, Tier>;
 /** The bucket still filling, after `completeThrough`, and how much of it has passed. */
 export interface PartialBucket { bucket: number; elapsedMs: number; series: Record<string, number | null> }
 
+/** Current live rates and counters for one scope. */
+export interface ScopeSnapshot {
+  active: number;
+  sessions: number;
+  rate: Record<Counter, number>;
+  minute: Record<Counter, number>;
+}
+
 export interface RequestEntry {
   id: number;
   /** The router's request id, as logged; stable across restarts unlike `id`. */
@@ -388,7 +396,7 @@ export class Metrics {
   /** Current gauges, rates over the last five complete seconds and one-minute sums. */
   snapshot() {
     const now = this.now(), sessions = this.sessionCounts(now);
-    const scopes: Record<string, { active: number; sessions: number; rate: Record<Counter, number>; minute: Record<Counter, number> }> = {};
+    const scopes: Record<string, ScopeSnapshot> = {};
     for (const [key, scope] of this.scopes) {
       const tier = scope["2m"];
       tier.advance(now);
@@ -404,12 +412,19 @@ export class Metrics {
     return this.recent.filter(e => e.id > after).reverse().map(e => structuredClone(e));
   }
   /** Cost at API rates of requests finished since `since`; null without a history store. */
-  costSummary(since: number, filter: { accountId?: string; poolId?: string } = {}): CostSummary | null {
+  costSummary(since: number, filter: { accountId?: string; poolId?: string; excludeProviders?: readonly Provider[] } = {}): CostSummary | null {
     return this.store?.costSummary(since, filter) ?? null;
   }
   /** Sessions with activity since `since`; empty without a history store. */
   sessions(since: number, filter: { accountId?: string; poolId?: string } = {}): SessionSummary[] {
     return this.store?.sessions(since, filter) ?? [];
+  }
+  /** Integration-scoped sessions with distinct binding IDs for `isSelf` tagging. */
+  scopedSessions(
+    since: number,
+    options: { accountIds?: readonly string[]; bindingIds?: readonly string[]; excludeProviders?: readonly Provider[]; limit?: number },
+  ): (SessionSummary & { bindingIds: string[] })[] {
+    return this.store?.scopedSessions(since, options) ?? [];
   }
   cacheHealth(now = this.now()): CacheHealthReport | undefined { return this.store?.cacheHealth(now); }
   /** Whether history is stored at all; without it there is no retention to set. */

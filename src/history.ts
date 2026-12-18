@@ -236,11 +236,17 @@ export class HistoryStore {
     });
     return rows.length;
   }
-  /** Cost of requests ending at or after `since`, narrowed by account or pool. */
-  costSummary(since: number, filter: { accountId?: string; poolId?: string } = {}): CostSummary {
-    const where = filter.accountId ? "AND account_id = ?" : filter.poolId ? "AND pool_id = ?" : "";
-    const row = this.statement(`SELECT ${COST_COLUMNS} FROM requests WHERE ended_at >= ? ${where}`)
-      .get(since, ...(filter.accountId ? [filter.accountId] : filter.poolId ? [filter.poolId] : []));
+  /** Cost of requests ending at or after `since`, narrowed by account, pool, or excluded providers. */
+  costSummary(since: number, filter: { accountId?: string; poolId?: string; excludeProviders?: readonly Provider[] } = {}): CostSummary {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [since];
+    if (filter.accountId) { clauses.push("AND account_id = ?"); params.push(filter.accountId); }
+    else if (filter.poolId) { clauses.push("AND pool_id = ?"); params.push(filter.poolId); }
+    if (filter.excludeProviders?.length) {
+      clauses.push("AND provider NOT IN (SELECT value FROM json_each(?))");
+      params.push(JSON.stringify(filter.excludeProviders));
+    }
+    const row = this.statement(`SELECT ${COST_COLUMNS} FROM requests WHERE ended_at >= ? ${clauses.join(" ")}`).get(...params);
     return costOf(row ?? {});
   }
   /** Most recent finished requests by start time, newest first, as the live list orders and filters them. */
@@ -275,6 +281,77 @@ export class HistoryStore {
       usage: usageOf(r),
       estimated: num(r.estimated) > 0,
       cost: costOf(r),
+    }));
+  }
+
+  /**
+   * Integration-scoped session summaries for `dashboard-telemetry-v1`.
+   * When `bindingIds` is provided (`grantAll === false`), only requests owned by
+   * those bindings are included and aggregated, preventing cross-client leakage.
+   * When `accountIds` is provided (`grantAll === true`), sessions touching visible
+   * accounts are returned with their distinct binding IDs for `isSelf` tagging.
+   */
+  scopedSessions(
+    since: number,
+    options: { accountIds?: readonly string[]; bindingIds?: readonly string[]; excludeProviders?: readonly Provider[]; limit?: number },
+  ): (SessionSummary & { bindingIds: string[] })[] {
+    const limit = options.limit ?? 50;
+    const excludeClause = options.excludeProviders?.length ? "AND provider NOT IN (SELECT value FROM json_each(?))" : "";
+    const excludeParam = options.excludeProviders?.length ? [JSON.stringify(options.excludeProviders)] : [];
+    if (options.bindingIds !== undefined) {
+      if (!options.bindingIds.length) return [];
+      const bindingsJson = JSON.stringify(options.bindingIds);
+      return this.statement(`
+        WITH owned AS (SELECT value AS binding_id FROM json_each(?)),
+        chosen AS (SELECT provider, session_id FROM requests
+                   WHERE session_id IS NOT NULL AND ended_at >= ? AND binding_id IN (SELECT binding_id FROM owned) ${excludeClause}
+                   GROUP BY provider, session_id ORDER BY max(ended_at) DESC LIMIT ?)
+        SELECT r.session_id, max(r.client) AS client, r.provider, min(r.started_at) AS first_at, max(r.ended_at) AS last_at,
+          count(*) AS requests, sum(r.outcome = 'error') AS errors, sum(r.input) AS input, sum(r.cache_read) AS cache_read,
+          sum(r.cache_write) AS cache_write, sum(r.output) AS output, sum(r.reasoning) AS reasoning, max(r.estimated) AS estimated,
+          sum(r.cache_write_1h) AS cache_write_1h, sum(r.web_searches) AS web_searches, ${COST_COLUMNS},
+          (SELECT json_group_array(account_id) FROM (SELECT account_id, max(ended_at) AS last FROM requests
+             WHERE provider = r.provider AND session_id = r.session_id AND binding_id IN (SELECT binding_id FROM owned) GROUP BY account_id ORDER BY last DESC)) AS accounts,
+          (SELECT model FROM requests WHERE provider = r.provider AND session_id = r.session_id AND binding_id IN (SELECT binding_id FROM owned) AND model IS NOT NULL ORDER BY ended_at DESC LIMIT 1) AS model,
+          (SELECT json_group_array(DISTINCT binding_id) FROM requests WHERE provider = r.provider AND session_id = r.session_id AND binding_id IN (SELECT binding_id FROM owned)) AS bindings
+        FROM requests r JOIN chosen USING (provider, session_id)
+        WHERE r.binding_id IN (SELECT binding_id FROM owned)
+        GROUP BY r.provider, r.session_id ORDER BY last_at DESC`).all(bindingsJson, since, ...excludeParam, limit).map((r: Row) => ({
+        sessionId: String(r.session_id), client: String(r.client), provider: String(r.provider),
+        accountIds: JSON.parse(String(r.accounts)) as string[], model: str(r.model),
+        firstAt: num(r.first_at), lastAt: num(r.last_at), requests: num(r.requests), errors: num(r.errors),
+        usage: usageOf(r),
+        estimated: num(r.estimated) > 0,
+        cost: costOf(r),
+        bindingIds: JSON.parse(String(r.bindings)) as string[],
+      }));
+    }
+    const accountIds = options.accountIds ?? [];
+    if (!accountIds.length) return [];
+    const accountsJson = JSON.stringify(accountIds);
+    return this.statement(`
+      WITH visible AS (SELECT value AS account_id FROM json_each(?)),
+      chosen AS (SELECT provider, session_id FROM requests
+                 WHERE session_id IS NOT NULL AND ended_at >= ? AND account_id IN (SELECT account_id FROM visible) ${excludeClause}
+                 GROUP BY provider, session_id ORDER BY max(ended_at) DESC LIMIT ?)
+      SELECT r.session_id, max(r.client) AS client, r.provider, min(r.started_at) AS first_at, max(r.ended_at) AS last_at,
+        count(*) AS requests, sum(r.outcome = 'error') AS errors, sum(r.input) AS input, sum(r.cache_read) AS cache_read,
+        sum(r.cache_write) AS cache_write, sum(r.output) AS output, sum(r.reasoning) AS reasoning, max(r.estimated) AS estimated,
+        sum(r.cache_write_1h) AS cache_write_1h, sum(r.web_searches) AS web_searches, ${COST_COLUMNS},
+        (SELECT json_group_array(account_id) FROM (SELECT account_id, max(ended_at) AS last FROM requests
+           WHERE provider = r.provider AND session_id = r.session_id AND account_id IN (SELECT account_id FROM visible) GROUP BY account_id ORDER BY last DESC)) AS accounts,
+        (SELECT model FROM requests WHERE provider = r.provider AND session_id = r.session_id AND account_id IN (SELECT account_id FROM visible) AND model IS NOT NULL ORDER BY ended_at DESC LIMIT 1) AS model,
+        (SELECT json_group_array(DISTINCT binding_id) FROM requests WHERE provider = r.provider AND session_id = r.session_id AND account_id IN (SELECT account_id FROM visible) AND binding_id IS NOT NULL) AS bindings
+      FROM requests r JOIN chosen USING (provider, session_id)
+      WHERE r.account_id IN (SELECT account_id FROM visible)
+      GROUP BY r.provider, r.session_id ORDER BY last_at DESC`).all(accountsJson, since, ...excludeParam, limit).map((r: Row) => ({
+      sessionId: String(r.session_id), client: String(r.client), provider: String(r.provider),
+      accountIds: JSON.parse(String(r.accounts)) as string[], model: str(r.model),
+      firstAt: num(r.first_at), lastAt: num(r.last_at), requests: num(r.requests), errors: num(r.errors),
+      usage: usageOf(r),
+      estimated: num(r.estimated) > 0,
+      cost: costOf(r),
+      bindingIds: JSON.parse(String(r.bindings)) as string[],
     }));
   }
 
