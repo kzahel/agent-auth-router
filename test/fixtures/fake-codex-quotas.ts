@@ -1,4 +1,4 @@
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -13,6 +13,20 @@ rl.on("line", (line) => {
   const request = JSON.parse(line);
   appendFileSync(join(home, "requests.jsonl"), line + "\n");
   if (request.method === "initialize") send({ id: request.id, result: {} });
+  // Synthetic `account/rateLimitResetCredit/consume`; the outcome comes from the mode.
+  if (request.method === "account/rateLimitResetCredit/consume") {
+    const outcome = /^consume-(reset|nothingToReset|noCredit|alreadyRedeemed|mystery)$/.exec(mode)?.[1] ?? (mode === "resets" ? "reset" : undefined);
+    if (outcome) {
+      if (outcome === "reset") writeFileSync(join(home, "consumed"), String(request.params?.creditId ?? "any"));
+      send({ id: request.id, result: { outcome } });
+      return;
+    }
+    if (mode === "consume-hang") return;
+    if (mode === "consume-error") { send({ id: request.id, error: { code: -32600, message: "SECRET-consume-error" } }); return; }
+    if (mode === "consume-401") { send({ id: request.id, error: { code: -32000, message: "unexpected status 401 Unauthorized: token_expired" } }); return; }
+    if (mode === "consume-crash-after") { send({ id: request.id, result: { outcome: "reset" } }); process.exit(7); }
+    if (mode === "consume-crash") { process.stderr.write("panic: SECRET-crash\n"); process.exit(9); }
+  }
   if (request.method === "account/rateLimits/read") {
     if (mode === "hang") return;
     if (mode === "oversized") { process.stdout.write("x".repeat(300 * 1024)); return; }
@@ -70,13 +84,15 @@ rl.on("line", (line) => {
       } } });
       return;
     }
+    // After a synthetic reset, the short window is empty and one credit is gone.
+    const consumed = existsSync(join(home, "consumed"));
     send({ id: request.id, result: { email: "SECRET-email", token: "SECRET-token", rateLimitsByLimitId: {
-      codex: { primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 1791000000 },
+      codex: { primary: { usedPercent: consumed ? 0 : 25, windowDurationMins: 300, resetsAt: 1791000000 },
         secondary: { usedPercent: 0, windowDurationMins: 10080, resetsAt: null } },
       codex_other: { primary: { usedPercent: 101, windowDurationMins: null, resetsAt: null } },
-    }, ...(mode === "resets" ? { rateLimitResetCredits: { availableCount: 2, credits: [
-      { id: "SECRET-credit-1", resetType: "codexRateLimits", status: "available", grantedAt: 1790000000, expiresAt: 1795000000, title: "Usage reset" },
-      { id: "SECRET-credit-2", resetType: "codexRateLimits", status: "available", grantedAt: 1790000000, expiresAt: 1795000000, title: "Usage reset" },
+    }, ...(mode === "resets" ? { rateLimitResetCredits: { availableCount: consumed ? 1 : 2, credits: [
+      ...(consumed ? [] : [{ id: "credit-1", resetType: "codexRateLimits", status: "available", grantedAt: 1790000000, expiresAt: 1795000000, title: "Usage reset" }]),
+      { id: "credit-2", resetType: "codexRateLimits", status: "available", grantedAt: 1790000000, expiresAt: 1795000000, title: "Usage reset" },
     ] } } : {}) } });
   }
   if (request.id === "server" && request.error?.code === -32601) send({ id: 2, result: { rateLimits: {

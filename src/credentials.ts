@@ -8,13 +8,15 @@
 //   `claudeAiOauth.refreshTokenExpiresAt` (epoch ms).
 //   On macOS an explicit claude-keychain enrollment reads only the derived
 //   profile-specific entry (Claude Code 2.1.280 observation).
+// - Claude Code's organization: `oauthAccount.organizationUuid` in
+//   `$CLAUDE_CONFIG_DIR/.claude.json` (Claude Code 2.1.353 observation).
 //
 // Readers never write, repair or truncate the store, and never return
 // refresh tokens; they report only whether one is present.
 
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { readFile, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { helperEnv, startBounded } from "./process.ts";
 import type { AccountConfig, Provider, UpstreamCredential } from "./types.ts";
@@ -188,6 +190,25 @@ function claudeCredential(value: unknown): ReadResult {
       ...(subscriptionType ? { subscriptionType } : {}),
       ...(rateLimitTier ? { rateLimitTier } : {}) },
   };
+}
+
+/**
+ * The Claude organization a profile's login belongs to: Claude Code keeps it
+ * as `oauthAccount.organizationUuid` in its global config, which is
+ * `$CLAUDE_CONFIG_DIR/.claude.json`, or `~/.claude.json` for the normal
+ * profile (Claude Code 2.1.353 observation). Not a credential, and the same
+ * on every platform: the macOS Keychain holds only the OAuth tokens. Only the
+ * UUID is returned; the rest of the file is not kept.
+ */
+export async function readClaudeOrganization(account: Pick<AccountConfig, "home" | "credentialStore">): Promise<string | undefined> {
+  const path = account.credentialStore === "claude-keychain-default" ? join(dirname(account.home), ".claude.json") : join(account.home, ".claude.json");
+  try {
+    if ((await stat(path)).size > 64 * 1024 * 1024) return undefined;
+  } catch { return undefined; }
+  const parsed = await readJson(path);
+  if (parsed.status !== "json") return undefined;
+  const uuid = record(record(parsed.value)?.oauthAccount)?.organizationUuid;
+  return typeof uuid === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(uuid) ? uuid.toLowerCase() : undefined;
 }
 
 /** No unsuffixed/default-service fallback and no Keychain enumeration. */

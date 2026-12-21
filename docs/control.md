@@ -180,7 +180,9 @@ telemetry without owner credentials, filesystem paths (`home`,
   overview, live, requests, sessions, activity, cost}`:
   - `overview`: integration-scoped `/v1/overview` metadata, including
     `loginExpiresAt` and `renewalWarning` on accounts. It also includes
-    `quota.limitResets` when `limitResetsEnabled` is true.
+    `quota.limitResets` when `limitResetsEnabled` is true; each reset row's
+    opaque provider `id` is shown, but using a reset is an owner operation
+    (`accounts/use-limit-reset`) that integrations cannot call.
   - `live`: `{at, scopes, quota, quotaAt, quotaChecking}`. When `grantAll` is
     true, `scopes` includes `"all"`, granted `pool:<id>`, and visible
     `account:<id>`; when `grantAll` is false, `scopes` is `{}` and

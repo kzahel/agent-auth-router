@@ -58,7 +58,11 @@ upstream ([compression](docs/compression.md)). Settings can also show each
 account's free usage-limit resets; the **Resets** tab lists them all by expiry,
 marking those due within two weeks, a week and a day. This is off by default
 because Claude reports them only through an undocumented endpoint, read
-with the installed CLI's User-Agent ([sources](docs/sources.md#limit-resets)). See the
+with the installed CLI's User-Agent ([sources](docs/sources.md#limit-resets)).
+The owner can use a Codex reset once resets are shown; using a Claude reset
+also needs its own setting, since Claude's claim endpoint is undocumented too
+and its request was inferred from the CLI rather than documented
+([using a reset](docs/sources.md#using-a-reset)). See the
 [desktop guide](desktop/README.md) for details.
 
 ## How it works

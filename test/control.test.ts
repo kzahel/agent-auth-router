@@ -441,6 +441,111 @@ test("limit resets follow the owner's setting: read per quota read, hidden from 
   assert.equal(resets(await ownerRequest(store, "overview")), undefined, "hidden at once, before the next read");
 });
 
+test("using a limit reset: owner-gated by both settings, validated, serialized per account, and the quota is reread at once", { skip: process.platform === "win32" }, async t => {
+  const store = storeFixture();
+  const claudeHome = join(store.dir, "profiles", "fixture");
+  const organization = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  writePrivateJson(join(claudeHome, ".claude.json"), { oauthAccount: { organizationUuid: organization } });
+  const codexHome = join(store.dir, "profiles", "cx"); mkdirSync(codexHome);
+  writeCodexAuth(codexHome, fakeJwt(Math.floor(Date.now() / 1000) + 3600, "fresh"));
+  store.saveAccounts([...store.loadAccounts(),
+    { id: "cx", provider: "codex", home: codexHome },
+    { id: "old", provider: "codex", home: join(store.dir, "old"), enabled: false, retired: true }]);
+  const upstream = await mockUpstream((_req, res, recorded) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(recorded.url === "/v1/models" ? { data: [{ id: "claude-sonnet-fixture" }] } : { ok: true }));
+  });
+  // Claude's grant list and claim endpoint, on loopback: a claim spends the grant.
+  let claimed = false;
+  const claims: { url: string | undefined; body: string; agent: string | undefined }[] = [];
+  const claude = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json");
+      if (req.method === "POST") { claims.push({ url: req.url, body, agent: req.headers["user-agent"] }); claimed = true; res.end("{}"); return; }
+      res.end(JSON.stringify({ cedar_ember: { eligible: true, grants: [{ id: "grant-1", label: "Full reset", resets_total: 1, resets_left: claimed ? 0 : 1, usable_now: true }] } }));
+    });
+  });
+  await new Promise<void>(resolve => claude.listen(0, "127.0.0.1", resolve));
+  t.after(() => { claude.closeAllConnections(); claude.close(); });
+  writePrivateJson(store.configPath, { listen: { host: "127.0.0.1", port: 0 }, upstreams: { claude: upstream.origin } });
+  const router = await startRouter(store, { ...fakeClaude, codexCommand: process.execPath, codexArgs: [join(FIXTURES, "fake-codex-quotas.ts"), "resets"],
+    claudeOrigin: `http://127.0.0.1:${(claude.address() as { port: number }).port}`,
+    claudeVersionCommand: process.execPath, claudeVersionArgs: [join(FIXTURES, "fake-version.ts"), "2.1.353 (Claude Code)"] });
+  t.after(() => router.close());
+  const use = (body: object) => ownerRequest(store, "accounts/use-limit-reset", body);
+  const refused = (body: object, status: number, message: RegExp) => assert.rejects(use(body), (error: { status?: number; message: string }) => {
+    assert.equal(error.status, status, JSON.stringify(body));
+    assert.match(error.message, message);
+    return true;
+  });
+  const key = () => randomUUID();
+  const consumes = () => { try { return readFileSync(join(codexHome, "requests.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(m => m.method === "account/rateLimitResetCredit/consume"); } catch { return []; } };
+
+  const settings = await ownerRequest(store, "overview");
+  assert.equal(settings.limitResetsEnabled, false);
+  assert.equal(settings.claudeLimitResetRedeem, false);
+  await refused({ id: "cx", idempotencyKey: key() }, 403, /Enable Show limit resets in Settings first/);
+  for (const [body, message] of [
+    [{ idempotencyKey: key() }, /id must name an account/],
+    [{ id: "cx" }, /idempotencyKey/], [{ id: "cx", idempotencyKey: "short" }, /idempotencyKey/],
+    [{ id: "cx", idempotencyKey: "has spaces in it" }, /idempotencyKey/], [{ id: "cx", idempotencyKey: "k".repeat(129) }, /idempotencyKey/],
+    [{ id: "cx", idempotencyKey: key(), resetId: "../../etc/passwd" }, /resetId/], [{ id: "cx", idempotencyKey: key(), resetId: 7 }, /resetId/],
+    [{ id: "cx", idempotencyKey: key(), resetId: "a\u0000b" }, /resetId/],
+  ] as const) await refused(body, 400, message);
+  await refused({ id: "nobody", idempotencyKey: key() }, 404, /account not found/);
+  assert.equal(consumes().length, 0, "nothing reaches the provider while refused");
+
+  await ownerRequest(store, "settings/limit-resets", { enabled: true });
+  assert.equal((await ownerRequest(store, "overview")).limitResetsEnabled, true);
+  await refused({ id: "old", idempotencyKey: key() }, 409, /retired/);
+  await refused({ id: "fixture", idempotencyKey: key(), resetId: "grant-1" }, 403, /Enable Claude limit-reset redemption in Settings first/);
+  assert.equal(claims.length, 0);
+
+  const before = await ownerRequest(store, "accounts/refresh", { id: "cx" });
+  const cx = (overview: any) => overview.accounts.find((a: { id: string }) => a.id === "cx");
+  assert.deepEqual(cx(before).quota.limitResets.resets.map((r: { id: string; available: number }) => [r.id, r.available]), [["credit-1", 2]]);
+  assert.equal(cx(before).quota.windows.find((w: { bucket: string }) => w.bucket === "codex:primary").usedPercent, 25);
+
+  const idempotencyKey = key();
+  const result = await use({ id: "cx", idempotencyKey, resetId: "credit-1" });
+  assert.deepEqual(result, { accountId: "cx", provider: "codex", outcome: "reset", message: "Codex reset the account's usage limits", quotaRefreshed: true });
+  assert.deepEqual(consumes().map(m => m.params), [{ idempotencyKey, creditId: "credit-1" }]);
+  const after = cx(await ownerRequest(store, "overview"));
+  assert.equal(after.quota.windows.find((w: { bucket: string }) => w.bucket === "codex:primary").usedPercent, 0, "pools and the overview see the reset at once");
+  assert.deepEqual(after.quota.limitResets.resets.map((r: { id: string; available: number }) => [r.id, r.available]), [["credit-2", 1]]);
+
+  // One use at a time per account; another account is not held up.
+  const racing = await Promise.allSettled([use({ id: "cx", idempotencyKey: key() }), use({ id: "cx", idempotencyKey: key() })]);
+  const rejected = racing.filter(r => r.status === "rejected") as PromiseRejectedResult[];
+  assert.equal(rejected.length, 1, "the second concurrent use is refused");
+  assert.equal(rejected[0]!.reason.status, 409);
+  assert.match(rejected[0]!.reason.message, /already being used/);
+  assert.equal(consumes().length, 2);
+
+  // Claude needs its own opt-in, stored only while on.
+  await assert.rejects(ownerRequest(store, "settings/claude-limit-reset-redeem", { enabled: "yes" }), /true or false/);
+  assert.deepEqual(await ownerRequest(store, "settings/claude-limit-reset-redeem"), { enabled: false });
+  assert.deepEqual(await ownerRequest(store, "settings/claude-limit-reset-redeem", { enabled: true }), { enabled: true });
+  assert.equal(JSON.parse(readFileSync(store.settingsPath, "utf8")).claudeLimitResetRedeem, true);
+  assert.equal((await ownerRequest(store, "overview")).claudeLimitResetRedeem, true);
+  const claudeKey = key();
+  const used = await use({ id: "fixture", idempotencyKey: claudeKey, resetId: "grant-1" });
+  assert.deepEqual(used, { accountId: "fixture", provider: "claude", outcome: "reset", message: "Claude reset the account's usage limits", quotaRefreshed: true });
+  assert.deepEqual(claims, [{ url: `/api/organizations/${organization}/reset_rate_limits`, body: JSON.stringify({ grant_id: "grant-1", request_id: claudeKey }), agent: "claude-cli/2.1.353 (external, cli)" }]);
+  const fixture = (await ownerRequest(store, "overview")).accounts.find((a: { id: string }) => a.id === "fixture");
+  assert.equal(fixture.quota.limitResets.available, 0, "the reread quota shows the spent grant");
+
+  await ownerRequest(store, "settings/claude-limit-reset-redeem", { enabled: false });
+  assert.equal("claudeLimitResetRedeem" in JSON.parse(readFileSync(store.settingsPath, "utf8")), false);
+  await refused({ id: "fixture", idempotencyKey: key(), resetId: "grant-1" }, 403, /Claude limit-reset redemption/);
+  await ownerRequest(store, "settings/limit-resets", { enabled: false });
+  await refused({ id: "cx", idempotencyKey: key() }, 403, /Show limit resets/);
+  assert.equal(claims.length, 1);
+  assert.equal(consumes().length, 2);
+});
+
 test("a proxied response's quota windows keep the last read's limit resets", async () => {
   const limitResets = { observedAt: new Date().toISOString(), available: 1, resets: [] };
   const evidence = new PoolEvidence(async () => [], async () => ({ accountId: "a", provider: "claude", observedAt: new Date().toISOString(), status: "ok",

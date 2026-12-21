@@ -131,6 +131,19 @@ Turning it off hides that meter and its Dashboard history series. The router
 still reads the allowance with the same usage probe and applies it to Fable
 account selection.
 
+## Limit resets
+
+**Settings → Show limit resets** (off by default) reads each Claude and Codex
+account's granted usage-limit resets with its quota. **Use Claude limit
+resets** is a second, separate opt-in: Codex resets can be used as soon as
+resets are shown, Claude's only with both on, because Claude's claim endpoint
+is undocumented ([sources](sources.md#using-a-reset)). Using a reset calls the
+owner operation `accounts/use-limit-reset` with the row's `id` and a fresh
+UUID as `idempotencyKey`, then shows the answer's `outcome` and `message`; the
+router rereads that account's quota before answering, so the overview and
+pool admission reflect the reset at once. Retry an `unconfirmed` answer only
+with the same key. See [owner management](owner-management.md#limit-resets).
+
 ## App protocol
 
 Both shells run one UI against one message protocol (`src/app.ts`). Only the
@@ -257,7 +270,8 @@ specifies. Nothing in this document is served on the inference listener.
     calls: `overview`, `metrics/snapshot`, `metrics/history`,
     `requests/recent`, `sessions/recent` and `history/cost`. Chart subscriptions
     are available. Other UI operations require a signed-in session, including
-    provider sign-in, profile inspection, usage refresh and settings writes.
+    provider sign-in, profile inspection, usage refresh, using a limit reset
+    and settings writes.
   - Viewer live subscriptions never trigger usage probes or credential
     renewal. They display stored observations and traffic as it arrives.
     Owner live subscriptions retain their normal automatic usage checks.

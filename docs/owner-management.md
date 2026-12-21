@@ -23,11 +23,11 @@ receive ephemeral CLI output through its own native PTY bridge. Owner POST
 operations include `overview`, `providers`, `diagnostics`,
 `profiles/discover`, `profiles/inspect`, `accounts/add`, `accounts/set-nickname`, `accounts/set-usage-ceiling`, `accounts/set-credit-use`, `accounts/set-enabled`, `accounts/retire` (legacy), `accounts/removal-preview`, `accounts/remove`, `accounts/login`,
 `accounts/login-status`, `accounts/open-login`, `accounts/cancel-login`,
-`accounts/refresh`, `accounts/renew`, `pools/save`, `pools/remove`,
+`accounts/refresh`, `accounts/renew`, `accounts/use-limit-reset`, `pools/save`, `pools/remove`,
 `grants/save`, `integrations/revoke`, `clients/add`, `clients/revoke`, `stop`,
 `shutdown` and `restart` (`aar serve` only), plus `accounts/login-command`, CLI-only `accounts/quotas`, `metrics/snapshot`, `metrics/history`,
 `requests/recent`, the settings operations (`settings/request-compression`,
-`settings/limit-resets`, `settings/show-fable-quota`,
+`settings/limit-resets`, `settings/claude-limit-reset-redeem`, `settings/show-fable-quota`,
 `settings/experimental-providers`) and the CLI-only `dashboard/code`, `dashboard/sessions` and
 `dashboard/revoke`. UIs reach a policy-limited subset through the
 [app protocol](dashboard.md#app-protocol) on the separate private `app.sock`.
@@ -120,6 +120,46 @@ paired connections from the CLI. Removing a grant (including turning `grantAll`
 off), member or account blocks future requests without account substitution.
 Already accepted streams may finish. Owner metadata includes affected committed
 binding counts. Usage/catalog refresh remains explicit and per account.
+
+## Limit resets
+
+`overview` reports `limitResetsEnabled` (**Show limit resets**) and
+`claudeLimitResetRedeem` (**Use Claude limit resets**). While the first is on,
+each Claude and Codex account's `quota.limitResets.resets[]` rows carry the
+provider's opaque `id` (or null), which names the reset to use.
+
+`settings/claude-limit-reset-redeem` takes `{}` to read or
+`{ "enabled": boolean }` to write, and answers `{ "enabled": boolean }`. It is
+off by default and stored in `settings.json` only while on.
+
+`accounts/use-limit-reset` uses one reset for an account and rereads its quota:
+
+```jsonc
+// request
+{ "id": "work",                // account id
+  "resetId": "credit-1",       // optional: a row's id; absent lets Codex pick, or uses Claude's next grant
+  "idempotencyKey": "6f1c…" }  // 8–128 printable characters without spaces; a UUID for Claude
+// answer
+{ "accountId": "work", "provider": "codex",
+  "outcome": "reset",          // or nothing_to_reset, no_credit, already_redeemed, not_usable, unconfirmed
+  "message": "Codex reset the account's usage limits",
+  "quotaRefreshed": true }     // the quota, resets included, was read again after the provider answered
+```
+
+Refusals: 400 for an invalid `id`, `idempotencyKey` or `resetId`, or a provider
+other than Claude and Codex; 403 `Enable Show limit resets in Settings first`
+and, for Claude, `Enable Claude limit-reset redemption in Settings first`;
+404 for an unknown account; 409 for a retired or disabled account, a use
+already running for the account, or a credential the provider refused; 502
+when the provider refused the request; 429 when Claude rate limited it.
+`unconfirmed` means the request may have reached the provider without an
+answer: check the quota, and retry with the same `idempotencyKey` if needed,
+which does not use a second reset. Messages are router text, never provider
+output. The provider is asked once; the router never retries. A use in
+progress blocks `restart --now`. The web dashboard and desktop reach both
+operations only as the owner; a view-only browser and integrations cannot.
+Provider details and what is inferred are in
+[sources](sources.md#using-a-reset).
 
 ## Migration
 

@@ -7,7 +7,7 @@ import type { AddressInfo } from "node:net";
 import { CredentialCoordinator } from "../src/coordinator.ts";
 import { credentialReaderFor } from "../src/credentials.ts";
 import { accountHelper } from "../src/helpers.ts";
-import { claudePlanCapacityUnits, cliVersion, fetchAccountQuotas, normalizeClaudeLimitResets, normalizeClaudeProbeMeta, normalizeClaudeQuotas, normalizeCodexLimitResets, readAccountQuotas, normalizeCodexQuotas, normalizeResponseHeaderMeta, normalizeResponseHeaderQuotas } from "../src/quotas.ts";
+import { claudePlanCapacityUnits, cliVersion, consumeClaudeLimitReset, consumeCodexLimitReset, fetchAccountQuotas, LimitResetUseError, type LimitResetRequest, normalizeClaudeLimitResets, normalizeClaudeProbeMeta, normalizeClaudeQuotas, normalizeCodexLimitResets, readAccountQuotas, normalizeCodexQuotas, normalizeResponseHeaderMeta, normalizeResponseHeaderQuotas } from "../src/quotas.ts";
 import type { AccountConfig } from "../src/types.ts";
 import { captureLogs, fakeJwt, FIXTURES, tempDir, writeClaudeCredentials, writeCodexAuth } from "./support.ts";
 
@@ -310,8 +310,8 @@ test("Codex limit resets: available credits merge by title and expiry; redeemed 
     "junk", null,
   ] } }, at);
   assert.deepEqual(resets, { observedAt: at, available: 4, resets: [
-    { label: "Reset", available: 2, total: null, expiresAt: new Date(1795000000 * 1000).toISOString(), usableNow: null },
-    { label: null, available: 1, total: null, expiresAt: null, usableNow: null },
+    { id: "a", label: "Reset", available: 2, total: null, expiresAt: new Date(1795000000 * 1000).toISOString(), usableNow: null },
+    { id: "d", label: null, available: 1, total: null, expiresAt: null, usableNow: null },
   ] }, "the reported count is kept even when the list is capped");
   assert.equal(normalizeCodexLimitResets({ rateLimitResetCredits: { availableCount: 0, credits: null } }, at).available, 0);
   for (const missing of [{}, null, "text", { rateLimitResetCredits: [] }]) {
@@ -328,8 +328,8 @@ test("Claude limit resets: grants with resets left, their expiry and usability; 
     { id: "g4", resets_left: -1 }, { id: "g5", resets_left: "2" }, 7,
   ] } }, at);
   assert.deepEqual(resets, { observedAt: at, available: 3, resets: [
-    { label: "Full reset", available: 1, total: 1, expiresAt: "2026-12-10T22:00:00.000Z", usableNow: true },
-    { label: "Fable reset", available: 2, total: 2, expiresAt: "2027-03-09T07:59:00.000Z", usableNow: false },
+    { id: "g1", label: "Full reset", available: 1, total: 1, expiresAt: "2026-12-10T22:00:00.000Z", usableNow: true },
+    { id: "g2", label: "Fable reset", available: 2, total: 2, expiresAt: "2027-03-09T07:59:00.000Z", usableNow: false },
   ] });
   assert.deepEqual(normalizeClaudeLimitResets({ cedar_ember: { eligible: true, grants: "nope" } }, at), { observedAt: at, available: 0, resets: [] });
   assert.deepEqual(normalizeClaudeLimitResets({ cedar_ember: { eligible: false, ineligible_reason: "surface", grants: [] } }, at),
@@ -348,7 +348,7 @@ test("Codex limit resets come from the same usage read, only when the setting is
   const on = await fetchAccountQuotas(account, tempDir(), { ...fakeCodex("resets"), limitResets: true });
   assert.equal(on.status, "ok");
   assert.equal(on.limitResets?.available, 2);
-  assert.deepEqual(on.limitResets?.resets.map(r => [r.label, r.available]), [["Usage reset", 2]]);
+  assert.deepEqual(on.limitResets?.resets.map(r => [r.id, r.label, r.available]), [["credit-1", "Usage reset", 2]], "a merged row keeps its first credit's id");
   assert.doesNotMatch(JSON.stringify(on), /SECRET/);
   const methods = readFileSync(join(account.home, "requests.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
   assert.deepEqual(methods.find(m => m.method === "account/rateLimits/read").params, {}, "no extra request or changed parameters");
@@ -370,7 +370,7 @@ async function resetServer(t: { after(fn: () => unknown): void }, respond: (req:
 test("Claude limit resets are a separate read with the renewed token, only when the setting is on", async (t) => {
   const { origin, seen } = await resetServer(t, (_req, res) => {
     res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ cedar_ember: { eligible: true, grants: [{ id: "SECRET-grant", label: "Full reset", resets_total: 1, resets_left: 1, ends_at: "2026-12-10T22:00:00Z", usable_now: true }] } }));
+    res.end(JSON.stringify({ cedar_ember: { eligible: true, grants: [{ id: "grant-1", label: "Full reset", resets_total: 1, resets_left: 1, ends_at: "2026-12-10T22:00:00Z", usable_now: true }] } }));
   });
   const account = profile("claude");
   writeClaudeCredentials(account.home, "SECRET-expired", Date.now() - 1000);
@@ -379,7 +379,7 @@ test("Claude limit resets are a separate read with the renewed token, only when 
   assert.equal(seen.length, 0, "no limit-reset read while the setting is off");
   const on = await fetchAccountQuotas(account, tempDir(), { ...fakeClaude("renew"), ...fakeVersion(), claudeOrigin: origin, limitResets: true });
   assert.equal(on.status, "ok");
-  assert.deepEqual(on.limitResets?.resets, [{ label: "Full reset", available: 1, total: 1, expiresAt: "2026-12-10T22:00:00.000Z", usableNow: true }]);
+  assert.deepEqual(on.limitResets?.resets, [{ id: "grant-1", label: "Full reset", available: 1, total: 1, expiresAt: "2026-12-10T22:00:00.000Z", usableNow: true }]);
   assert.equal(seen[0]?.url, "/api/oauth/usage?cedar_ember=1&skip_spend=1");
   assert.match(seen[0]?.authorization ?? "", /^Bearer renewed-/, "read after the CLI renewed the token");
   assert.equal(seen[0]?.userAgent, "claude-cli/2.1.322 (external, cli)", "Claude lists grants only to its interactive CLI");
@@ -492,4 +492,209 @@ test("Codex quota read with coordinator renews expired or 401-rejected tokens on
     assert.doesNotMatch(JSON.stringify(failedSnap), /SECRET/, mode);
   }
   assert.doesNotMatch(logs.join("\n"), /SECRETJWTFRAGMENTTAIL/, "JWT at stderr slice boundary is redacted before slicing");
+});
+
+test("limit-reset ids: only bounded identifier ids are kept; merged rows keep an available id; Claude's next grant fills a lone row", () => {
+  const at = "2026-11-16T00:00:00.000Z";
+  const credit = (id: unknown) => ({ id, status: "available", grantedAt: 1, expiresAt: 1795000000, title: "Reset" });
+  for (const bad of ["", "../etc", "a b", "a/b", "x".repeat(161), "-lead", 7, null, "a\u0000b", "ünïcode"]) {
+    assert.equal(normalizeCodexLimitResets({ rateLimitResetCredits: { availableCount: 1, credits: [credit(bad)] } }, at).resets[0]?.id, null, JSON.stringify(bad));
+  }
+  assert.equal(normalizeCodexLimitResets({ rateLimitResetCredits: { availableCount: 1, credits: [credit("rlrc_01J:x=y+z@v-1.2")] } }, at).resets[0]?.id, "rlrc_01J:x=y+z@v-1.2");
+  const merged = normalizeCodexLimitResets({ rateLimitResetCredits: { availableCount: 3, credits: [
+    { ...credit("used"), status: "redeemed" }, credit(null), credit("second"), credit("third"),
+  ] } }, at);
+  assert.deepEqual(merged.resets.map(r => [r.id, r.available]), [["second", 3]], "an unusable or id-less credit never names the row");
+
+  const claude = (block: object) => normalizeClaudeLimitResets({ cedar_ember: { eligible: true, ...block } }, at);
+  const grant = { label: "Full reset", resets_total: 2, resets_left: 2, ends_at: "2026-12-10T22:00:00Z", usable_now: true };
+  assert.equal(claude({ grants: [{ ...grant, grant_id: "g-alias" }] }).resets[0]?.id, "g-alias", "grant_id is read when id is absent");
+  assert.equal(claude({ next_grant_id: "g-next", grants: [grant] }).resets[0]?.id, "g-next", "the block's next grant names a lone id-less row");
+  assert.deepEqual(claude({ next_grant_id: "g-next", grants: [grant, { ...grant, label: "Fable reset" }] }).resets.map(r => r.id), [null, null],
+    "which of several rows is next is not guessed");
+  assert.equal(claude({ next_grant_id: "../x", grants: [grant] }).resets[0]?.id, null);
+  assert.equal(claude({ next_grant_id: "g-next", grants: [{ ...grant, id: "g-own" }] }).resets[0]?.id, "g-own", "a grant's own id wins");
+});
+
+const consumes = (home: string) => readFileSync(join(home, "requests.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line))
+  .filter(m => m.method === "account/rateLimitResetCredit/consume");
+
+test("Codex consume: each outcome maps, creditId only when chosen, and the idempotency key is passed through", async () => {
+  captureLogs();
+  const cases: [string, string][] = [["consume-reset", "reset"], ["consume-nothingToReset", "nothing_to_reset"], ["consume-noCredit", "no_credit"],
+    ["consume-alreadyRedeemed", "already_redeemed"], ["consume-mystery", "unconfirmed"], ["consume-crash-after", "reset"]];
+  for (const [mode, outcome] of cases) {
+    const account = profile("codex");
+    const result = await consumeCodexLimitReset(account, tempDir(), fakeCodex(mode), { idempotencyKey: "key-12345678", resetId: "credit-1" });
+    assert.equal(result.outcome, outcome, mode);
+    assert.deepEqual(consumes(account.home).map(m => m.params), [{ idempotencyKey: "key-12345678", creditId: "credit-1" }], mode);
+  }
+  const account = profile("codex");
+  await consumeCodexLimitReset(account, tempDir(), fakeCodex("consume-reset"), { idempotencyKey: "key-12345678" });
+  assert.deepEqual(consumes(account.home).map(m => m.params), [{ idempotencyKey: "key-12345678" }], "without a creditId Codex picks the next credit");
+  const methods = readFileSync(join(account.home, "requests.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line).method);
+  assert.deepEqual(methods, ["initialize", "initialized", "account/rateLimitResetCredit/consume"], "no other request");
+  const env = JSON.parse(readFileSync(join(account.home, "process.json"), "utf8"));
+  assert.equal(env.home, account.home, "the profile's own CODEX_HOME");
+});
+
+test("Codex consume failures: refusals and lost answers are distinguished, nothing is retried and no provider text leaks", async () => {
+  const logs = captureLogs();
+  const refused = async (mode: string, status: number, message: RegExp, timeoutMs = 2000) => {
+    const account = profile("codex");
+    await assert.rejects(consumeCodexLimitReset(account, tempDir(), fakeCodex(mode, timeoutMs), { idempotencyKey: "key-12345678" }), (error: unknown) => {
+      assert.ok(error instanceof LimitResetUseError, mode);
+      assert.equal(error.status, status, mode);
+      assert.match(error.message, message, mode);
+      assert.doesNotMatch(error.message, /SECRET/, mode);
+      return true;
+    });
+    return account;
+  };
+  const once = await refused("consume-error", 502, /refused the reset request/);
+  assert.equal(consumes(once.home).length, 1, "not retried");
+  await refused("consume-401", 409, /renew or sign in/);
+  for (const [mode, timeoutMs] of [["consume-hang", 600], ["consume-crash", 2000]] as const) {
+    const account = profile("codex");
+    const result = await consumeCodexLimitReset(account, tempDir(), fakeCodex(mode, timeoutMs), { idempotencyKey: "key-12345678" });
+    assert.equal(result.outcome, "unconfirmed", mode);
+    assert.doesNotMatch(result.message, /SECRET/, mode);
+    assert.equal(consumes(account.home).length, 1, mode);
+  }
+  const overridden = profile("codex");
+  writeFileSync(join(overridden.home, "config.toml"), 'openai_base_url = "http://127.0.0.1:9/v1"\n');
+  await assert.rejects(consumeCodexLimitReset(overridden, tempDir(), fakeCodex("consume-reset"), { idempotencyKey: "key-12345678" }),
+    (error: unknown) => error instanceof LimitResetUseError && error.status === 409 && /not sent/.test(error.message));
+  assert.throws(() => readFileSync(join(overridden.home, "requests.jsonl")), "an overridden profile never starts the app-server");
+  assert.doesNotMatch(logs.join("\n"), /SECRET-consume-error/);
+});
+
+const ORG = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const KEY = "6f1c2a3e-4b5d-4c6e-8f70-819a2b3c4d5e";
+function claudeProfile(organization: string | null = ORG, expiresAt = Date.now() + 3600_000): AccountConfig {
+  const account = profile("claude");
+  writeClaudeCredentials(account.home, "SECRET-access", expiresAt);
+  if (organization !== null) writeFileSync(join(account.home, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: organization, emailAddress: "SECRET-email" }, projects: {} }));
+  return account;
+}
+async function claimServer(t: { after(fn: () => unknown): void }, respond: (req: http.IncomingMessage, res: http.ServerResponse, body: string) => void) {
+  const seen: { method: string | undefined; url: string | undefined; headers: http.IncomingHttpHeaders; body: string }[] = [];
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", () => { seen.push({ method: req.method, url: req.url, headers: req.headers, body }); respond(req, res, body); });
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  return { origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, seen };
+}
+const json = (status: number, value: unknown) => (_req: http.IncomingMessage, res: http.ServerResponse) => {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(value));
+};
+
+test("Claude claim: one POST to the organization's reset_rate_limits with the CLI's headers, the grant and the request id", async t => {
+  const { origin, seen } = await claimServer(t, json(200, { status: "ok" }));
+  const account = claudeProfile(ORG.toUpperCase());
+  const result = await consumeClaudeLimitReset(account, tempDir(), { ...fakeClaude(), ...fakeVersion(), claudeOrigin: origin }, { idempotencyKey: KEY, resetId: "grant-1" });
+  assert.deepEqual(result, { outcome: "reset", message: "Claude reset the account's usage limits" });
+  assert.equal(seen.length, 1);
+  const [claim] = seen;
+  assert.equal(claim?.method, "POST");
+  assert.equal(claim?.url, `/api/organizations/${ORG}/reset_rate_limits`);
+  assert.deepEqual(JSON.parse(claim!.body), { grant_id: "grant-1", request_id: KEY });
+  assert.equal(claim?.headers.authorization, "Bearer SECRET-access");
+  assert.equal(claim?.headers["user-agent"], "claude-cli/2.1.322 (external, cli)");
+  assert.equal(claim?.headers["content-type"], "application/json");
+  assert.equal(claim?.headers.accept, "application/json");
+  assert.equal(claim?.headers["anthropic-beta"], "oauth-2025-04-20");
+  assert.equal(claim?.headers["anthropic-version"], "2023-06-01");
+  assert.throws(() => readFileSync(join(account.home, "cli-log.jsonl")), "a current token needs no CLI run");
+});
+
+test("Claude claim maps Claude's refusal codes, and failures after sending are unconfirmed rather than errors", async t => {
+  captureLogs();
+  const outcomes: [string, (req: http.IncomingMessage, res: http.ServerResponse) => void, string][] = [
+    ["in-band unconfirmed", json(200, { status: "reset_unconfirmed" }), "unconfirmed"],
+    ["stamp", json(409, { error: { type: "conflict", code: "stamp_indeterminate" } }), "unconfirmed"],
+    ["not next", json(409, { error: { type: "invalid_request_error", code: "not_next_grant", message: "SECRET-body" } }), "not_usable"],
+    ["unknown", json(404, { error: { code: "unknown_grant" } }), "no_credit"],
+    ["no grant", json(400, { code: "no_grant" }), "no_credit"],
+    ["needs limit", json(409, { reason: "needs_limit" }), "nothing_to_reset"],
+    ["blocked", json(409, { error: { code: "blocked_seven_day" } }), "not_usable"],
+    ["experiment", json(403, { error: { code: "other_experiment" } }), "not_usable"],
+    ["already", json(409, { error: { code: "already_redeemed" } }), "already_redeemed"],
+    ["5xx", json(503, { error: { message: "SECRET-body" } }), "unconfirmed"],
+    ["unreadable", (_q, res) => { res.writeHead(200); res.end("SECRET-<html>"); }, "unconfirmed"],
+    ["in-band error", json(200, { error: { message: "SECRET-body" } }), "unconfirmed"],
+    ["dropped", (req) => { req.socket.destroy(); }, "unconfirmed"],
+    ["oversized", (_q, res) => { res.writeHead(200); res.end("x".repeat(300 * 1024)); }, "unconfirmed"],
+    ["hang", () => {}, "unconfirmed"],
+  ];
+  for (const [name, respond, outcome] of outcomes) {
+    const { origin, seen } = await claimServer(t, respond);
+    const result = await consumeClaudeLimitReset(claudeProfile(), tempDir(), { ...fakeClaude(), ...fakeVersion(), claudeOrigin: origin, ...(name === "hang" ? { timeoutMs: 300 } : {}) },
+      { idempotencyKey: KEY, resetId: "grant-1" });
+    assert.equal(result.outcome, outcome, name);
+    assert.doesNotMatch(result.message, /SECRET/, name);
+    assert.equal(seen.length, 1, `${name}: never retried`);
+  }
+  const errors: [string, (req: http.IncomingMessage, res: http.ServerResponse) => void, number, RegExp][] = [
+    ["grant required", json(400, { error: { type: "invalid_request_error", code: "grant_id_required" } }), 502, /grant_id_required/],
+    ["denied", json(401, { error: { type: "authentication_error", message: "SECRET-body" } }), 409, /renew or sign in/],
+    ["not offered", json(404, {}), 502, /does not offer/],
+    ["rate limited", json(429, {}), 429, /rate limited/],
+    ["other 4xx", json(422, { error: { code: "Weird <b>" } }), 502, /HTTP 422\)$/],
+  ];
+  for (const [name, respond, status, message] of errors) {
+    const { origin } = await claimServer(t, respond);
+    await assert.rejects(consumeClaudeLimitReset(claudeProfile(), tempDir(), { ...fakeClaude(), ...fakeVersion(), claudeOrigin: origin }, { idempotencyKey: KEY, resetId: "grant-1" }),
+      (error: unknown) => error instanceof LimitResetUseError && error.status === status && message.test(error.message) && !/SECRET/.test(error.message), name);
+  }
+  const closed = http.createServer();
+  await new Promise<void>(resolve => closed.listen(0, "127.0.0.1", resolve));
+  const port = (closed.address() as AddressInfo).port;
+  await new Promise<void>(resolve => closed.close(() => resolve()));
+  await assert.rejects(consumeClaudeLimitReset(claudeProfile(), tempDir(), { ...fakeClaude(), ...fakeVersion(), claudeOrigin: `http://127.0.0.1:${port}` }, { idempotencyKey: KEY, resetId: "grant-1" }),
+    (error: unknown) => error instanceof LimitResetUseError && error.status === 502 && /no reset was used/.test(error.message), "never connected: certainly not used");
+  await assert.rejects(consumeClaudeLimitReset(claudeProfile(), tempDir(), { ...fakeClaude(), ...fakeVersion(), claudeOrigin: "http://example.com" }, { idempotencyKey: KEY, resetId: "grant-1" }),
+    (error: unknown) => error instanceof LimitResetUseError && /invalid Claude endpoint/.test(error.message), "plain http only to loopback");
+});
+
+test("Claude claim prerequisites: UUID key, organization, CLI version, and a current token renewed only by the official CLI", async t => {
+  const { origin, seen } = await claimServer(t, (req, res) => {
+    if (req.method === "GET") json(200, { cedar_ember: { eligible: true, next_grant_id: "grant-next", grants: [{ id: "grant-a", resets_left: 1, usable_now: true }] } })(req, res);
+    else json(200, {})(req, res);
+  });
+  const options = { ...fakeClaude("renew"), ...fakeVersion(), claudeOrigin: origin };
+  const reject = (account: AccountConfig, status: number, message: RegExp, request: LimitResetRequest = { idempotencyKey: KEY, resetId: "grant-1" }, extra = {}) =>
+    assert.rejects(consumeClaudeLimitReset(account, tempDir(), { ...options, ...extra }, request),
+      (error: unknown) => error instanceof LimitResetUseError && error.status === status && message.test(error.message));
+  await reject(claudeProfile(), 400, /UUID/, { idempotencyKey: "not-a-uuid-key" });
+  await reject(claudeProfile(null), 409, /no organization/);
+  await reject(claudeProfile("SECRET-not-a-uuid"), 409, /no organization/);
+  await reject(claudeProfile(), 409, /CLI version/, undefined, fakeVersion("fail"));
+  assert.equal(seen.length, 0, "nothing sent without every prerequisite");
+
+  // An expired token is renewed by the CLI's usage read first; the claim then carries the renewed token.
+  const expired = claudeProfile(ORG, Date.now() - 1000);
+  assert.equal((await consumeClaudeLimitReset(expired, tempDir(), options, { idempotencyKey: KEY, resetId: "grant-1" })).outcome, "reset");
+  assert.match(seen.at(-1)?.headers.authorization ?? "", /^Bearer renewed-/);
+  // A CLI that cannot renew leaves the token expired; nothing is sent.
+  const stale = claudeProfile(ORG, Date.now() - 1000);
+  const before = seen.length;
+  await reject(stale, 409, /did not renew/, undefined, fakeClaude("ok"));
+  assert.equal(seen.length, before);
+
+  // Without a chosen grant, Claude's next grant is read first and named in the claim.
+  assert.equal((await consumeClaudeLimitReset(claudeProfile(), tempDir(), options, { idempotencyKey: KEY })).outcome, "reset");
+  assert.deepEqual(seen.slice(-2).map(r => [r.method, r.url]), [["GET", "/api/oauth/usage?cedar_ember=1&skip_spend=1"], ["POST", `/api/organizations/${ORG}/reset_rate_limits`]]);
+  assert.equal(JSON.parse(seen.at(-1)!.body).grant_id, "grant-next");
+});
+
+test("Claude claim without a chosen grant and none reported uses nothing", async t => {
+  const { origin, seen } = await claimServer(t, json(200, { cedar_ember: { eligible: true, grants: [] } }));
+  const result = await consumeClaudeLimitReset(claudeProfile(), tempDir(), { ...fakeClaude(), ...fakeVersion(), claudeOrigin: origin }, { idempotencyKey: KEY });
+  assert.equal(result.outcome, "no_credit");
+  assert.deepEqual(seen.map(r => r.method), ["GET"], "no claim without a grant");
 });

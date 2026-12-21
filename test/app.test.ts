@@ -275,6 +275,13 @@ test("web dashboard: exact host and origin, single-use codes, sessions and logou
   assert.deepEqual(store.loadSettings(), { requestCompression: { claude: "gzip" }, limitResets: true });
   assert.deepEqual(await ownerRequest(store, "settings/limit-resets", { enabled: false }), { enabled: false });
   assert.deepEqual(store.loadSettings(), { requestCompression: { claude: "gzip" } });
+  // Claude reset redemption is a separate opt-in, stored only while on.
+  assert.deepEqual(await ownerRequest(store, "settings/claude-limit-reset-redeem"), { enabled: false });
+  await assert.rejects(ownerRequest(store, "settings/claude-limit-reset-redeem", { enabled: 1 }), /true or false/);
+  assert.deepEqual(await ownerRequest(store, "settings/claude-limit-reset-redeem", { enabled: true }), { enabled: true });
+  assert.deepEqual(store.loadSettings(), { requestCompression: { claude: "gzip" }, claudeLimitResetRedeem: true });
+  assert.deepEqual(await ownerRequest(store, "settings/claude-limit-reset-redeem", { enabled: false }), { enabled: false });
+  assert.deepEqual(store.loadSettings(), { requestCompression: { claude: "gzip" } });
   await assert.rejects(ownerRequest(store, "sessions/recent", { range: "1y" }), /invalid range/);
   assert.equal(statSync(join(store.dir, "history.db")).mode & 0o777, 0o600);
   const logout = await httpRequest(origin, "/auth/logout", { method: "POST", headers: { host, cookie, origin, "content-type": "application/json" }, body: "{}" });
@@ -388,6 +395,26 @@ test("the dashboard's quota Refresh is an owner operation", async () => {
     assert.deepEqual(calls, []);
     assert.deepEqual(await hub.call("web", "accounts/refresh-quotas", {}, "owner"), { checking: [] });
     assert.deepEqual(calls, ["accounts/refresh-quotas"]);
+  } finally { hub.close(); metrics.close(); }
+});
+
+test("using a limit reset and its Claude opt-in are owner operations a viewer cannot call", async () => {
+  for (const operation of ["accounts/use-limit-reset", "settings/claude-limit-reset-redeem"]) {
+    assert.ok(UI_OPERATIONS.has(operation), operation);
+    assert.ok(!VIEWER_OPERATIONS.has(operation), operation);
+  }
+  const calls: [string, unknown][] = [];
+  const metrics = new Metrics();
+  const hub = new AppHub({ operation: async (operation: string, body: unknown) => { calls.push([operation, body]); return { enabled: true }; }, quotaChecking: () => [] } as never, metrics, () => "synthetic");
+  try {
+    const body = { id: "work", idempotencyKey: randomUUID(), resetId: "credit-1" };
+    for (const kind of ["web", "desktop"] as const) {
+      await assert.rejects(hub.call(kind, "accounts/use-limit-reset", body, "viewer"), (error: { status?: number }) => error.status === 401, kind);
+      await assert.rejects(hub.call(kind, "settings/claude-limit-reset-redeem", { enabled: true }, "viewer"), (error: { status?: number }) => error.status === 401, kind);
+    }
+    assert.deepEqual(calls, [], "a viewer's call never reaches the owner");
+    await hub.call("web", "accounts/use-limit-reset", body, "owner");
+    assert.deepEqual(calls, [["accounts/use-limit-reset", body]]);
   } finally { hub.close(); metrics.close(); }
 });
 

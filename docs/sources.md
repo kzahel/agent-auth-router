@@ -116,8 +116,9 @@ Quota interfaces used by the prototype:
 ### Limit resets
 
 Both providers grant some accounts free resets of their usage limits. The
-router can report how many an account holds and when they expire. It never
-uses one. The **Show limit resets** setting (`settings/limit-resets`, stored
+router can report how many an account holds and when they expire, and the
+owner can use one (see [Using a reset](#using-a-reset) below). Quota reads
+never use one. The **Show limit resets** setting (`settings/limit-resets`, stored
 as `limitResets` in `settings.json`) is off by default and is read at each
 quota read, so a change applies to the next one. While it is off, resets read
 earlier are left out of the overview. They are kept in memory only.
@@ -125,7 +126,10 @@ earlier are left out of the overview. They are kept in memory only.
 - Codex 0.160.0's app-server schema (`codex app-server generate-json-schema`)
   has `rateLimitResetCredits` in the `account/rateLimits/read` answer:
   `availableCount` and `credits[]` with `status`, `title`, `grantedAt` and
-  `expiresAt` in epoch seconds. Detail rows come unless the request sets
+  `expiresAt` in epoch seconds. Codex 0.177.3's schema also names each
+  credit's required opaque `id`, a `resetType` and the statuses `available`,
+  `redeeming`, `redeemed` and `unknown`; only `available` credits are listed,
+  and the `id` is reported as the row's `id`. Detail rows come unless the request sets
   `excludeResetCreditDetails`, and the backend may list fewer credits than the
   count. The router reads them from the answer it already gets and sends the
   same request as before.
@@ -157,8 +161,82 @@ earlier are left out of the overview. They are kept in memory only.
   is shown as unknown with its reason, not as zero resets. The CLI's
   `get_usage` and other control requests do not carry the grants. (Agent
   SDK `0.3.N` bundles Claude Code `2.1.N`.)
-- Redeeming a reset (Claude `POST /api/organizations/{org}/reset_rate_limits`,
-  Codex `account/rateLimitResetCredit/consume`) is not implemented.
+- Each reported reset row carries the provider's opaque `id` (Codex credit
+  id; Claude grant `id`, or `grant_id`), or null. Ids are kept only when they
+  are 1–160 identifier characters (`A–Z a–z 0–9 . _ : = + @ -`, starting
+  alphanumeric, no `..`). Rows of the same label and expiry merge, keeping
+  the first id, which names an available reset of that row.
+
+#### Using a reset
+
+`accounts/use-limit-reset` (owner and signed-in UI only; never a viewer or an
+integration) asks the provider once to use one reset, then rereads the
+account's quota. It requires **Show limit resets**; a Claude account also
+requires the separate **Use Claude limit resets** setting
+(`settings/claude-limit-reset-redeem`, stored as `claudeLimitResetRedeem`,
+off by default), because Claude's endpoint is undocumented. One use runs at a
+time per account; retired and disabled accounts are refused. No step is
+retried: the caller's `idempotencyKey` makes its own retry of the same
+attempt safe. See [owner management](owner-management.md#limit-resets) for
+the request and answer.
+
+- **Codex (verified schema).** Codex 0.177.3's app-server schema has
+  `account/rateLimitResetCredit/consume` with params
+  `{ idempotencyKey: string, creditId?: string | null }` ("A UUID is
+  recommended; reuse the same value when retrying that attempt"; without
+  `creditId` "the backend selects the next available credit") and the answer
+  `{ outcome }`, one of `reset`, `nothingToReset`, `noCredit` or
+  `alreadyRedeemed` (the same key already completed a reset). The router
+  starts the profile's own `codex app-server` with the isolated helper
+  environment, after the same provider-override check as a quota read and
+  serialized with renewal and sign-in, and sends only `initialize`,
+  `initialized` and the consume call. Outcomes map to `reset`,
+  `nothing_to_reset`, `no_credit` and `already_redeemed`. A JSON-RPC error is
+  a refusal (HTTP 502, or 409 for a rejected credential); a timeout or exit
+  after the call was written is `unconfirmed`. Checked only against a
+  synthetic app-server: no real credit has been consumed.
+- **Claude (inferred, undocumented).** Claude Code 2.1.353 (Agent SDK
+  0.3.353's native binary) is Bun bytecode: its string constants are
+  readable, its code is not, and its string pool shares prefixes and
+  suffixes, so a key's absence from the strings proves nothing. Observed:
+  the path fragment `/reset_rate_limits` next to the CLI's own log lines
+  (`[cedar-ember] no OAuth organization; cannot claim`, `refusing to claim
+  with a malformed grant or request id`, `claim failed`, `unreadable claim
+  response`); other organization routes spelled
+  `/api/organizations/:orgUUID/…`; client state `nextGrantId`,
+  `unsettledClaimGrantId`, `unsettledClaimRequestId` and
+  `unsettledClaimEpoch`; status keys `next_grant_id`, `usable_now`,
+  `resets_left_total`, `cooldown_until`, `use_requires_limit`,
+  `next_available_at` and `in_experiment`; and the refusal names
+  `unknown_grant`, `not_next_grant`, `grant_id_required`,
+  `other_experiment`, `stamp_indeterminate`, `reset_unconfirmed`, `no_grant`,
+  `needs_limit`, `cannot_clear` and `blocked_five_hour` / `_seven_day` /
+  `_opus` / `_sonnet` / `_other`, with UI text such as "can't be used while
+  you're at another limit it doesn't refill". The organization is
+  `oauthAccount.organizationUuid` in `$CLAUDE_CONFIG_DIR/.claude.json`
+  (`~/.claude.json` for the normal profile), the key the binary also names;
+  it is not a credential and is not in the macOS Keychain entry. From these,
+  the router sends `POST /api/organizations/{organizationUuid}/reset_rate_limits`
+  with body `{"grant_id": …, "request_id": …}`, the same headers and
+  User-Agent as the grant read plus `content-type: application/json`. The
+  key names `grant_id` and `request_id` are inferred from `grant_id_required`,
+  `next_grant_id` and the CLI's "grant or request id" check; they were not
+  seen in code and no real claim has been sent. `request_id` is the caller's
+  `idempotencyKey`, which must be a UUID for Claude (the CLI keeps an
+  unsettled claim's request id, presumably to settle it). Without a chosen
+  grant the router reads the grant list first and names `next_grant_id`.
+  The access token must be at least a minute from expiry; otherwise the
+  official CLI's usage read renews it first, and the claim is refused if it
+  did not. One POST: no redirects or retries, a 10-second deadline, a
+  256 KiB bound and no retained body. Mapping (the router's reading of the
+  names, not a contract): 2xx is `reset` unless it names a refusal or cannot
+  be read (`unconfirmed`); `reset_unconfirmed` and `stamp_indeterminate`,
+  5xx, and a timeout or drop after connecting are `unconfirmed`; `no_grant`
+  and `unknown_grant` are `no_credit`; `needs_limit` is `nothing_to_reset`;
+  `not_next_grant`, `other_experiment`, `cannot_clear` and `blocked_*` are
+  `not_usable`; other refusals, 401/403, 404 and 429 are errors. The code is
+  read from `error.code`, `error.reason`, `error.type`, `code`, `reason`,
+  `error`, `status` or `outcome`, whichever names one first.
 
 ## Existing desktop and agent projects
 

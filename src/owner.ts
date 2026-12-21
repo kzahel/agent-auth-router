@@ -21,7 +21,7 @@ import { CredentialCoordinator } from "./coordinator.ts";
 import { credentialReaderFor } from "./credentials.ts";
 import { accountHelper } from "./helpers.ts";
 import type { PoolEvidence } from "./pools.ts";
-import { CLAUDE_FABLE_WEEKLY_BUCKET, type QuotaSnapshot } from "./quotas.ts";
+import { CLAUDE_FABLE_WEEKLY_BUCKET, LIMIT_RESET_ID, LimitResetUseError, type LimitResetOutcome, type LimitResetRequest, type LimitResetUse, type QuotaSnapshot } from "./quotas.ts";
 import { accountEnv, helperEnv, startBounded, type BoundedProcess } from "./process.ts";
 import { ensurePrivateDir, isUsageCeiling, type StateStore, validateAccounts } from "./state.ts";
 import { EXPERIMENTAL_PROVIDERS, isExperimentalProvider, isProvider, type AccountConfig, type GatewayClientRecord } from "./types.ts";
@@ -111,7 +111,8 @@ export function ownerRequest(
         });
       },
     );
-    const timeoutMs = ["accounts/quotas", "accounts/refresh", "accounts/renew", "diagnostics"].includes(operation) ? 45_000 : 20_000;
+    const timeoutMs = operation === "accounts/use-limit-reset" ? 120_000
+      : ["accounts/quotas", "accounts/refresh", "accounts/renew", "diagnostics"].includes(operation) ? 45_000 : 20_000;
     const timer = setTimeout(() => request.destroy(new Error("owner request timed out")), timeoutMs);
     request.once("close", () => clearTimeout(timer));
     request.on("error", reject);
@@ -149,9 +150,23 @@ export interface StaleQuotaOptions {
   staleMs?: number;
 }
 
+/** The answer to `accounts/use-limit-reset`. */
+export interface UseLimitResetResult {
+  accountId: string;
+  provider: "claude" | "codex";
+  outcome: LimitResetOutcome;
+  message: string;
+  /** The account's quota, limit resets included, was read again after the provider answered. */
+  quotaRefreshed: boolean;
+}
+/** Caller-chosen key for one attempt: printable ASCII without spaces, such as a UUID. */
+const IDEMPOTENCY_KEY = /^[!-~]{8,128}$/;
+
 export class OwnerService {
   /** Optional services attached after construction by the runtime. */
   extensions: { metrics?: Metrics; dashboard?: DashboardControl; publicOrigin?: string; readQuotas?: (account: AccountConfig) => Promise<QuotaSnapshot>;
+    /** Uses one granted limit reset with the provider; settings and account state are checked first. */
+    useLimitReset?: (account: AccountConfig, request: LimitResetRequest) => Promise<LimitResetUse>;
     /** Tells live dashboards that quota changed, as each owner-started probe settles. */
     notifyChange?: () => void } = {};
   private readonly token: string;
@@ -175,6 +190,8 @@ export class OwnerService {
   /** When each account's last post-rejection read began, and accounts with one pending. */
   private readonly rejectionProbes = new Map<string, number>();
   private readonly rejectionPending = new Set<string>();
+  /** Accounts with a limit reset being used now: one at a time per account. */
+  private readonly redeeming = new Set<string>();
   /** Set once the router is stopping or restarting: no new probes start. */
   private closing = false;
   private readonly terminals = new Map<string, TerminalLogin>();
@@ -337,6 +354,8 @@ export class OwnerService {
         origin: this.origin,
         activeRequests: this.lifecycle.active(),
         showFableQuota: this.store.loadSettings().showFableQuota !== false,
+        limitResetsEnabled: this.store.loadSettings().limitResets === true,
+        claudeLimitResetRedeem: this.store.loadSettings().claudeLimitResetRedeem === true,
         integrations: this.registry.ownerIntegrations(),
         pairings: this.registry.pendingPairings(),
         ...(this.extensions.publicOrigin ? { publicOrigin: this.extensions.publicOrigin } : {}),
@@ -401,6 +420,16 @@ export class OwnerService {
       }
       return { enabled: this.store.loadSettings().limitResets === true };
     }
+    if (operation === "settings/claude-limit-reset-redeem") {
+      // Off by default: Claude's claim endpoint is undocumented. Using a reset also needs Show limit resets.
+      const { claudeLimitResetRedeem: _previous, ...rest } = this.store.loadSettings();
+      if (body.enabled !== undefined) {
+        if (typeof body.enabled !== "boolean") throw new ControlError(400, "enabled must be true or false");
+        this.store.saveSettings(body.enabled ? { ...rest, claudeLimitResetRedeem: true } : rest);
+      }
+      return { enabled: this.store.loadSettings().claudeLimitResetRedeem === true };
+    }
+    if (operation === "accounts/use-limit-reset") return this.useLimitReset(body);
     if (operation === "settings/show-fable-quota") {
       const { showFableQuota, ...rest } = this.store.loadSettings();
       if (body.enabled !== undefined) {
@@ -886,6 +915,54 @@ export class OwnerService {
     throw new ControlError(404, "unknown owner operation");
   }
   /**
+   * Uses one granted limit reset for an account, then rereads its quota so the
+   * overview and pool admission see the result at once. Owner-only. Refused
+   * unless Show limit resets is on, and for Claude also its own setting; one
+   * use at a time per account; never for a retired or disabled account. The
+   * provider is asked once: a retry is the caller's, with the same key.
+   */
+  private async useLimitReset(body: Record<string, unknown>): Promise<UseLimitResetResult> {
+    if (typeof body.id !== "string" || !body.id) throw new ControlError(400, "id must name an account");
+    if (typeof body.idempotencyKey !== "string" || !IDEMPOTENCY_KEY.test(body.idempotencyKey))
+      throw new ControlError(400, "idempotencyKey must be 8 to 128 printable characters without spaces, such as a UUID");
+    const resetId = body.resetId ?? undefined;
+    if (resetId !== undefined && (typeof resetId !== "string" || !LIMIT_RESET_ID.test(resetId) || resetId.includes("..")))
+      throw new ControlError(400, "resetId must be a reset id the overview reported");
+    const account = this.account(body);
+    if (account.provider !== "claude" && account.provider !== "codex") throw new ControlError(400, "limit resets apply only to Claude and Codex accounts");
+    const settings = this.store.loadSettings();
+    if (settings.limitResets !== true) throw new ControlError(403, "Enable Show limit resets in Settings first");
+    if (account.provider === "claude" && settings.claudeLimitResetRedeem !== true) throw new ControlError(403, "Enable Claude limit-reset redemption in Settings first");
+    if (account.retired) throw new ControlError(409, "account retired; enroll a new identity instead");
+    if (account.enabled === false) throw new ControlError(409, "account disabled; enable it before using a reset");
+    if (this.closing) throw new ControlError(409, "router is stopping");
+    const use = this.extensions.useLimitReset ?? (() => { throw new ControlError(409, "limit-reset use unavailable"); })();
+    if (this.redeeming.has(account.id)) throw new ControlError(409, "a limit reset is already being used for this account");
+    this.redeeming.add(account.id);
+    try {
+      let result: LimitResetUse;
+      try {
+        result = await use(account, { ...(resetId ? { resetId } : {}), idempotencyKey: body.idempotencyKey });
+      } catch (error) {
+        if (error instanceof LimitResetUseError) throw new ControlError(error.status, error.message);
+        if (error instanceof ControlError) throw error;
+        throw new ControlError(502, "limit-reset use failed");
+      }
+      const started = Date.now();
+      let read = false, quotaRefreshed = false;
+      try {
+        // Not answered by a read that began before the provider acted, nor by a recent one.
+        const observation = await this.evidence.refreshQuota(account.id, { afterRejection: true, onRead: () => { read = true; },
+          allowed: () => !this.closing && this.enabled(account.id) });
+        quotaRefreshed = read && !!observation.quota && Date.parse(observation.quota.observedAt) >= started;
+      } catch { /* The provider's answer stands; the quota is read again on demand. */ }
+      this.extensions.notifyChange?.();
+      return { accountId: account.id, provider: account.provider, outcome: result.outcome, message: result.message, quotaRefreshed };
+    } finally {
+      this.redeeming.delete(account.id);
+    }
+  }
+  /**
    * Dashboard demand: quota-only probes of enabled accounts whose quota is
    * unknown, was last observed or attempted `staleMs` ago (never less than
    * MANUAL_QUOTA_STALE_MS), or has a window
@@ -987,9 +1064,9 @@ export class OwnerService {
     return !!this.lifecycle.active() || !!this.lifecycle.busy?.(excludingCaller) || this.credentialWork() ||
       this.checking.size > 0 || this.displayQueue.size > 0;
   }
-  /** Renewals, profile probes, sign-ins and terminal logins: work an immediate restart must not cut off. */
+  /** Limit-reset uses, renewals, profile probes, sign-ins and terminal logins: work an immediate restart must not cut off. */
   private credentialWork(): boolean {
-    return [...this.coordinators.values()].some((c) => c.authenticationBusy()) ||
+    return this.redeeming.size > 0 || [...this.coordinators.values()].some((c) => c.authenticationBusy()) ||
       [...this.logins.values()].some((l) => l.status === "running") ||
       [...this.terminals.values()].some(t => t.busy());
   }

@@ -18,7 +18,7 @@ import { clientAddress } from "./public.ts";
 import { accountHelper } from "./helpers.ts";
 import { ADAPTERS, bindingTransport, parseUpstreamOrigin } from "./providers.ts";
 import { readAntigravityCatalog, type AntigravityProbeOptions } from "./antigravity-cli.ts";
-import { fetchAccountQuotas, readAccountQuotas, remainingCapacityUnits, type QuotaReadOptions, type QuotaSnapshot } from "./quotas.ts";
+import { fetchAccountQuotas, readAccountQuotas, remainingCapacityUnits, useAccountLimitReset, type QuotaReadOptions, type QuotaSnapshot } from "./quotas.ts";
 import { PoolEvidence, burnWithCeiling, eligibility, withCeiling, windowScope, QUOTA_FRESH_MS, POOL_POLICIES, POLICY_LIST, isPoolPolicy, isSessionSize, policyVersion, rankCandidates, selectionEvidence, selectionReason, type CreditPolicy, type Observation, type SelectionEvidence, type SelectionOptions, type SessionSize, type Pool, type PoolPolicy } from "./pools.ts";
 import { CredentialUnavailable, LOGIN_IN_PROGRESS, ProviderTurnedOff, type CredentialCoordinator } from "./coordinator.ts";
 import type { StateStore } from "./state.ts";
@@ -1082,6 +1082,7 @@ export async function startControl(store: StateStore, origin: string, coordinato
         stop: lifecycle.stop, ...(lifecycle.restart ? { restart: lifecycle.restart } : {}) });
     owner.extensions.metrics = metrics;
     owner.extensions.readQuotas = readQuotas;
+    owner.extensions.useLimitReset = (account, request) => useAccountLimitReset(account, store.workDir, readOptions(account.id), request);
     const liveHub = hub = new AppHub(owner, metrics, () => registry.routerId);
     const liveDashboard = dashboardTelemetry = new DashboardTelemetryHub({ store, registry, evidence, metrics, owner });
     liveHub.onNotifyChange = () => liveDashboard.notifyChange();

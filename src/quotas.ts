@@ -7,7 +7,7 @@ import { join } from "node:path";
 import type { CliModel } from "./contract.ts";
 import { AntigravityProbeError, readAntigravityCliUsage, type AntigravityProbeOptions } from "./antigravity-cli.ts";
 import { CredentialUnavailable, type CredentialCoordinator } from "./coordinator.ts";
-import { credentialReaderFor } from "./credentials.ts";
+import { credentialReaderFor, readClaudeOrganization } from "./credentials.ts";
 import { directProviderProblem, probeClaudeCli, type HelperContext } from "./helpers.ts";
 import { log, redact, sanitize } from "./log.ts";
 import { providerExecutable } from "./platform.ts";
@@ -76,6 +76,12 @@ export function normalizeCodexCredits(row: Record<string, unknown> | undefined):
 
 /** One kind of granted usage-limit reset, as the provider describes it. */
 export interface LimitReset {
+  /**
+   * The provider's opaque id for this reset (a Codex credit id or a Claude
+   * grant id), passed back to use it; null when the provider gave none.
+   * Merged rows keep the first id, which names an available reset of the row.
+   */
+  id?: string | null;
   /** Provider display text, such as "Full reset"; null when absent. */
   label: string | null;
   /** Resets of this kind still unused. */
@@ -89,8 +95,8 @@ export interface LimitReset {
 }
 
 /**
- * Usage-limit resets an account holds. Read only, never redeemed: the router
- * reports them and leaves using one to the owner. Claude's source is an
+ * Usage-limit resets an account holds. Quota reads only report them; using one
+ * is a separate owner operation (`useAccountLimitReset`). Claude's source is an
  * undocumented endpoint, so a failed read is recorded here and never fails
  * the quota read it accompanies.
  */
@@ -324,7 +330,20 @@ const count = (value: unknown): number | null =>
 const label = (value: unknown): string | null =>
   typeof value === "string" && /^[^\x00-\x1f\x7f]{1,160}$/.test(value.trim()) ? value.trim() : null;
 
-/** Resets of the same label and expiry form one row, so a list of single credits reads as counts. */
+/**
+ * A provider reset id the router passes back unchanged: printable identifier
+ * characters only, so it is safe in a JSON body, a log line or a URL, and
+ * never a path. Codex credit ids and Claude grant ids are opaque.
+ */
+export const LIMIT_RESET_ID = /^[A-Za-z0-9][A-Za-z0-9._:=+@-]{0,159}$/;
+export const limitResetId = (value: unknown): string | null =>
+  typeof value === "string" && LIMIT_RESET_ID.test(value) && !value.includes("..") ? value : null;
+
+/**
+ * Resets of the same label and expiry form one row, so a list of single
+ * credits reads as counts. A merged row keeps its first id: every reset it
+ * counts is available, so that id names one the owner can use.
+ */
 function limitResets(observedAt: string, rows: LimitReset[], available: number | null): LimitResets {
   const merged: LimitReset[] = [];
   for (const row of rows) {
@@ -333,6 +352,7 @@ function limitResets(observedAt: string, rows: LimitReset[], available: number |
     else {
       same.available += row.available;
       same.total = same.total !== null && row.total !== null ? same.total + row.total : null;
+      same.id ??= row.id ?? null;
     }
   }
   // Soonest expiry first; resets without one last.
@@ -356,7 +376,7 @@ export function normalizeCodexLimitResets(value: unknown, observedAt = new Date(
     const credit = object(item);
     if (!credit || (credit.status !== undefined && credit.status !== "available")) return [];
     const expires = credit.expiresAt === null ? null : iso(credit.expiresAt, true);
-    return [{ label: label(credit.title), available: 1, total: null, expiresAt: expires, usableNow: null }];
+    return [{ id: limitResetId(credit.id), label: label(credit.title), available: 1, total: null, expiresAt: expires, usableNow: null }];
   });
   return limitResets(observedAt, rows, count(summary.availableCount));
 }
@@ -366,6 +386,9 @@ export function normalizeCodexLimitResets(value: unknown, observedAt = new Date(
  * Claude Code 2.1.322 reads it: grants with a label, resets left and total,
  * an `ends_at` expiry and whether one is usable now. Undocumented and
  * experiment-named, so every field is optional and anything else is ignored.
+ * A grant's `id` (or `grant_id`) becomes the row's id. Claude Code 2.1.353
+ * also keeps the block's `next_grant_id`, the grant a claim must name; when
+ * no grant carries its own id and one row remains, that row gets it.
  */
 export function normalizeClaudeLimitResets(value: unknown, observedAt = new Date().toISOString()): LimitResets {
   const status = object(object(value)?.cedar_ember);
@@ -381,9 +404,19 @@ export function normalizeClaudeLimitResets(value: unknown, observedAt = new Date
     const left = count(grant?.resets_left);
     if (!grant || !left) return [];
     const usable = typeof grant.usable_now === "boolean" ? grant.usable_now && grant.paused !== true : null;
-    return [{ label: label(grant.label), available: left, total: count(grant.resets_total), expiresAt: iso(grant.ends_at), usableNow: usable }];
+    return [{ id: limitResetId(grant.id) ?? limitResetId(grant.grant_id), label: label(grant.label), available: left,
+      total: count(grant.resets_total), expiresAt: iso(grant.ends_at), usableNow: usable }];
   });
-  return limitResets(observedAt, rows, null);
+  const resets = limitResets(observedAt, rows, null);
+  const next = claudeNextGrantId(value);
+  const only = resets.resets.length === 1 ? resets.resets[0] : undefined;
+  if (next && only && only.id === null) only.id = next;
+  return resets;
+}
+
+/** The grant Claude says a claim must name next (`cedar_ember.next_grant_id`), when it says. */
+export function claudeNextGrantId(value: unknown): string | null {
+  return limitResetId(object(object(value)?.cedar_ember)?.next_grant_id);
 }
 
 const LIMIT_RESET_PATH = "/api/oauth/usage?cedar_ember=1&skip_spend=1";
@@ -435,10 +468,15 @@ async function claudeUserAgent(options: QuotaReadOptions): Promise<string | null
   return version ? `claude-cli/${version} (external, cli)` : null;
 }
 
+/** Headers Claude Code sends on its OAuth API calls, with the interactive CLI's User-Agent. */
+const claudeHeaders = (accessToken: string, userAgent: string): http.OutgoingHttpHeaders => ({
+  authorization: `Bearer ${accessToken}`, accept: "application/json", "user-agent": userAgent,
+  "anthropic-beta": "oauth-2025-04-20", "anthropic-version": "2023-06-01" });
+
 /**
  * Claude's granted limit resets, read with the profile's current access token
- * after the CLI's usage read has renewed it. The router never renews or
- * redeems here. Every failure becomes `error`; nothing is retried.
+ * after the CLI's usage read has renewed it. The router never renews here.
+ * Every failure becomes `error`; nothing is retried.
  */
 async function claudeLimitResets(account: AccountConfig, options: QuotaReadOptions): Promise<LimitResets> {
   const observedAt = () => new Date().toISOString();
@@ -447,9 +485,8 @@ async function claudeLimitResets(account: AccountConfig, options: QuotaReadOptio
     if (credential.status !== "ok") return resetsUnknown(observedAt(), "no usable Claude access token for the limit-reset read");
     const userAgent = await claudeUserAgent(options);
     if (!userAgent) return resetsUnknown(observedAt(), "could not read the installed Claude CLI version");
-    const response = await getJson(options.claudeOrigin ?? "https://api.anthropic.com", LIMIT_RESET_PATH, {
-      authorization: `Bearer ${credential.credential.accessToken}`, accept: "application/json", "user-agent": userAgent,
-      "anthropic-beta": "oauth-2025-04-20", "anthropic-version": "2023-06-01" }, Math.min(options.timeoutMs ?? 10_000, 10_000));
+    const response = await getJson(options.claudeOrigin ?? "https://api.anthropic.com", LIMIT_RESET_PATH,
+      claudeHeaders(credential.credential.accessToken, userAgent), Math.min(options.timeoutMs ?? 10_000, 10_000));
     return "error" in response ? resetsUnknown(observedAt(), response.error) : normalizeClaudeLimitResets(response.value, observedAt());
   } catch {
     return resetsUnknown(observedAt(), "limit-reset read failed");
@@ -457,49 +494,75 @@ async function claudeLimitResets(account: AccountConfig, options: QuotaReadOptio
 }
 
 /** One bounded GET: no redirects, retries or retained error bodies. */
-function getJson(origin: string, path: string, headers: http.OutgoingHttpHeaders, timeoutMs: number): Promise<ReadResponse> {
+async function getJson(origin: string, path: string, headers: http.OutgoingHttpHeaders, timeoutMs: number): Promise<ReadResponse> {
+  const result = await boundedRequest(origin, path, "GET", headers, undefined, timeoutMs);
+  if ("failure" in result) {
+    return { error: result.failure === "endpoint" ? "invalid limit-reset endpoint"
+      : result.failure === "oversized" ? "limit-reset response exceeded size bound"
+      : result.failure === "interrupted" ? "limit-reset response interrupted"
+      : result.failure === "timeout" ? "limit-reset read timed out" : "limit-reset read failed" };
+  }
+  const code = result.status;
+  if (code !== 200) {
+    return { error: code === 401 || code === 403 ? "limit-reset read denied"
+      : code === 404 ? "limit-reset read not offered by the provider"
+      : code === 429 ? "limit-reset read rate limited" : `limit-reset read returned HTTP ${code}` };
+  }
+  return result.json === undefined ? { error: "limit-reset response is not valid JSON" } : { value: result.json };
+}
+
+type BoundedResponse =
+  | { status: number; json: unknown }
+  /** `connected` means the request may have reached the provider. */
+  | { failure: "endpoint" | "network" | "timeout" | "interrupted" | "oversized"; connected: boolean };
+
+/**
+ * One bounded HTTP exchange with a provider origin: https, or plain http only
+ * to loopback (tests). No redirects (none are followed), retries, pooled
+ * sockets or retained raw bodies; the body is parsed as JSON within
+ * MAX_BYTES, and `json` is undefined when it is not JSON.
+ */
+function boundedRequest(origin: string, path: string, method: "GET" | "POST", headers: http.OutgoingHttpHeaders, body: string | undefined, timeoutMs: number): Promise<BoundedResponse> {
   let url: URL;
   try {
     const base = new URL(origin);
     if (base.username || base.password || base.pathname !== "/" || base.search || base.hash ||
       !(base.protocol === "https:" || (base.protocol === "http:" && ["127.0.0.1", "[::1]", "localhost"].includes(base.hostname)))) {
-      return Promise.resolve({ error: "invalid limit-reset endpoint" });
+      return Promise.resolve({ failure: "endpoint", connected: false });
     }
     url = new URL(path, base);
-  } catch { return Promise.resolve({ error: "invalid limit-reset endpoint" }); }
+    if (url.origin !== base.origin) return Promise.resolve({ failure: "endpoint", connected: false });
+  } catch { return Promise.resolve({ failure: "endpoint", connected: false }); }
   return new Promise((resolve) => {
-    let settled = false;
-    const finish = (result: ReadResponse) => {
+    let settled = false, connected = false;
+    const finish = (result: BoundedResponse) => {
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
       request.destroy();
       resolve(result);
     };
-    const request = (url.protocol === "https:" ? https : http).request(url, { method: "GET", headers }, (response) => {
-      const code = response.statusCode ?? 0;
-      if (code !== 200) {
-        finish({ error: code === 401 || code === 403 ? "limit-reset read denied"
-          : code === 404 ? "limit-reset read not offered by the provider"
-          : code === 429 ? "limit-reset read rate limited" : `limit-reset read returned HTTP ${code}` });
-        return;
-      }
+    const request = (url.protocol === "https:" ? https : http).request(url, { method, agent: false,
+      headers: body === undefined ? headers : { ...headers, "content-length": Buffer.byteLength(body) } }, (response) => {
+      const status = response.statusCode ?? 0;
       const chunks: Buffer[] = [];
       let bytes = 0;
       response.on("data", (chunk: Buffer) => {
         bytes += chunk.length;
-        if (bytes > MAX_BYTES) finish({ error: "limit-reset response exceeded size bound" });
+        if (bytes > MAX_BYTES) finish({ failure: "oversized", connected: true });
         else chunks.push(chunk);
       });
-      response.on("error", () => finish({ error: "limit-reset response interrupted" }));
+      response.on("error", () => finish({ failure: "interrupted", connected: true }));
       response.on("end", () => {
-        try { finish({ value: JSON.parse(Buffer.concat(chunks).toString("utf8")) }); }
-        catch { finish({ error: "limit-reset response is not valid JSON" }); }
+        let json: unknown;
+        try { json = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { json = undefined; }
+        finish({ status, json });
       });
     });
-    const deadline = setTimeout(() => finish({ error: "limit-reset read timed out" }), timeoutMs);
-    request.on("error", () => finish({ error: "limit-reset read failed" }));
-    request.end();
+    request.on("socket", socket => socket.once("connect", () => { connected = true; }));
+    const deadline = setTimeout(() => finish({ failure: "timeout", connected }), timeoutMs);
+    request.on("error", () => finish({ failure: "network", connected }));
+    request.end(body);
   });
 }
 
@@ -516,9 +579,37 @@ function isCodexUnauthorized(rpcError: unknown, stderr: string): boolean {
   return /(?:(?:status|http|auth\s+error)\s*[:=]?\s*401\b|\b401\s+unauthorized\b|\btoken_expired\b|\binvalid_token\b|authentication token has expired)/i.test(parts.join("\n"));
 }
 
-async function codexUsage(account: AccountConfig, workDir: string, options: QuotaReadOptions, signal?: AbortSignal): Promise<ReadResponse> {
+/** One app-server request after `initialize`, and how far it got. */
+interface CodexCall {
+  method: string;
+  params: unknown;
+  /** Error text names it: "quota read" gives "app-server quota read timed out". */
+  noun: string;
+  /** "quota process" gives "app-server quota process failed (exit 1)". */
+  processNoun: string;
+  logEvent: string;
+}
+/**
+ * `sent`: the call was written to the app-server; `answered`: it replied to
+ * it. `reply` keeps a successful reply when the process then failed, for a
+ * call whose effect cannot be undone.
+ */
+type CodexRpcResult = ReadResponse & { sent?: boolean; answered?: boolean; reply?: unknown };
+
+function codexUsage(account: AccountConfig, workDir: string, options: QuotaReadOptions, signal?: AbortSignal): Promise<ReadResponse> {
+  // No account/read refreshToken request, no model session, no inference.
+  return codexRpc(account, workDir, options, { method: "account/rateLimits/read", params: {}, noun: "quota read",
+    processNoun: "quota process", logEvent: "quota.codex_read_failed" }, signal);
+}
+
+/**
+ * Starts the profile's `codex app-server` with its isolated environment,
+ * initializes it and makes one call, within a timeout and an output bound.
+ * Server-initiated requests are refused; nothing else is sent.
+ */
+async function codexRpc(account: AccountConfig, workDir: string, options: QuotaReadOptions, call: CodexCall, signal?: AbortSignal): Promise<CodexRpcResult> {
   if (await directProviderProblem({ account, workDir })) return { error: "profile overrides the provider endpoint" };
-  if (signal?.aborted) return { error: "app-server quota read cancelled" };
+  if (signal?.aborted) return { error: `app-server ${call.noun} cancelled` };
   const proc = startBounded({ command: options.codexCommand ?? "codex", args: options.codexArgs ?? ["app-server"],
     env: helperEnv("codex", account.home, options.env), cwd: workDir,
     timeoutMs: options.timeoutMs ?? 15_000, maxStderrBytes: 2048, killGraceMs: 100 });
@@ -561,42 +652,46 @@ async function codexUsage(account: AccountConfig, workDir: string, options: Quot
     proc.done.then(() => resolve(undefined));
     send({ id, method, params });
   });
-  let response: ReadResponse = { error: "app-server quota read failed" };
+  let response: ReadResponse = { error: `app-server ${call.noun} failed` };
   let rpcError: unknown;
+  let sent = false, answered = false;
   const initialized = await request(1, "initialize", { clientInfo: { name: "agent-auth-router", version: "0.0.0" } });
   if (initialized && !initialized.error) {
     send({ method: "initialized" });
-    // No account/read refreshToken request, no model session, no inference.
-    const read = await request(2, "account/rateLimits/read", {});
-    if (read && !read.error) response = { value: read.result };
-    else if (read?.error) rpcError = read.error;
+    sent = !!child.stdin?.writable;
+    const reply = await request(2, call.method, call.params);
+    answered = !!reply;
+    if (reply && !reply.error) response = { value: reply.result };
+    else if (reply?.error) rpcError = reply.error;
   } else if (initialized?.error) {
     rpcError = initialized.error;
   }
   child.stdin?.end();
-  // A complete read is kept when only our own shutdown grace stopped the
+  // A complete answer is kept when only our own shutdown grace stopped the
   // process: a fresh profile can take longer than this to exit.
   let shutdownKilled = false;
   const grace = setTimeout(() => { shutdownKilled = true; proc.terminate(); }, 1000);
   const exit = await proc.done;
   clearTimeout(grace);
   signal?.removeEventListener("abort", stop);
-  const failed = (error: string, unauthorized = false): ReadResponse => {
-    log("quota.codex_read_failed", { account: account.id, error, code: exit.code, signal: exit.signal,
+  const progress = { ...(sent ? { sent } : {}), ...(answered ? { answered } : {}),
+    ...("value" in response ? { reply: response.value } : {}) };
+  const failed = (error: string, unauthorized = false): CodexRpcResult => {
+    log(call.logEvent, { account: account.id, error, code: exit.code, signal: exit.signal,
       stderr: exit.stderrTail ? redact(exit.stderrTail).slice(-280) : undefined });
-    return { error, ...(unauthorized ? { unauthorized: true } : {}) };
+    return { error, ...(unauthorized ? { unauthorized: true } : {}), ...progress };
   };
-  if (signal?.aborted) return failed("app-server quota read cancelled");
+  if (signal?.aborted) return failed(`app-server ${call.noun} cancelled`);
   if (protocolError) return failed(protocolError);
-  if (exit.timedOut) return failed("app-server quota read timed out");
-  if ("value" in response && (exit.code === 0 || shutdownKilled)) return response;
+  if (exit.timedOut) return failed(`app-server ${call.noun} timed out`);
+  if ("value" in response && (exit.code === 0 || shutdownKilled)) return { ...response, ...(sent ? { sent } : {}), ...(answered ? { answered } : {}) };
   const unauthorized = isCodexUnauthorized(rpcError, exit.stderrTail);
   if (exit.code === 0 && "error" in response) return failed(response.error, unauthorized);
   // A crashed app-server is diagnosed from its last stderr line, shown to
   // owners and integrations, so it is scrubbed of secrets and paths.
   const how = exit.signal ? `killed by ${exit.signal}` : `exit ${exit.code}`;
   const excerpt = stderrExcerpt(exit.stderrTail);
-  return failed(`app-server quota process failed (${how})${excerpt ? `: ${excerpt}` : ""}`, unauthorized);
+  return failed(`app-server ${call.processNoun} failed (${how})${excerpt ? `: ${excerpt}` : ""}`, unauthorized);
 }
 
 /** The last non-empty stderr line, without secrets, paths or long text. */
@@ -738,4 +833,181 @@ export async function readAccountQuotas(account: AccountConfig, workDir: string,
     // Process/network/credential errors may contain private data. No raw errors.
     return read(unavailable("quota read failed"));
   }
+}
+
+/** What using a reset did, in the owner's terms. See docs/sources.md#limit-resets. */
+export type LimitResetOutcome = "reset" | "nothing_to_reset" | "no_credit" | "already_redeemed" | "not_usable" | "unconfirmed";
+export interface LimitResetUse {
+  outcome: LimitResetOutcome;
+  /** Fixed router text for the owner; never provider text. */
+  message: string;
+}
+export interface LimitResetRequest {
+  /** The provider's id for the reset to use; absent lets the provider choose (Codex) or uses Claude's next grant. */
+  resetId?: string;
+  /** Caller-chosen; the same key retries one attempt without using a second reset. */
+  idempotencyKey: string;
+}
+/** Using a reset was refused before the provider could act, or the provider refused the request itself. */
+export class LimitResetUseError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const UNCONFIRMED_HINT = "check the quota before trying again; a retry with the same request is not a second use";
+
+/** Uses one granted usage-limit reset. The owner's settings are checked by the caller. */
+export function useAccountLimitReset(account: AccountConfig, workDir: string, options: QuotaReadOptions, request: LimitResetRequest): Promise<LimitResetUse> {
+  if (account.provider === "codex") return consumeCodexLimitReset(account, workDir, options, request);
+  if (account.provider === "claude") return consumeClaudeLimitReset(account, workDir, options, request);
+  return Promise.reject(new LimitResetUseError(400, "limit resets apply only to Claude and Codex accounts"));
+}
+
+const CODEX_OUTCOMES: Record<string, LimitResetUse> = {
+  reset: { outcome: "reset", message: "Codex reset the account's usage limits" },
+  nothingToReset: { outcome: "nothing_to_reset", message: "No Codex limit is eligible for a reset now; none was used" },
+  noCredit: { outcome: "no_credit", message: "The Codex account has no reset available" },
+  alreadyRedeemed: { outcome: "already_redeemed", message: "This request already used a Codex reset" },
+};
+
+/**
+ * Codex app-server `account/rateLimitResetCredit/consume` (Codex 0.177.3
+ * schema): `{ idempotencyKey, creditId? }` answered by `{ outcome }`. Without
+ * `creditId` the backend picks the next available credit. Run like a quota
+ * read: the profile's own app-server, serialized with renewal and sign-in.
+ * No retry: the same idempotency key retries safely, but only on request.
+ */
+export async function consumeCodexLimitReset(account: AccountConfig, workDir: string, options: QuotaReadOptions, request: LimitResetRequest): Promise<LimitResetUse> {
+  const call: CodexCall = { method: "account/rateLimitResetCredit/consume",
+    params: { idempotencyKey: request.idempotencyKey, ...(request.resetId ? { creditId: request.resetId } : {}) },
+    noun: "limit-reset use", processNoun: "process", logEvent: "quota.codex_reset_failed" };
+  let response: CodexRpcResult;
+  try {
+    const coordinator = options.coordinator;
+    response = coordinator
+      ? await coordinator.withProfileProbe((context, signal) => {
+        context.beforeSpawn?.();
+        const env = options.env ?? context.env;
+        return codexRpc(account, context.workDir, { ...options, ...(env ? { env } : {}) }, call, signal);
+      })
+      : await codexRpc(account, workDir, options, call);
+  } catch (error) {
+    if (error instanceof CredentialUnavailable) throw new LimitResetUseError(409, error.message);
+    throw new LimitResetUseError(502, "Codex reset failed before it was sent");
+  }
+  const reply = "value" in response ? response.value : response.reply;
+  if (reply !== undefined) {
+    const outcome = object(reply)?.outcome;
+    return (typeof outcome === "string" && Object.hasOwn(CODEX_OUTCOMES, outcome) ? CODEX_OUTCOMES[outcome] : undefined)
+      ?? { outcome: "unconfirmed", message: `Codex gave an unrecognized answer; ${UNCONFIRMED_HINT}` };
+  }
+  if (!("error" in response)) return { outcome: "unconfirmed", message: `Codex gave no answer; ${UNCONFIRMED_HINT}` };
+  const error = response.error;
+  if (response.unauthorized) throw new LimitResetUseError(409, "Codex refused the account credential; renew or sign in again, then retry");
+  if (response.answered) throw new LimitResetUseError(502, "Codex refused the reset request");
+  // Fixed text only: the app-server's own output stays in the log.
+  if (response.sent) return { outcome: "unconfirmed", message: `Codex did not confirm the reset (${/timed out/.test(error) ? "timed out" : "the app-server stopped"}); ${UNCONFIRMED_HINT}` };
+  throw new LimitResetUseError(error === "profile overrides the provider endpoint" ? 409 : 502, `Codex reset not sent: ${error}`);
+}
+
+/**
+ * Claim refusals Claude Code 2.1.353 knows by name (string constants in the
+ * binary; the code that maps them is compiled, so the outcomes below are the
+ * router's reading of the names and the CLI's own messages, not a contract).
+ */
+const CLAUDE_CODES: Record<string, LimitResetUse> = {
+  reset_unconfirmed: { outcome: "unconfirmed", message: `Claude did not confirm the reset; ${UNCONFIRMED_HINT}` },
+  stamp_indeterminate: { outcome: "unconfirmed", message: `Claude could not tell whether the reset applied; ${UNCONFIRMED_HINT}` },
+  no_grant: { outcome: "no_credit", message: "The Claude account has no reset available" },
+  unknown_grant: { outcome: "no_credit", message: "Claude does not know that reset; refresh the quota and try again" },
+  not_next_grant: { outcome: "not_usable", message: "Claude uses its resets in order and this is not the next one; refresh the quota and try again" },
+  other_experiment: { outcome: "not_usable", message: "This reset belongs to a Claude offer this account cannot use here" },
+  needs_limit: { outcome: "nothing_to_reset", message: "This reset is usable only once a limit it refills is reached; none was used" },
+  cannot_clear: { outcome: "not_usable", message: "This reset cannot clear the account's current limit" },
+  blocked_five_hour: { outcome: "not_usable", message: "This reset can't be used while the 5-hour limit, which it does not refill, is reached" },
+  blocked_seven_day: { outcome: "not_usable", message: "This reset can't be used while the weekly limit, which it does not refill, is reached" },
+  blocked_opus: { outcome: "not_usable", message: "This reset can't be used while the Opus limit, which it does not refill, is reached" },
+  blocked_sonnet: { outcome: "not_usable", message: "This reset can't be used while the Sonnet limit, which it does not refill, is reached" },
+  blocked_other: { outcome: "not_usable", message: "This reset can't be used while another limit, which it does not refill, is reached" },
+  already_redeemed: { outcome: "already_redeemed", message: "This request already used a Claude reset" },
+  already_claimed: { outcome: "already_redeemed", message: "This request already used a Claude reset" },
+};
+
+/** A refusal code in a Claude response: `error.code`, `error.type`, `code`, `reason` or `error`. */
+function claudeCode(value: unknown): string | undefined {
+  const body = object(value), error = object(body?.error);
+  for (const candidate of [error?.code, error?.reason, error?.type, body?.code, body?.reason, body?.error, body?.status, body?.outcome]) {
+    const code = metaToken(candidate);
+    if (code && code !== "error" && code !== "invalid_request_error") return code;
+  }
+  return undefined;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** Within this long of expiry the access token is renewed by the official CLI before the claim. */
+const CLAIM_TOKEN_MARGIN_MS = 60_000;
+
+/**
+ * Claude `POST /api/organizations/{organizationUuid}/reset_rate_limits`, as
+ * Claude Code 2.1.353 claims a `cedar_ember` grant. Undocumented and
+ * experiment-named; see docs/sources.md#limit-resets for what was observed
+ * and what is inferred. The body is `{ grant_id, request_id }`: the grant to
+ * use (Claude's `next_grant_id` when none is named) and the caller's UUID,
+ * which the CLI keeps to settle an unconfirmed claim. The access token must
+ * be current; an expiring one is first renewed by the official CLI's usage
+ * read. One bounded POST: no redirects, retries or retained bodies.
+ */
+export async function consumeClaudeLimitReset(account: AccountConfig, workDir: string, options: QuotaReadOptions, request: LimitResetRequest): Promise<LimitResetUse> {
+  if (!UUID.test(request.idempotencyKey)) throw new LimitResetUseError(400, "Claude needs a UUID as the request's idempotency key");
+  const organization = await readClaudeOrganization(account);
+  if (!organization) throw new LimitResetUseError(409, "The Claude profile names no organization; open Claude Code in this profile once, then retry");
+  const read = credentialReaderFor("claude", account.home, account.credentialStore);
+  let credential = await read();
+  if (credential.status === "ok" && (credential.credential.expiresAt ?? 0) <= Date.now() + CLAIM_TOKEN_MARGIN_MS) {
+    // The official CLI renews an expiring token before it reads usage; the router never refreshes it.
+    const helper = account.helper?.kind === "claude-cli" ? account.helper : undefined;
+    await probeClaudeCli({ account, workDir, ...(options.env ? { env: options.env } : {}) }, {
+      command: options.claudeCommand ?? helper?.command, args: options.claudeArgs ?? helper?.args, timeoutMs: options.timeoutMs ?? 30_000 });
+    credential = await read();
+  }
+  if (credential.status !== "ok") throw new LimitResetUseError(409, "Sign in to this Claude profile before using a reset");
+  if ((credential.credential.expiresAt ?? 0) <= Date.now()) throw new LimitResetUseError(409, "The Claude access token expired and the CLI did not renew it; renew the account, then retry");
+  const userAgent = await claudeUserAgent(options);
+  if (!userAgent) throw new LimitResetUseError(409, "Could not read the installed Claude CLI version, which Claude requires");
+  const origin = options.claudeOrigin ?? "https://api.anthropic.com";
+  const headers = claudeHeaders(credential.credential.accessToken, userAgent);
+  const timeoutMs = Math.min(options.timeoutMs ?? 10_000, 10_000);
+  let grant = request.resetId;
+  if (!grant) {
+    const status = await getJson(origin, LIMIT_RESET_PATH, headers, timeoutMs);
+    if ("error" in status) throw new LimitResetUseError(502, `Could not read Claude's next reset: ${status.error}`);
+    grant = claudeNextGrantId(status.value) ?? normalizeClaudeLimitResets(status.value).resets.find(r => r.id && r.usableNow !== false)?.id ?? undefined;
+    if (!grant) return { outcome: "no_credit", message: "Claude reports no reset to use" };
+  }
+  const response = await boundedRequest(origin, `/api/organizations/${organization}/reset_rate_limits`, "POST",
+    { ...headers, "content-type": "application/json" }, JSON.stringify({ grant_id: grant, request_id: request.idempotencyKey }), timeoutMs);
+  if ("failure" in response) {
+    if (response.failure === "endpoint") throw new LimitResetUseError(500, "invalid Claude endpoint");
+    if (!response.connected) throw new LimitResetUseError(502, "Could not reach Claude; no reset was used");
+    return { outcome: "unconfirmed", message: `Claude's answer did not arrive (${response.failure}); ${UNCONFIRMED_HINT}` };
+  }
+  const code = claudeCode(response.json);
+  const known = code && Object.hasOwn(CLAUDE_CODES, code) ? CLAUDE_CODES[code] : undefined;
+  if (response.status >= 200 && response.status < 300) {
+    if (known) return known;
+    if (response.json === undefined || object(response.json)?.error != null) {
+      return { outcome: "unconfirmed", message: `Claude's answer could not be read; ${UNCONFIRMED_HINT}` };
+    }
+    return { outcome: "reset", message: "Claude reset the account's usage limits" };
+  }
+  if (known) return known;
+  const suffix = code ? `: ${code}` : "";
+  if (response.status === 401 || response.status === 403) throw new LimitResetUseError(409, `Claude refused the account credential (HTTP ${response.status}${suffix}); renew or sign in again`);
+  if (response.status === 404) throw new LimitResetUseError(502, "Claude does not offer limit-reset use to this account");
+  if (response.status === 429) throw new LimitResetUseError(429, "Claude rate limited the reset request; try again later");
+  if (response.status >= 500) return { outcome: "unconfirmed", message: `Claude failed while using the reset (HTTP ${response.status}); ${UNCONFIRMED_HINT}` };
+  throw new LimitResetUseError(502, `Claude refused the reset request (HTTP ${response.status}${suffix})`);
 }
