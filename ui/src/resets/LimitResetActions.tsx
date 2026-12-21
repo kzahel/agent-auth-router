@@ -21,6 +21,12 @@ function useResetActions() {
   return actions;
 }
 
+const REFRESH_USAGE = "Refresh usage before using this reset";
+
+function needsClaudeGrantId({ account, id }: AccountReset): boolean {
+  return account.provider === "claude" && (typeof id !== "string" || id.trim() === "");
+}
+
 function usageSummary(account: Account, showFableQuota: boolean | undefined): string {
   let peak: { percent: number; label: string } | undefined;
   for (const window of account.windows) {
@@ -59,7 +65,7 @@ export function LimitResetActionsProvider({ children }: { children: ReactNode })
     const { account, id: resetId, label, expiresAt } = reset;
     const { id, provider } = account;
     const canManage = () => !!native || router.view.access === "owner";
-    if (!canManage() || active.current.has(id)) return;
+    if (!canManage() || active.current.has(id) || needsClaudeGrantId(reset)) return;
 
     const name = `${accountName(account)} (${provider === "claude" ? "Claude" : "Codex"})`;
     const expiry = expiresAt ? `expires ${new Date(expiresAt).toLocaleString()}` : "no expiry reported";
@@ -73,7 +79,7 @@ export function LimitResetActionsProvider({ children }: { children: ReactNode })
       update({ busy: true });
       let feedback: Feedback;
       try {
-        // Without a grant ID the router chooses the grant, so the retry is scoped to that account's default selection.
+        // Codex can choose a credit, so retries without an ID are scoped to that account's default selection.
         const target = JSON.stringify([id, resetId || null]);
         const idempotencyKey = retryKeys.current.get(target) ?? attemptId();
         retryKeys.current.set(target, idempotencyKey);
@@ -112,11 +118,13 @@ export function UseResetButton({ reset, now, claudeLimitResetRedeem, onOpenSetti
   const reason = !account.enabled ? "Enable this account first"
     : reset.usableNow === false ? "Not usable right now"
     : resetUrgency(reset.expiresAt, now) === "expired" ? "This reset has expired"
+    : needsClaudeGrantId(reset) ? REFRESH_USAGE
     : claudeLocked ? "Enable Claude limit resets in Settings" : undefined;
   return (
     <span className={styles.controls}>
       <button type="button" className={styles.useReset} disabled={busy || !!reason} aria-busy={busy} title={reason}
         onClick={() => void redeem(reset)}>{busy ? "Using reset…" : "Use reset"}</button>
+      {reason === REFRESH_USAGE && <small>{reason}</small>}
       {claudeLocked && (onOpenSettings
         ? <button type="button" className={styles.settingsLink} onClick={onOpenSettings}>Enable in Settings</button>
         : <small>Enable Claude limit resets in Settings</small>)}

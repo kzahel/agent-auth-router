@@ -142,6 +142,46 @@ describe("ResetsTab", () => {
     expect(screen.getByRole("dialog").textContent).toContain("Work (Claude)");
   });
 
+  it("requires a Claude grant ID but lets Codex choose a credit", async () => {
+    const claudeGrants = [
+      grant({ label: "Missing ID", id: undefined }),
+      grant({ label: "Null ID", id: null }),
+      grant({ label: "Empty ID", id: "" }),
+      grant({ label: "Blank ID", id: " " }),
+    ];
+    const app = await fakeApp({
+      overview: () => overview({
+        limitResetsEnabled: true,
+        claudeLimitResetRedeem: true,
+        accounts: [
+          withResets(claudeGrants, { id: "claude", provider: "claude" }),
+          withResets([grant({ label: "Codex credit", id: undefined })], { id: "codex" }),
+        ],
+      }),
+      "accounts/use-limit-reset": () => ({
+        accountId: "codex", provider: "codex", outcome: "reset", message: "Codex usage reset.", quotaRefreshed: true,
+      } satisfies UseLimitResetResult),
+    });
+    await app.router.reload();
+    renderResets(app);
+    const row = (label: string) => within(screen.getByText(label).closest("li")!);
+    for (const { label } of claudeGrants) {
+      const claudeRow = row(label!);
+      const button = claudeRow.getByRole("button", { name: "Use reset" });
+      expect(button).toHaveProperty("disabled", true);
+      expect(claudeRow.getByText("Refresh usage before using this reset")).toBeTruthy();
+      await userEvent.click(button);
+    }
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(app.called("accounts/use-limit-reset")).toHaveLength(0);
+
+    await userEvent.click(row("Codex credit").getByRole("button", { name: "Use reset" }));
+    await userEvent.click(confirmReset());
+    expect(app.called("accounts/use-limit-reset").map(call => call.body)).toEqual([
+      { id: "codex", idempotencyKey: expect.stringMatching(uuid) },
+    ]);
+  });
+
   it("disables controls for disabled accounts and unusable or expired grants, and omits controls for retired and unsupported accounts", async () => {
     const app = await fakeApp({ overview: () => overview({ limitResetsEnabled: true, accounts: [
       withResets([grant({ usableNow: false }), grant({ id: "expired", expiresAt: after(-DAY) })]),
