@@ -173,15 +173,22 @@ integrations cannot. Provider details and what is inferred are in
 [sources](sources.md#using-a-reset).
 
 On the router host, `aar account use-reset <id> [--reset-id ID]
-[--idempotency-key KEY] [--json]` calls this operation through the running
-router's control socket, or starts the core briefly when no router is running.
-It generates a UUID key unless `--idempotency-key` is given; a given key or
-`--reset-id`, even an empty one, is sent unchanged for the router to validate.
-It prints `outcome: message`, or with `--json` the answer plus the
-`idempotencyKey` it used. An `unconfirmed` answer, or a failure that is not a
-router refusal (such as a dropped connection), prints the key and the command
-that retries with it. The exit status is 0 for `reset`, 2 for any other
-outcome, and 1 for a refusal or error.
+[--idempotency-key KEY] [--json]` calls this operation over the owner's Unix
+control socket, through the running router or a core it starts briefly when
+none is running. It is not available on Windows. It generates a UUID key
+unless `--idempotency-key` is given; a given key or `--reset-id`, even an
+empty one, is sent unchanged for the router to validate. It prints
+`outcome: message`, or with `--json` the answer plus the `idempotencyKey` it
+used, without a retry command. An `unconfirmed` answer prints the key and a
+retry command; so does, on stderr and with `--json` too, a failure after the
+request may have reached the router (a dropped connection, a timeout, an
+unreadable reply or an unexpected router error). Check the quota before
+retrying, since a same-key retry is promised not to use a second reset only
+for Codex. The command keeps the state directory and quotes each value for
+the shell. A refusal, or a failure before the router was reached (the core
+did not start, the socket did not connect), used nothing and prints no
+retry. The exit status is 0 for `reset`, 2 for any other outcome, and 1 for
+a refusal or error.
 
 ## Migration
 

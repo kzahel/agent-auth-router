@@ -6,7 +6,7 @@ import { stopManagedProcesses } from "./process.ts";
 import { terminalLogin } from "./terminal-login.ts";
 import { diagnose, diagnosticOptions, type DiagnosticReport } from "./diagnostics.ts";
 import { assertPrivatePath, ControlError } from "./control.ts";
-import { loginCommand, ownerRequest } from "./owner.ts";
+import { loginCommand, ownerOutcomeUnknown, ownerRequest, OwnerRequestNotSent, shellQuote } from "./owner.ts";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
@@ -39,7 +39,7 @@ const USAGE = `usage: aar [--state DIR] <command>
   account use-reset <id> [--reset-id ID] [--idempotency-key KEY] [--json]
                                          use one granted limit reset (Show limit resets must be
                                          on; Claude also needs its own setting and --reset-id);
-                                         exits 2 unless the provider reset the limits
+                                         exits 0 on reset, 2 on other outcomes, 1 on refusal or error
   renew <id>                             run the renewal helper once and verify
   doctor [--account ID] [--check-login] [--refresh-usage] [--json]
                                          diagnose without changing state; explicit checks
@@ -232,7 +232,10 @@ async function main(argv: string[]): Promise<void> {
   const administer = async (operation: string, body: object) => {
     if (existsSync(join(store.dir, "control.sock"))) return ownerRequest(store, operation, body);
     if (operation === "accounts/login") throw new Error("Start aar serve or the desktop app before starting an interactive login");
-    const router = await startRouter(store);
+    // A core that does not start was asked nothing.
+    const router = await startRouter(store).catch((error: unknown) => {
+      throw new OwnerRequestNotSent(error instanceof Error ? error.message : String(error), { cause: error });
+    });
     try { return await ownerRequest(store, operation, body); } finally { await router.close(); }
   };
 
@@ -342,20 +345,23 @@ async function main(argv: string[]): Promise<void> {
         const resetId = values["reset-id"];
         // An explicit key, even an empty one, goes to the owner API to be validated, never replaced.
         const idempotencyKey = values["idempotency-key"] ?? randomUUID();
-        const retry = `aar account use-reset ${arg}${resetId !== undefined ? ` --reset-id ${resetId}` : ""} --idempotency-key ${idempotencyKey}`;
+        // Retry and quota commands for the shell: the same state, every value one quoted word, the id after --.
+        const state = values.state !== undefined || process.env.AAR_STATE_DIR ? ` --state=${shellQuote(resolve(store.dir))}` : "";
+        const retry = `aar${state} account use-reset${resetId !== undefined ? ` --reset-id=${shellQuote(resetId)}` : ""} --idempotency-key=${shellQuote(idempotencyKey)} -- ${shellQuote(arg)}`;
+        const checkFirst = `check the account's quota first (aar${state} account quotas -- ${shellQuote(arg)}); if it was not reset, retry with the same key: ${retry}`;
         let result: { outcome: string; message: string; quotaRefreshed: boolean };
         try {
           result = await administer("accounts/use-limit-reset", { id: arg, ...(resetId !== undefined ? { resetId } : {}), idempotencyKey });
         } catch (error) {
-          // A refusal is definite; anything else may have reached the provider.
-          if (error instanceof ControlError) throw error;
-          fail(`${error instanceof Error ? error.message : String(error)}; the reset may have been used. Retry with the same key: ${retry}`);
+          // Refusals and failures before the router was reached are definite: nothing was used.
+          if (!ownerOutcomeUnknown(error)) throw error;
+          fail(`${error instanceof Error ? error.message : String(error)}; the reset may have been used. To retry, ${checkFirst}`);
         }
         if (values.json) process.stdout.write(JSON.stringify({ ...result, idempotencyKey }, null, 2) + "\n");
         else {
           const lines = [`${result.outcome}: ${result.message}`];
           if (!result.quotaRefreshed) lines.push("quota not reread yet; refresh usage to see the change");
-          if (result.outcome === "unconfirmed") lines.push(`idempotency key: ${idempotencyKey}`, `retry with the same key: ${retry}`);
+          if (result.outcome === "unconfirmed") lines.push(`idempotency key: ${idempotencyKey}`, `to retry, ${checkFirst}`);
           process.stdout.write(lines.join("\n") + "\n");
         }
         if (result.outcome !== "reset") process.exitCode = 2;

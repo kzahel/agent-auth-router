@@ -370,11 +370,14 @@ test("cli manages connections and ongoing grant-all access via pairing approve a
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 type CliResult = { status: number; stdout: string; stderr: string };
 /** Runs the CLI without blocking this process, so an in-process router can answer it. */
-const cliAsync = (state: string, args: string[], env: NodeJS.ProcessEnv = process.env) => new Promise<CliResult>((resolve) => {
-  execFile(process.execPath, ["src/cli.ts", "--state", state, ...args], { encoding: "utf8", env }, (error, stdout, stderr) => {
+const CLI_TIMEOUT_MS = 30_000;
+const execAsync = (file: string, args: string[], options: { env?: NodeJS.ProcessEnv; cwd?: string } = {}) => new Promise<CliResult>((resolve) => {
+  execFile(file, args, { encoding: "utf8", timeout: CLI_TIMEOUT_MS, ...options }, (error, stdout, stderr) => {
     resolve({ status: error ? (typeof error.code === "number" ? error.code : 1) : 0, stdout, stderr });
   });
 });
+const CLI = join(import.meta.dirname, "..", "src", "cli.ts");
+const cliAsync = (state: string, args: string[], env: NodeJS.ProcessEnv = process.env) => execAsync(process.execPath, [CLI, "--state", state, ...args], { env });
 const codexConsumes = (home: string) => {
   try {
     return readFileSync(join(home, "requests.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line))
@@ -394,7 +397,7 @@ test("account use-reset uses a synthetic Codex reset without a running router, e
   writeFileSync(join(bin, "codex"), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(FIXTURES, "fake-codex-quotas.ts"))} "$(cat "$CODEX_HOME/mode")"\n`, { mode: 0o700 });
   const mode = (value: string) => writeFileSync(join(home, "mode"), value);
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
-  const run = (...args: string[]) => spawnSync(process.execPath, ["src/cli.ts", "--state", state, "account", "use-reset", ...args], { encoding: "utf8", env });
+  const run = (...args: string[]) => spawnSync(process.execPath, ["src/cli.ts", "--state", state, "account", "use-reset", ...args], { encoding: "utf8", env, timeout: CLI_TIMEOUT_MS });
   mode("resets");
 
   // Arguments: checked by the CLI, or passed through unchanged for the owner API to refuse.
@@ -407,12 +410,13 @@ test("account use-reset uses a synthetic Codex reset without a running router, e
     [["cx", "--reset-id", "../x"], /resetId must be a reset id the overview reported/],
     [["nobody"], /account not found/],
     [["cx"], /Enable Show limit resets in Settings first/],
+    [["cx", "--json"], /Enable Show limit resets in Settings first/],
   ] as const) {
     const refused = run(...args);
     assert.equal(refused.status, 1, `${args.join(" ")}: ${refused.stderr}`);
     assert.equal(refused.stdout, "");
     assert.match(refused.stderr, message);
-    assert.doesNotMatch(refused.stderr, /Retry with/, "a refusal is definite");
+    assert.doesNotMatch(refused.stderr, /retry|may have been used/i, "a refusal is definite");
   }
   assert.match(spawnSync(process.execPath, ["src/cli.ts", "--state", state, "account", "nope"], { encoding: "utf8" }).stderr, /quotas, login-command or use-reset/);
   assert.deepEqual(codexConsumes(home), [], "nothing reaches the provider while refused");
@@ -446,7 +450,8 @@ test("account use-reset uses a synthetic Codex reset without a running router, e
   assert.match(sent.idempotencyKey, UUID);
   assert.match(unconfirmed.stdout, /^unconfirmed: Codex did not confirm the reset/);
   assert.ok(unconfirmed.stdout.includes(`idempotency key: ${sent.idempotencyKey}\n`), unconfirmed.stdout);
-  assert.ok(unconfirmed.stdout.includes(`retry with the same key: aar account use-reset cx --reset-id credit-2 --idempotency-key ${sent.idempotencyKey}\n`), unconfirmed.stdout);
+  const quoted = `--state='${state}'`;
+  assert.ok(unconfirmed.stdout.includes(`to retry, check the account's quota first (aar ${quoted} account quotas -- 'cx'); if it was not reset, retry with the same key: aar ${quoted} account use-reset --reset-id='credit-2' --idempotency-key='${sent.idempotencyKey}' -- 'cx'\n`), unconfirmed.stdout);
   const unconfirmedJson = run("cx", "--idempotency-key", sent.idempotencyKey, "--json");
   assert.equal(unconfirmedJson.status, 2);
   assert.equal(JSON.parse(unconfirmedJson.stdout).outcome, "unconfirmed");
@@ -514,16 +519,104 @@ test("account use-reset goes through a running router: Claude needs --reset-id a
   assert.deepEqual(codexConsumes(codexHome).map(p => p.creditId), ["credit-1"]);
 });
 
-test("account use-reset prints the key to retry with when the router connection drops", { skip: process.platform === "win32" }, async (t) => {
-  const state = tempDir("aurd-"), store = new StateStore(state);
+test("account use-reset keeps the state and quotes every value in the retry command, which /bin/sh hands back unchanged", { skip: process.platform === "win32" }, async (t) => {
+  const base = tempDir("aurq-");
+  // The state directory, account id, reset id and key all carry shell syntax; none may run.
+  const state = join(base, "s t;$(touch m)'q`touch m`"), store = new StateStore(state);
   store.init();
   ownerToken(store, true);
-  // Accepts the request, then drops the connection without an answer: the reset may have been used.
-  const dropping = createServer(socket => { socket.once("data", () => socket.destroy()); });
-  await new Promise<void>(resolve => dropping.listen(join(state, "control.sock"), resolve));
-  t.after(() => new Promise<void>(resolve => dropping.close(() => resolve())));
-  const result = await cliAsync(state, ["account", "use-reset", "cx", "--reset-id", "credit-1", "--idempotency-key", "synthetic-key-0002"]);
-  assert.equal(result.status, 1);
-  assert.equal(result.stdout, "");
-  assert.match(result.stderr, /the reset may have been used\. Retry with the same key: aar account use-reset cx --reset-id credit-1 --idempotency-key synthetic-key-0002\n$/);
+  const id = "-a'b $(touch m)", resetId = "-r;$(touch m)\"", key = "-k'$(touch m)\"x`touch m`";
+  // A synthetic control socket: records each request, then answers as `reply` says.
+  const bodies: unknown[] = [];
+  let reply: "drop" | "unexpected" | "busy" | "garbage" | "refuse" = "drop";
+  const control = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", () => {
+      bodies.push(JSON.parse(body));
+      if (reply === "drop") { req.socket.destroy(); return; }
+      if (reply === "garbage") { res.end("SECRET-not-json {"); return; }
+      const [status, error] = reply === "unexpected" ? [503, "control operation unavailable"] : reply === "busy" ? [503, "control busy"] : [403, "Enable Show limit resets in Settings first"];
+      res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ error }));
+    });
+  });
+  await new Promise<void>(resolve => control.listen(join(state, "control.sock"), resolve));
+  t.after(() => { control.closeAllConnections(); return new Promise<void>(resolve => control.close(() => resolve())); });
+  const args = ["account", "use-reset", `--reset-id=${resetId}`, `--idempotency-key=${key}`, "--", id];
+  const run = (...extra: string[]) => execAsync(process.execPath, [CLI, `--state=${state}`, ...extra, ...args]);
+  const unknown = /; the reset may have been used\. To retry, check the account's quota first \((aar .* account quotas -- .*)\); if it was not reset, retry with the same key: (aar .*)\n$/;
+
+  const dropped = await run();
+  assert.equal(dropped.status, 1);
+  assert.equal(dropped.stdout, "");
+  const [, quotas, retry] = dropped.stderr.match(unknown) ?? assert.fail(dropped.stderr);
+  const quoted = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+  assert.equal(retry, `aar --state=${quoted(state)} account use-reset --reset-id=${quoted(resetId)} --idempotency-key=${quoted(key)} -- ${quoted(id)}`);
+  assert.deepEqual(bodies, [{ id, resetId, idempotencyKey: key }]);
+
+  // Through the shell, the printed commands parse to the same arguments: the same request, the same state.
+  const bin = join(base, "bin"); mkdirSync(bin);
+  writeFileSync(join(bin, "aar"), `#!/bin/sh\nexec ${quoted(process.execPath)} ${quoted(CLI)} "$@"\n`, { mode: 0o700 });
+  const shell = (command: string) => execAsync("/bin/sh", ["-c", command], { cwd: base, env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+  const again = await shell(retry!);
+  assert.equal(again.status, 1);
+  assert.equal(again.stderr, dropped.stderr, "the retry prints the same retry");
+  assert.deepEqual(bodies[1], bodies[0], "the retry sends the same id, reset id and key");
+  const quota = await shell(quotas!);
+  assert.equal(quota.stderr, `aar: unknown account ${id}\n`, "the quota command names the same account in the same state");
+  assert.equal(existsSync(join(base, "m")) || existsSync(join(state, "m")), false, "no shell syntax ran");
+
+  // The same state given by AAR_STATE_DIR is kept too.
+  const fromEnv = await execAsync(process.execPath, [CLI, ...args], { env: { ...process.env, AAR_STATE_DIR: state } });
+  assert.equal(fromEnv.stderr, dropped.stderr);
+
+  // --json: the answer never arrived, so stdout stays empty and stderr carries the retry.
+  const json = await run("--json");
+  assert.equal(json.status, 1);
+  assert.equal(json.stdout, "");
+  assert.match(json.stderr, unknown);
+
+  // An unexpected router error or an unreadable reply leaves the outcome unknown; the reply is never quoted.
+  reply = "unexpected";
+  assert.match((await run()).stderr, /^aar: control operation unavailable; the reset may have been used/);
+  reply = "garbage";
+  const garbage = await run("--json");
+  assert.equal(garbage.stdout, "");
+  assert.match(garbage.stderr, /^aar: owner reply was not valid JSON \(HTTP 200\); the reset may have been used/);
+  assert.doesNotMatch(garbage.stderr, /SECRET/);
+
+  // A refusal, or a busy router, used nothing.
+  for (const definite of ["refuse", "busy"] as const) {
+    reply = definite;
+    const refused = await run("--json");
+    assert.equal(refused.status, 1);
+    assert.equal(refused.stdout, "");
+    assert.match(refused.stderr, definite === "busy" ? /^aar: control busy\n$/ : /^aar: Enable Show limit resets in Settings first\n$/);
+  }
+});
+
+test("account use-reset prints no retry when it fails before reaching a router", { skip: process.platform === "win32" }, async (t) => {
+  const quiet = (result: CliResult, message: RegExp) => {
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, message);
+    assert.doesNotMatch(result.stderr, /retry|may have been used/i);
+  };
+  const use = (state: string) => cliAsync(state, ["account", "use-reset", "cx", "--json"]);
+
+  // No router runs and the briefly started core cannot take its configured port.
+  const occupied = http.createServer();
+  await new Promise<void>(resolve => occupied.listen(0, "127.0.0.1", resolve));
+  t.after(() => { occupied.close(); });
+  const offline = tempDir("aurp-");
+  writeFileSync(join(offline, "config.json"), JSON.stringify({ listen: { host: "127.0.0.1", port: (occupied.address() as { port: number }).port } }), { mode: 0o600 });
+  quiet(await use(offline), /EADDRINUSE/);
+
+  // A control socket path nothing answers, and a missing owner credential: nothing connects.
+  const stale = tempDir("aurs-"), stateStore = new StateStore(stale);
+  stateStore.init();
+  writeFileSync(join(stale, "control.sock"), "", { mode: 0o600 });
+  quiet(await use(stale), /owner\.key/);
+  ownerToken(stateStore, true);
+  quiet(await use(stale), /ECONNREFUSED|ENOTSOCK|ENOENT/);
 });

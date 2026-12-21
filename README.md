@@ -119,7 +119,7 @@ npm run aar -- client add ci --claude-pool Work # sessions spread across a pool
 npm run aar -- serve                            # prints a web dashboard sign-in link
 npm run aar -- dashboard url                    # a new single-use dashboard link
 npm run aar -- account quotas                   # quota percentages and resets (JSON)
-npm run aar -- account use-reset work           # use a granted limit reset (Claude: --reset-id)
+npm run aar -- account use-reset work --reset-id <id> # use a reset listed by quotas (id optional for Codex)
 npm run aar -- doctor --json                    # passive local diagnostics
 npm run aar -- --help
 ```

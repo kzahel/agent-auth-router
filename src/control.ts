@@ -41,6 +41,8 @@ interface Binding {
 /** A pool-backed gateway client's session and the member chosen for it. */
 interface SessionPin { key: string; poolId: string; accountId: string; createdAt: number }
 interface ControlState { version: 3; routerId: string; integrations: Integration[]; bindings: Binding[]; pools?: Pool[]; cancellations?: { id: string; integrationId: string }[]; sessions?: SessionPin[] }
+/** The reply to an operation that failed unexpectedly while it ran: what it did is unknown. */
+export const UNEXPECTED_CONTROL_ERROR = "control operation unavailable";
 export class ControlError extends Error {
   status: number;
   /** Extra reply fields, such as a machine-readable code. */
@@ -1061,7 +1063,7 @@ export async function startControl(store: StateStore, origin: string, coordinato
         return reply(200, registry.transition(integration, field(body, "id", UUID), path.slice(path.lastIndexOf("/") + 1) as "commit" | "cancel" | "inspect", evidence));
       }
       reject(404, "unknown control operation");
-    })().catch((error: unknown) => { if (!res.destroyed && !res.headersSent) reply(error instanceof ControlError ? error.status : 503, error instanceof ControlError ? { ...error.details, error: error.message } : { error: "control operation unavailable" }); });
+    })().catch((error: unknown) => { if (!res.destroyed && !res.headersSent) reply(error instanceof ControlError ? error.status : 503, error instanceof ControlError ? { ...error.details, error: error.message } : { error: UNEXPECTED_CONTROL_ERROR }); });
   };
   const pairingAttempts = new AttemptLimiter(10, PAIRING_TTL_MS);
   const server = http.createServer({ maxHeaderSize: 8192 }, (req, res) => handle(req, res, { kind: "local" }));

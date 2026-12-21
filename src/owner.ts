@@ -17,7 +17,7 @@ import { COMPRESSION_CHOICES, type RequestCompression } from "./compression.ts";
 import { MAX_RETENTION_DAYS } from "./history.ts";
 import { PRICES_SOURCE } from "./prices-data.ts";
 import { COUNTERS, isMetric, isRange, isScope, RANGES, type Metrics } from "./metrics.ts";
-import { ControlError, providerDisabled, type ControlRegistry } from "./control.ts";
+import { ControlError, providerDisabled, UNEXPECTED_CONTROL_ERROR, type ControlRegistry } from "./control.ts";
 import { CredentialCoordinator } from "./coordinator.ts";
 import { credentialReaderFor } from "./credentials.ts";
 import { accountHelper } from "./helpers.ts";
@@ -47,9 +47,12 @@ export function ownerToken(store: StateStore, create = false): string {
   return token;
 }
 
+/** Quotes a value as one POSIX shell word that the shell does not interpret. */
+export const shellQuote = (value: string): string => "'" + value.replaceAll("'", "'\\''") + "'";
+
 /** The official CLI login command for a profile, for copy-paste sign-in. */
 export function loginCommand(account: AccountConfig): string {
-  const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+  const quote = shellQuote;
   const home = quote(account.home);
   if (account.provider === "codex") {
     return `env -u OPENAI_BASE_URL -u OPENAI_API_KEY -u CODEX_API_KEY CODEX_HOME=${home} codex login`;
@@ -67,13 +70,30 @@ export interface DashboardControl {
   revoke(id?: string): number;
 }
 
+/** An owner request that failed before it reached the router: the router was asked nothing. */
+export class OwnerRequestNotSent extends Error {}
+
+/**
+ * Whether an owner request's failure leaves its effect unknown: it may have
+ * reached the router, and been acted on, without an answer arriving. Router
+ * refusals and failures before connecting are definite.
+ */
+export function ownerOutcomeUnknown(error: unknown): boolean {
+  if (error instanceof OwnerRequestNotSent) return false;
+  if (error instanceof ControlError) return error.status === 503 && error.message === UNEXPECTED_CONTROL_ERROR;
+  return true;
+}
+
 export function ownerRequest(
   store: StateStore,
   operation: string,
   body: object = {},
 ): Promise<any> {
-  if (!/^[a-z/-]+$/.test(operation)) return Promise.reject(new Error("invalid owner operation"));
-  const token = ownerToken(store);
+  if (!/^[a-z/-]+$/.test(operation)) return Promise.reject(new OwnerRequestNotSent("invalid owner operation"));
+  let token: string;
+  try { token = ownerToken(store); } catch (error) { return Promise.reject(new OwnerRequestNotSent((error as Error).message, { cause: error })); }
+  // Until the socket connects, nothing can have reached the router.
+  let connected = false;
   return new Promise((resolve, reject) => {
     const request = http.request(
       {
@@ -96,19 +116,12 @@ export function ownerRequest(
         });
         response.on("error", reject);
         response.on("end", () => {
-          try {
-            const value = JSON.parse(Buffer.concat(chunks).toString());
-            if (response.statusCode !== 200)
-              reject(
-                new ControlError(
-                  response.statusCode ?? 503,
-                  value.error ?? "owner operation failed",
-                ),
-              );
-            else resolve(value);
-          } catch (error) {
-            reject(error);
-          }
+          let value;
+          // A parse error would quote the reply; this message never does.
+          try { value = JSON.parse(Buffer.concat(chunks).toString()); }
+          catch { reject(new Error(`owner reply was not valid JSON (HTTP ${response.statusCode})`)); return; }
+          if (response.statusCode === 200) resolve(value);
+          else reject(new ControlError(response.statusCode ?? 503, typeof value?.error === "string" ? value.error : "owner operation failed"));
         });
       },
     );
@@ -116,7 +129,11 @@ export function ownerRequest(
       : ["accounts/quotas", "accounts/refresh", "accounts/renew", "diagnostics"].includes(operation) ? 45_000 : 20_000;
     const timer = setTimeout(() => request.destroy(new Error("owner request timed out")), timeoutMs);
     request.once("close", () => clearTimeout(timer));
-    request.on("error", reject);
+    request.once("socket", (socket) => {
+      if (!socket.connecting) connected = true;
+      else socket.once("connect", () => { connected = true; });
+    });
+    request.on("error", (error) => reject(connected ? error : new OwnerRequestNotSent(error.message, { cause: error })));
     request.end(JSON.stringify(body));
   });
 }
