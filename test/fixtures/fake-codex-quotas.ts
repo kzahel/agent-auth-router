@@ -23,6 +23,11 @@ rl.on("line", (line) => {
     }
     if (mode === "consume-hang") return;
     if (mode === "consume-error") { send({ id: request.id, error: { code: -32600, message: "SECRET-consume-error" } }); return; }
+    if (mode === "consume-invalid-params") { send({ id: request.id, error: { code: -32602, message: "SECRET-invalid params" } }); return; }
+    if (mode === "consume-unknown-method") { send({ id: request.id, error: { code: -32601, message: "method not found" } }); return; }
+    // Codex's own upstream consume request failed or timed out: the credit may have been spent.
+    if (mode === "consume-internal") { send({ id: request.id, error: { code: -32603, message: "SECRET-upstream consume request timed out" } }); return; }
+    if (mode === "consume-server-error") { process.stderr.write("SECRET-stderr-detail\n"); send({ id: request.id, error: { code: -32000, message: "SECRET-backend returned 502" } }); return; }
     if (mode === "consume-401") { send({ id: request.id, error: { code: -32000, message: "unexpected status 401 Unauthorized: token_expired" } }); return; }
     if (mode === "consume-crash-after") { send({ id: request.id, result: { outcome: "reset" } }); process.exit(7); }
     if (mode === "consume-crash") { process.stderr.write("panic: SECRET-crash\n"); process.exit(9); }

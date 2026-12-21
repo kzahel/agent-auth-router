@@ -138,11 +138,16 @@ account's granted usage-limit resets with its quota. **Use Claude limit
 resets** is a second, separate opt-in: Codex resets can be used as soon as
 resets are shown, Claude's only with both on, because Claude's claim endpoint
 is undocumented ([sources](sources.md#using-a-reset)). Using a reset calls the
-owner operation `accounts/use-limit-reset` with the row's `id` and a fresh
-UUID as `idempotencyKey`, then shows the answer's `outcome` and `message`; the
-router rereads that account's quota before answering, so the overview and
-pool admission reflect the reset at once. Retry an `unconfirmed` answer only
-with the same key. See [owner management](owner-management.md#limit-resets).
+owner operation `accounts/use-limit-reset` with the row's `id` (required for
+Claude, so a Claude row without one cannot be used) and a fresh UUID as
+`idempotencyKey`, then shows the answer's `outcome` and `message`. The router
+rereads that account's quota before answering, so the overview and pool
+admission reflect the reset at once. That reread does not start a new quota
+read within the backoff after a failed one (a provider 429 sets up to an hour)
+and does not run for an account disabled meanwhile; then `quotaRefreshed` is
+false and the quota shown is the earlier reading, refreshed by the next
+normal read. Retry an `unconfirmed` answer only after checking the quota,
+with the same key and row. See [owner management](owner-management.md#limit-resets).
 
 ## App protocol
 

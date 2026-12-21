@@ -3,7 +3,7 @@
 import type { AccountCatalog, CatalogModel } from "./contract.ts";
 import { modelCapabilities, supportsThinking, validThinking, supportsServiceTier, validServiceTier } from "./model-capabilities.ts";
 export type { AccountCatalog, CatalogModel, CliModel } from "./contract.ts";
-import { OwnerService, type OwnerLifecycle } from "./owner.ts";
+import { LIMIT_RESET_OPERATION_MS, OwnerService, type OwnerLifecycle } from "./owner.ts";
 import { AppHub, startAppSocket } from "./app.ts";
 import { DashboardTelemetryHub } from "./control-dashboard.ts";
 import type { EventLog } from "./events.ts";
@@ -975,6 +975,8 @@ export async function startControl(store: StateStore, origin: string, coordinato
       const isOwner = path?.startsWith("/v1/owner/");
       if (isOwner && remote) reject(404, "unknown control operation");
       if (isOwner) owner.authenticate(req.headers.authorization);
+      // The socket's 20 s idle timeout would cut off a limit-reset use mid-flight; the owner allows it its whole budget.
+      if (isOwner && path === "/v1/owner/accounts/use-limit-reset") req.socket.setTimeout(LIMIT_RESET_OPERATION_MS + 5_000);
       if (remote && req.method === "GET" && path === "/v1/pair/status") {
         registry.authenticate(req.headers.authorization);
         return reply(200, { state: "active", routerId: registry.routerId });

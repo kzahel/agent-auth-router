@@ -9,14 +9,16 @@
 //   On macOS an explicit claude-keychain enrollment reads only the derived
 //   profile-specific entry (Claude Code 2.1.280 observation).
 // - Claude Code's organization: `oauthAccount.organizationUuid` in
-//   `$CLAUDE_CONFIG_DIR/.claude.json` (Claude Code 2.1.353 observation).
+//   `$CLAUDE_CONFIG_DIR/.claude.json`, or `~/.claude.json` for the normal
+//   `~/.claude` profile (Claude Code 2.1.353 observation).
 //
 // Readers never write, repair or truncate the store, and never return
 // refresh tokens; they report only whether one is present.
 
 import { createHash } from "node:crypto";
-import { readFile, stat } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { constants } from "node:fs";
+import { open, readFile, type FileHandle } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
 import { homedir, userInfo } from "node:os";
 import { helperEnv, startBounded } from "./process.ts";
 import type { AccountConfig, Provider, UpstreamCredential } from "./types.ts";
@@ -192,23 +194,58 @@ function claudeCredential(value: unknown): ReadResult {
   };
 }
 
+/** Claude Code's global config can hold years of project history; larger files are not read. */
+const MAX_CLAUDE_CONFIG_BYTES = 16 * 1024 * 1024;
+
 /**
  * The Claude organization a profile's login belongs to: Claude Code keeps it
- * as `oauthAccount.organizationUuid` in its global config, which is
- * `$CLAUDE_CONFIG_DIR/.claude.json`, or `~/.claude.json` for the normal
- * profile (Claude Code 2.1.353 observation). Not a credential, and the same
- * on every platform: the macOS Keychain holds only the OAuth tokens. Only the
- * UUID is returned; the rest of the file is not kept.
+ * as `oauthAccount.organizationUuid` in its global config. A dedicated
+ * profile (`CLAUDE_CONFIG_DIR=<home>`) keeps it in `<home>/.claude.json`.
+ * The normal `~/.claude` profile, file-backed or Keychain, is used from a
+ * terminal without `CLAUDE_CONFIG_DIR`, so its config is `~/.claude.json`;
+ * `~/.claude/.claude.json` is read only when that file has none (Claude Code
+ * 2.1.353 observation). Not a credential, and the same on every platform:
+ * the macOS Keychain holds only the OAuth tokens. Only the UUID is returned.
  */
-export async function readClaudeOrganization(account: Pick<AccountConfig, "home" | "credentialStore">): Promise<string | undefined> {
-  const path = account.credentialStore === "claude-keychain-default" ? join(dirname(account.home), ".claude.json") : join(account.home, ".claude.json");
+export async function readClaudeOrganization(account: Pick<AccountConfig, "home">, userHome = homedir()): Promise<string | undefined> {
+  const normal = resolve(account.home) === resolve(join(userHome, ".claude"));
+  for (const path of normal ? [join(userHome, ".claude.json"), join(account.home, ".claude.json")] : [join(account.home, ".claude.json")]) {
+    const text = await readBoundedRegularFile(path, MAX_CLAUDE_CONFIG_BYTES);
+    if (text === undefined) continue;
+    let value: unknown;
+    try { value = JSON.parse(text); } catch { continue; }
+    const uuid = record(record(value)?.oauthAccount)?.organizationUuid;
+    if (typeof uuid === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(uuid)) return uuid.toLowerCase();
+  }
+  return undefined;
+}
+
+/**
+ * A regular file's text, read through one descriptor: opened without
+ * blocking (a FIFO cannot stall it), checked to be a regular file within
+ * `maxBytes`, and read no further than its size then: a file that grows
+ * meanwhile is refused rather than read past the bound. Undefined otherwise.
+ */
+async function readBoundedRegularFile(path: string, maxBytes: number): Promise<string | undefined> {
+  let handle: FileHandle | undefined;
   try {
-    if ((await stat(path)).size > 64 * 1024 * 1024) return undefined;
-  } catch { return undefined; }
-  const parsed = await readJson(path);
-  if (parsed.status !== "json") return undefined;
-  const uuid = record(record(parsed.value)?.oauthAccount)?.organizationUuid;
-  return typeof uuid === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(uuid) ? uuid.toLowerCase() : undefined;
+    handle = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > maxBytes) return undefined;
+    // One byte past the size seen: reading it means the file grew, and it is refused.
+    const buffer = Buffer.alloc(info.size + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    return length > info.size ? undefined : buffer.subarray(0, length).toString("utf8");
+  } catch {
+    return undefined;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
 }
 
 /** No unsuffixed/default-service fallback and no Keychain enumeration. */

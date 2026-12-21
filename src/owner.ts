@@ -7,6 +7,7 @@ import { diagnose, diagnosticOptions } from "./diagnostics.ts";
 import { BUILD_INFO } from "./build-info.ts";
 import { acknowledgeCrashes, summarize, unacknowledgedCrashes } from "./crash.ts";
 import { providerExecutable } from "./platform.ts";
+import { log } from "./log.ts";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
@@ -111,7 +112,7 @@ export function ownerRequest(
         });
       },
     );
-    const timeoutMs = operation === "accounts/use-limit-reset" ? 120_000
+    const timeoutMs = operation === "accounts/use-limit-reset" ? LIMIT_RESET_OPERATION_MS + 5_000
       : ["accounts/quotas", "accounts/refresh", "accounts/renew", "diagnostics"].includes(operation) ? 45_000 : 20_000;
     const timer = setTimeout(() => request.destroy(new Error("owner request timed out")), timeoutMs);
     request.once("close", () => clearTimeout(timer));
@@ -161,6 +162,12 @@ export interface UseLimitResetResult {
 }
 /** Caller-chosen key for one attempt: printable ASCII without spaces, such as a UUID. */
 const IDEMPOTENCY_KEY = /^[!-~]{8,128}$/;
+/**
+ * Budget for `accounts/use-limit-reset`: a Claude token renewal (30 s), the
+ * provider call and the quota reread (up to 30 s each, after waiting for the
+ * account's auth lock). The control socket and `ownerRequest` allow this long.
+ */
+export const LIMIT_RESET_OPERATION_MS = 120_000;
 
 export class OwnerService {
   /** Optional services attached after construction by the runtime. */
@@ -192,6 +199,8 @@ export class OwnerService {
   private readonly rejectionPending = new Set<string>();
   /** Accounts with a limit reset being used now: one at a time per account. */
   private readonly redeeming = new Set<string>();
+  /** Set while `restart --now` decides to restart: no new limit-reset use starts. */
+  private redeemBlocked = false;
   /** Set once the router is stopping or restarting: no new probes start. */
   private closing = false;
   private readonly terminals = new Map<string, TerminalLogin>();
@@ -870,7 +879,9 @@ export class OwnerService {
         // Replaces a pending idle restart, which must not fire during the check and wait on streams.
         clearInterval(this.restartTimer); this.restartTimer = undefined; this.pendingRestart = undefined;
         await this.checkRestart(restart);
-        if (this.credentialWork()) throw new ControlError(409, "a renewal or sign-in is running; try again when it finishes");
+        // No limit-reset use may start between this check and the restart.
+        this.redeemBlocked = true;
+        if (this.credentialWork()) { this.redeemBlocked = false; throw new ControlError(409, "a renewal or sign-in is running; try again when it finishes"); }
         restart.note("restarting now; open requests are cut off");
         // Reply first; the caller waits for the new router to answer.
         setImmediate(() => { this.quiesce(); restart.now(true); });
@@ -925,29 +936,43 @@ export class OwnerService {
     if (typeof body.id !== "string" || !body.id) throw new ControlError(400, "id must name an account");
     if (typeof body.idempotencyKey !== "string" || !IDEMPOTENCY_KEY.test(body.idempotencyKey))
       throw new ControlError(400, "idempotencyKey must be 8 to 128 printable characters without spaces, such as a UUID");
-    const resetId = body.resetId ?? undefined;
+    // Only a string or absent: null is not "let the provider choose".
+    const resetId = body.resetId;
     if (resetId !== undefined && (typeof resetId !== "string" || !LIMIT_RESET_ID.test(resetId) || resetId.includes("..")))
       throw new ControlError(400, "resetId must be a reset id the overview reported");
     const account = this.account(body);
     if (account.provider !== "claude" && account.provider !== "codex") throw new ControlError(400, "limit resets apply only to Claude and Codex accounts");
-    const settings = this.store.loadSettings();
-    if (settings.limitResets !== true) throw new ControlError(403, "Enable Show limit resets in Settings first");
-    if (account.provider === "claude" && settings.claudeLimitResetRedeem !== true) throw new ControlError(403, "Enable Claude limit-reset redemption in Settings first");
-    if (account.retired) throw new ControlError(409, "account retired; enroll a new identity instead");
-    if (account.enabled === false) throw new ControlError(409, "account disabled; enable it before using a reset");
-    if (this.closing) throw new ControlError(409, "router is stopping");
+    // Claude's next grant can change between attempts; naming it keeps a retry on the same grant.
+    if (account.provider === "claude" && resetId === undefined) throw new ControlError(400, "Claude limit reset requires a grant id; refresh usage first");
+    const id = account.id, idempotencyKey = body.idempotencyKey;
+    const allowed = (): void => {
+      const current = this.store.loadAccounts().find(a => a.id === id);
+      if (!current) throw new ControlError(404, "account not found");
+      const settings = this.store.loadSettings();
+      if (settings.limitResets !== true) throw new ControlError(403, "Enable Show limit resets in Settings first");
+      if (current.provider === "claude" && settings.claudeLimitResetRedeem !== true) throw new ControlError(403, "Enable Claude limit-reset redemption in Settings first");
+      if (current.retired) throw new ControlError(409, "account retired; enroll a new identity instead");
+      if (current.enabled === false) throw new ControlError(409, "account disabled; enable it before using a reset");
+      if (this.closing || this.redeemBlocked) throw new ControlError(409, "router is stopping or restarting; no reset was used");
+    };
+    allowed();
     const use = this.extensions.useLimitReset ?? (() => { throw new ControlError(409, "limit-reset use unavailable"); })();
-    if (this.redeeming.has(account.id)) throw new ControlError(409, "a limit reset is already being used for this account");
-    this.redeeming.add(account.id);
+    if (this.redeeming.has(id)) throw new ControlError(409, "a limit reset is already being used for this account");
+    this.redeeming.add(id);
     try {
       let result: LimitResetUse;
       try {
-        result = await use(account, { ...(resetId ? { resetId } : {}), idempotencyKey: body.idempotencyKey });
+        // Checked again just before the provider is asked: a wait for the auth lock or a renewal may have outlasted the settings.
+        result = await use(account, { ...(typeof resetId === "string" ? { resetId } : {}), idempotencyKey, beforeSend: () => {
+          try { allowed(); } catch (error) { throw new LimitResetUseError((error as ControlError).status, (error as ControlError).message); }
+        } });
       } catch (error) {
-        if (error instanceof LimitResetUseError) throw new ControlError(error.status, error.message);
-        if (error instanceof ControlError) throw error;
-        throw new ControlError(502, "limit-reset use failed");
+        const refusal = error instanceof LimitResetUseError ? new ControlError(error.status, error.message)
+          : error instanceof ControlError ? error : new ControlError(502, "limit-reset use failed");
+        log("limit_reset.refused", { account: id, provider: account.provider, status: refusal.status });
+        throw refusal;
       }
+      log("limit_reset.used", { account: id, provider: account.provider, outcome: result.outcome });
       const started = Date.now();
       let read = false, quotaRefreshed = false;
       try {

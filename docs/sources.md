@@ -175,10 +175,14 @@ account's quota. It requires **Show limit resets**; a Claude account also
 requires the separate **Use Claude limit resets** setting
 (`settings/claude-limit-reset-redeem`, stored as `claudeLimitResetRedeem`,
 off by default), because Claude's endpoint is undocumented. One use runs at a
-time per account; retired and disabled accounts are refused. No step is
-retried: the caller's `idempotencyKey` makes its own retry of the same
-attempt safe. See [owner management](owner-management.md#limit-resets) for
-the request and answer.
+time per account; retired and disabled accounts are refused. Each provider
+call runs under the account's credential lock, so it never overlaps a
+router-run renewal or sign-in, and the account and both settings are checked
+again immediately before the provider is asked (403 or 409 if they changed
+while it waited). No step is retried. Router logs record only the account,
+provider, outcome, HTTP status or exit code: never provider text or stderr.
+See [owner management](owner-management.md#limit-resets) for the request and
+answer.
 
 - **Codex (verified schema).** Codex 0.177.3's app-server schema has
   `account/rateLimitResetCredit/consume` with params
@@ -188,12 +192,16 @@ the request and answer.
   `{ outcome }`, one of `reset`, `nothingToReset`, `noCredit` or
   `alreadyRedeemed` (the same key already completed a reset). The router
   starts the profile's own `codex app-server` with the isolated helper
-  environment, after the same provider-override check as a quota read and
-  serialized with renewal and sign-in, and sends only `initialize`,
-  `initialized` and the consume call. Outcomes map to `reset`,
-  `nothing_to_reset`, `no_credit` and `already_redeemed`. A JSON-RPC error is
-  a refusal (HTTP 502, or 409 for a rejected credential); a timeout or exit
-  after the call was written is `unconfirmed`. Checked only against a
+  environment, after the same provider-override check as a quota read, and
+  sends only `initialize`, `initialized` and the consume call. Outcomes map
+  to `reset`, `nothing_to_reset`, `no_credit` and `already_redeemed`; an
+  unrecognized one is `unconfirmed`. Codex answers a failed or timed-out
+  upstream consume of its own with a JSON-RPC internal error, after which
+  the credit may be spent, so only these errors are refusals: a rejected
+  credential (409) and a refused request, JSON-RPC `-32700`, `-32600`,
+  `-32601` or `-32602` (502). Any other error, a timeout, or an exit after
+  the call was written is `unconfirmed`; a retry with the same
+  `idempotencyKey` is then safe by Codex's schema. Checked only against a
   synthetic app-server: no real credit has been consumed.
 - **Claude (inferred, undocumented).** Claude Code 2.1.353 (Agent SDK
   0.3.353's native binary) is Bun bytecode: its string constants are
@@ -213,30 +221,46 @@ the request and answer.
   `needs_limit`, `cannot_clear` and `blocked_five_hour` / `_seven_day` /
   `_opus` / `_sonnet` / `_other`, with UI text such as "can't be used while
   you're at another limit it doesn't refill". The organization is
-  `oauthAccount.organizationUuid` in `$CLAUDE_CONFIG_DIR/.claude.json`
-  (`~/.claude.json` for the normal profile), the key the binary also names;
-  it is not a credential and is not in the macOS Keychain entry. From these,
-  the router sends `POST /api/organizations/{organizationUuid}/reset_rate_limits`
-  with body `{"grant_id": …, "request_id": …}`, the same headers and
+  `oauthAccount.organizationUuid` in Claude Code's global config, a key the
+  binary also names: `<home>/.claude.json` for a dedicated
+  `CLAUDE_CONFIG_DIR` profile, and `~/.claude.json` for the normal
+  `~/.claude` profile, file-backed or Keychain, since a terminal uses it
+  without `CLAUDE_CONFIG_DIR` (`~/.claude/.claude.json` only if that has
+  none). It is not a credential and is not in the macOS Keychain entry. It
+  is read through one non-blocking descriptor, only from a regular file of
+  at most 16 MiB and never past the size it had when opened. From these, the
+  router sends `POST /api/organizations/{organizationUuid}/reset_rate_limits`
+  with body `{"grant_id": …, "request_id": …}` and the same headers and
   User-Agent as the grant read plus `content-type: application/json`. The
-  key names `grant_id` and `request_id` are inferred from `grant_id_required`,
-  `next_grant_id` and the CLI's "grant or request id" check; they were not
-  seen in code and no real claim has been sent. `request_id` is the caller's
-  `idempotencyKey`, which must be a UUID for Claude (the CLI keeps an
-  unsettled claim's request id, presumably to settle it). Without a chosen
-  grant the router reads the grant list first and names `next_grant_id`.
-  The access token must be at least a minute from expiry; otherwise the
-  official CLI's usage read renews it first, and the claim is refused if it
-  did not. One POST: no redirects or retries, a 10-second deadline, a
-  256 KiB bound and no retained body. Mapping (the router's reading of the
-  names, not a contract): 2xx is `reset` unless it names a refusal or cannot
-  be read (`unconfirmed`); `reset_unconfirmed` and `stamp_indeterminate`,
-  5xx, and a timeout or drop after connecting are `unconfirmed`; `no_grant`
-  and `unknown_grant` are `no_credit`; `needs_limit` is `nothing_to_reset`;
-  `not_next_grant`, `other_experiment`, `cannot_clear` and `blocked_*` are
-  `not_usable`; other refusals, 401/403, 404 and 429 are errors. The code is
+  key names `grant_id` and `request_id` are inferred from
+  `grant_id_required`, `next_grant_id` and the CLI's "grant or request id"
+  check; they were not seen in code and no real claim has been sent.
+  `grant_id` must be the reset row's `id` (`resetId`): the router does not
+  look up `next_grant_id` itself, because the next grant can change between
+  an attempt and its retry, and a retry must not switch grants.
+  `request_id` is the caller's `idempotencyKey`, which must be a UUID. The
+  CLI keeps an unsettled claim's request id, presumably to settle it, but
+  whether Claude deduplicates a repeated `request_id` is unverified: after
+  `unconfirmed`, check the quota before trying again. Under the account's
+  credential lock, a token within a minute of expiry is first renewed by the
+  official CLI's usage read, and the claim is refused if it was not; the
+  organization is read after that, with the token, so both come from one
+  login. One POST: no redirects (a 3xx is a 502 refusal, not followed) or
+  retries, a 10-second deadline, a 256 KiB bound and no retained body.
+  Mapping (the router's reading of the names, not a contract): a 2xx is
+  `reset` only when its body is an object with `ok`, `reset`, `success` or
+  `claimed` true, or `status`, `outcome` or `result` of `reset`, `ok`,
+  `succeeded`, `success`, `applied`, `claimed` or `completed`, with no
+  `error` and no flag false; any other 2xx body, including `{}`, `null` or a
+  bare value, is `unconfirmed`, since a success was never observed.
+  `reset_unconfirmed`, `stamp_indeterminate`, 5xx, and a timeout or drop
+  after connecting are `unconfirmed`; `no_grant` and `unknown_grant` are
+  `no_credit`; `needs_limit` is `nothing_to_reset`; `not_next_grant`,
+  `other_experiment`, `cannot_clear` and `blocked_*` are `not_usable`;
+  `grant_id_required`, other 4xx, 401/403, 404 and 429 are errors. A code is
   read from `error.code`, `error.reason`, `error.type`, `code`, `reason`,
-  `error`, `status` or `outcome`, whichever names one first.
+  `error`, `status` or `outcome`; only these listed names are recognized,
+  and an unrecognized one is never shown to the owner.
 
 ## Existing desktop and agent projects
 

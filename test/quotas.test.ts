@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { test } from "node:test";
 import http from "node:http";
@@ -7,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import { CredentialCoordinator } from "../src/coordinator.ts";
 import { credentialReaderFor } from "../src/credentials.ts";
 import { accountHelper } from "../src/helpers.ts";
+import { readClaudeOrganization } from "../src/credentials.ts";
 import { claudePlanCapacityUnits, cliVersion, consumeClaudeLimitReset, consumeCodexLimitReset, fetchAccountQuotas, LimitResetUseError, type LimitResetRequest, normalizeClaudeLimitResets, normalizeClaudeProbeMeta, normalizeClaudeQuotas, normalizeCodexLimitResets, readAccountQuotas, normalizeCodexQuotas, normalizeResponseHeaderMeta, normalizeResponseHeaderQuotas } from "../src/quotas.ts";
 import type { AccountConfig } from "../src/types.ts";
 import { captureLogs, fakeJwt, FIXTURES, tempDir, writeClaudeCredentials, writeCodexAuth } from "./support.ts";
@@ -553,8 +555,11 @@ test("Codex consume failures: refusals and lost answers are distinguished, nothi
   };
   const once = await refused("consume-error", 502, /refused the reset request/);
   assert.equal(consumes(once.home).length, 1, "not retried");
+  await refused("consume-invalid-params", 502, /refused the reset request/);
+  await refused("consume-unknown-method", 502, /update Codex/);
   await refused("consume-401", 409, /renew or sign in/);
-  for (const [mode, timeoutMs] of [["consume-hang", 600], ["consume-crash", 2000]] as const) {
+  // An internal or server error after the call was sent may follow a spent credit: unconfirmed, never a refusal.
+  for (const [mode, timeoutMs] of [["consume-internal", 2000], ["consume-server-error", 2000], ["consume-hang", 600], ["consume-crash", 2000]] as const) {
     const account = profile("codex");
     const result = await consumeCodexLimitReset(account, tempDir(), fakeCodex(mode, timeoutMs), { idempotencyKey: "key-12345678" });
     assert.equal(result.outcome, "unconfirmed", mode);
@@ -566,7 +571,8 @@ test("Codex consume failures: refusals and lost answers are distinguished, nothi
   await assert.rejects(consumeCodexLimitReset(overridden, tempDir(), fakeCodex("consume-reset"), { idempotencyKey: "key-12345678" }),
     (error: unknown) => error instanceof LimitResetUseError && error.status === 409 && /not sent/.test(error.message));
   assert.throws(() => readFileSync(join(overridden.home, "requests.jsonl")), "an overridden profile never starts the app-server");
-  assert.doesNotMatch(logs.join("\n"), /SECRET-consume-error/);
+  assert.doesNotMatch(logs.join("\n"), /SECRET/, "redemption logs are metadata only: no provider text or stderr");
+  assert.match(logs.join("\n"), /limit_reset\.codex_failed/);
 });
 
 const ORG = "0f8fad5b-d9cb-469f-a165-70867728950e";
@@ -627,6 +633,17 @@ test("Claude claim maps Claude's refusal codes, and failures after sending are u
     ["5xx", json(503, { error: { message: "SECRET-body" } }), "unconfirmed"],
     ["unreadable", (_q, res) => { res.writeHead(200); res.end("SECRET-<html>"); }, "unconfirmed"],
     ["in-band error", json(200, { error: { message: "SECRET-body" } }), "unconfirmed"],
+    ["empty object", json(200, {}), "unconfirmed"],
+    ["null", json(200, null), "unconfirmed"],
+    ["primitive", json(200, "ok"), "unconfirmed"],
+    ["array", json(200, [{ ok: true }]), "unconfirmed"],
+    ["unknown status", json(200, { status: "pending" }), "unconfirmed"],
+    ["unknown field", json(200, { granted: 1 }), "unconfirmed"],
+    ["ok false", json(200, { ok: false, status: "ok" }), "unconfirmed"],
+    ["ok true", json(200, { ok: true }), "reset"],
+    ["reset true", json(201, { reset: true }), "reset"],
+    ["succeeded", json(200, { status: "succeeded", grant_id: "grant-1" }), "reset"],
+    ["outcome reset", json(200, { outcome: "reset" }), "reset"],
     ["dropped", (req) => { req.socket.destroy(); }, "unconfirmed"],
     ["oversized", (_q, res) => { res.writeHead(200); res.end("x".repeat(300 * 1024)); }, "unconfirmed"],
     ["hang", () => {}, "unconfirmed"],
@@ -640,11 +657,14 @@ test("Claude claim maps Claude's refusal codes, and failures after sending are u
     assert.equal(seen.length, 1, `${name}: never retried`);
   }
   const errors: [string, (req: http.IncomingMessage, res: http.ServerResponse) => void, number, RegExp][] = [
-    ["grant required", json(400, { error: { type: "invalid_request_error", code: "grant_id_required" } }), 502, /grant_id_required/],
+    ["grant required", json(400, { error: { type: "invalid_request_error", code: "grant_id_required" } }), 502, /needs a grant id/],
+    ["redirect", (_q, res) => { res.writeHead(302, { location: "https://example.com/elsewhere" }); res.end(); }, 502, /redirected .*not followed/],
     ["denied", json(401, { error: { type: "authentication_error", message: "SECRET-body" } }), 409, /renew or sign in/],
     ["not offered", json(404, {}), 502, /does not offer/],
     ["rate limited", json(429, {}), 429, /rate limited/],
     ["other 4xx", json(422, { error: { code: "Weird <b>" } }), 502, /HTTP 422\)$/],
+    ["unrecognized code", json(409, { error: { code: "SECRET_unlisted_code" } }), 502, /^Claude refused the reset request \(HTTP 409\)$/],
+    ["unrecognized 403", json(403, { error: { code: "SECRET_surface" } }), 409, /HTTP 403\); renew/],
   ];
   for (const [name, respond, status, message] of errors) {
     const { origin } = await claimServer(t, respond);
@@ -664,13 +684,13 @@ test("Claude claim maps Claude's refusal codes, and failures after sending are u
 test("Claude claim prerequisites: UUID key, organization, CLI version, and a current token renewed only by the official CLI", async t => {
   const { origin, seen } = await claimServer(t, (req, res) => {
     if (req.method === "GET") json(200, { cedar_ember: { eligible: true, next_grant_id: "grant-next", grants: [{ id: "grant-a", resets_left: 1, usable_now: true }] } })(req, res);
-    else json(200, {})(req, res);
+    else json(200, { ok: true })(req, res);
   });
   const options = { ...fakeClaude("renew"), ...fakeVersion(), claudeOrigin: origin };
   const reject = (account: AccountConfig, status: number, message: RegExp, request: LimitResetRequest = { idempotencyKey: KEY, resetId: "grant-1" }, extra = {}) =>
     assert.rejects(consumeClaudeLimitReset(account, tempDir(), { ...options, ...extra }, request),
       (error: unknown) => error instanceof LimitResetUseError && error.status === status && message.test(error.message));
-  await reject(claudeProfile(), 400, /UUID/, { idempotencyKey: "not-a-uuid-key" });
+  await reject(claudeProfile(), 400, /UUID/, { idempotencyKey: "not-a-uuid-key", resetId: "grant-1" });
   await reject(claudeProfile(null), 409, /no organization/);
   await reject(claudeProfile("SECRET-not-a-uuid"), 409, /no organization/);
   await reject(claudeProfile(), 409, /CLI version/, undefined, fakeVersion("fail"));
@@ -686,15 +706,75 @@ test("Claude claim prerequisites: UUID key, organization, CLI version, and a cur
   await reject(stale, 409, /did not renew/, undefined, fakeClaude("ok"));
   assert.equal(seen.length, before);
 
-  // Without a chosen grant, Claude's next grant is read first and named in the claim.
-  assert.equal((await consumeClaudeLimitReset(claudeProfile(), tempDir(), options, { idempotencyKey: KEY })).outcome, "reset");
-  assert.deepEqual(seen.slice(-2).map(r => [r.method, r.url]), [["GET", "/api/oauth/usage?cedar_ember=1&skip_spend=1"], ["POST", `/api/organizations/${ORG}/reset_rate_limits`]]);
-  assert.equal(JSON.parse(seen.at(-1)!.body).grant_id, "grant-next");
+  // A grant must be named: rereading Claude's next grant on a retry could switch grants.
+  const before2 = seen.length;
+  await reject(claudeProfile(), 400, /requires a grant id/, { idempotencyKey: KEY });
+  assert.equal(seen.length, before2, "no grant list read and no claim");
 });
 
-test("Claude claim without a chosen grant and none reported uses nothing", async t => {
-  const { origin, seen } = await claimServer(t, json(200, { cedar_ember: { eligible: true, grants: [] } }));
-  const result = await consumeClaudeLimitReset(claudeProfile(), tempDir(), { ...fakeClaude(), ...fakeVersion(), claudeOrigin: origin }, { idempotencyKey: KEY });
-  assert.equal(result.outcome, "no_credit");
-  assert.deepEqual(seen.map(r => r.method), ["GET"], "no claim without a grant");
+test("the provider is asked only if the owner's recheck still allows it, after any wait", async t => {
+  const stop = () => { throw new LimitResetUseError(403, "Enable Show limit resets in Settings first"); };
+  const codex = profile("codex");
+  await assert.rejects(consumeCodexLimitReset(codex, tempDir(), fakeCodex("consume-reset"), { idempotencyKey: "key-12345678", beforeSend: stop }),
+    (error: unknown) => error instanceof LimitResetUseError && error.status === 403);
+  const methods = readFileSync(join(codex.home, "requests.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line).method);
+  assert.deepEqual(methods, ["initialize", "initialized"], "the consume call is never written");
+
+  const { origin, seen } = await claimServer(t, json(200, { ok: true }));
+  await assert.rejects(consumeClaudeLimitReset(claudeProfile(ORG, Date.now() - 1000), tempDir(), { ...fakeClaude("renew"), ...fakeVersion(), claudeOrigin: origin },
+    { idempotencyKey: KEY, resetId: "grant-1", beforeSend: stop }), (error: unknown) => error instanceof LimitResetUseError && error.status === 403);
+  assert.equal(seen.length, 0, "rechecked after the renewal, before the POST");
+});
+
+test("Claude's claim runs under the account's auth lock, with the organization read after renewal", async t => {
+  const { origin, seen } = await claimServer(t, json(200, { ok: true }));
+  const account = claudeProfile(null, Date.now() - 1000);
+  const order: string[] = [];
+  const coordinator = { withProfileProbe: async (run: (context: unknown, signal: AbortSignal) => Promise<unknown>) => {
+    order.push("lock");
+    // The renewal writes the organization too: a new login's config arrives with its token.
+    writeFileSync(join(account.home, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: ORG } }));
+    try { return await run({ account, workDir: tempDir() }, new AbortController().signal); } finally { order.push("unlock"); }
+  } };
+  const result = await consumeClaudeLimitReset(account, tempDir(), { ...fakeClaude("renew"), ...fakeVersion(), claudeOrigin: origin, coordinator: coordinator as never },
+    { idempotencyKey: KEY, resetId: "grant-1", beforeSend: () => order.push("send") });
+  assert.equal(result.outcome, "reset");
+  assert.deepEqual(order, ["lock", "send", "unlock"], "renewal, recheck and POST all inside the lock");
+  assert.match(seen[0]?.headers.authorization ?? "", /^Bearer renewed-/);
+  assert.equal(seen[0]?.url, `/api/organizations/${ORG}/reset_rate_limits`);
+});
+
+test("the Claude organization: ~/.claude.json for the normal profile, <home>/.claude.json for a dedicated one, regular bounded files only", { skip: process.platform === "win32" }, async () => {
+  const user = tempDir(), other = "11111111-2222-4333-8444-555555555555";
+  const write = (path: string, organizationUuid: string) => writeFileSync(path, JSON.stringify({ oauthAccount: { organizationUuid, emailAddress: "SECRET" } }));
+  const normal = join(user, ".claude"); mkdirSync(normal);
+  write(join(user, ".claude.json"), ORG);
+  write(join(normal, ".claude.json"), other);
+  assert.equal(await readClaudeOrganization({ home: normal }, user), ORG, "a terminal-used normal profile keeps its config beside ~/.claude");
+  assert.equal(await readClaudeOrganization({ home: `${normal}/` }, user), ORG, "however the home is spelled");
+  writeFileSync(join(user, ".claude.json"), JSON.stringify({ projects: {} }));
+  assert.equal(await readClaudeOrganization({ home: normal }, user), other, "falls back to the profile folder's own file");
+
+  const dedicated = join(user, "profiles", "work"); mkdirSync(dedicated, { recursive: true });
+  write(join(user, ".claude.json"), ORG);
+  assert.equal(await readClaudeOrganization({ home: dedicated }, user), undefined, "a dedicated profile never reads the user's file");
+  write(join(dedicated, ".claude.json"), other);
+  assert.equal(await readClaudeOrganization({ home: dedicated }, user), other);
+  write(join(dedicated, ".claude.json"), "not-a-uuid");
+  assert.equal(await readClaudeOrganization({ home: dedicated }, user), undefined);
+
+  // A FIFO is never waited on, and an oversized file is not read.
+  const fifo = join(user, "fifo-home"); mkdirSync(fifo);
+  execFileSync("mkfifo", [join(fifo, ".claude.json")]);
+  const started = Date.now();
+  assert.equal(await readClaudeOrganization({ home: fifo }, user), undefined);
+  assert.ok(Date.now() - started < 1000, "returns at once");
+  const big = join(user, "big-home"); mkdirSync(big);
+  write(join(big, ".claude.json"), other);
+  truncateSync(join(big, ".claude.json"), 16 * 1024 * 1024 + 1);
+  assert.equal(await readClaudeOrganization({ home: big }, user), undefined);
+  const linked = join(user, "linked-home"); mkdirSync(linked);
+  symlinkSync(join(dedicated, ".claude.json"), join(linked, ".claude.json"));
+  write(join(dedicated, ".claude.json"), other);
+  assert.equal(await readClaudeOrganization({ home: linked }, user), other, "a symlinked config is still a regular file");
 });

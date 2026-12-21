@@ -463,7 +463,7 @@ test("using a limit reset: owner-gated by both settings, validated, serialized p
     req.on("data", chunk => { body += chunk; });
     req.on("end", () => {
       res.setHeader("content-type", "application/json");
-      if (req.method === "POST") { claims.push({ url: req.url, body, agent: req.headers["user-agent"] }); claimed = true; res.end("{}"); return; }
+      if (req.method === "POST") { claims.push({ url: req.url, body, agent: req.headers["user-agent"] }); claimed = true; res.end(JSON.stringify({ ok: true })); return; }
       res.end(JSON.stringify({ cedar_ember: { eligible: true, grants: [{ id: "grant-1", label: "Full reset", resets_total: 1, resets_left: claimed ? 0 : 1, usable_now: true }] } }));
     });
   });
@@ -493,7 +493,16 @@ test("using a limit reset: owner-gated by both settings, validated, serialized p
     [{ id: "cx", idempotencyKey: "has spaces in it" }, /idempotencyKey/], [{ id: "cx", idempotencyKey: "k".repeat(129) }, /idempotencyKey/],
     [{ id: "cx", idempotencyKey: key(), resetId: "../../etc/passwd" }, /resetId/], [{ id: "cx", idempotencyKey: key(), resetId: 7 }, /resetId/],
     [{ id: "cx", idempotencyKey: key(), resetId: "a\u0000b" }, /resetId/],
+    [{ id: "cx", idempotencyKey: key(), resetId: null }, /resetId/],
+    [{ id: "fixture", idempotencyKey: key() }, /Claude limit reset requires a grant id; refresh usage first/],
   ] as const) await refused(body, 400, message);
+
+  // An integration cannot use a reset, through the owner path or its own.
+  const socket = router.controlSocket!, integrationToken = ctlToken(), integrationId = randomUUID();
+  assert.equal((await request(socket, "/v1/pair", undefined, { id: integrationId, name: "fixture", tokenHash: hashGatewayToken(integrationToken) })).status, 200);
+  await ownerRequest(store, "grants/save", { id: integrationId, revision: 1, poolIds: [], accountIds: ["cx"] });
+  assert.equal((await request(socket, "/v1/owner/accounts/use-limit-reset", integrationToken, { id: "cx", idempotencyKey: key() })).status, 401);
+  assert.equal((await request(socket, "/v1/accounts/use-limit-reset", integrationToken, { id: "cx", idempotencyKey: key() })).status, 404);
   await refused({ id: "nobody", idempotencyKey: key() }, 404, /account not found/);
   assert.equal(consumes().length, 0, "nothing reaches the provider while refused");
 

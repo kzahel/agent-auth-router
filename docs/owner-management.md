@@ -137,7 +137,7 @@ off by default and stored in `settings.json` only while on.
 ```jsonc
 // request
 { "id": "work",                // account id
-  "resetId": "credit-1",       // optional: a row's id; absent lets Codex pick, or uses Claude's next grant
+  "resetId": "credit-1",       // a row's id: required for Claude; optional for Codex, which then picks
   "idempotencyKey": "6f1c…" }  // 8–128 printable characters without spaces; a UUID for Claude
 // answer
 { "accountId": "work", "provider": "codex",
@@ -146,19 +146,30 @@ off by default and stored in `settings.json` only while on.
   "quotaRefreshed": true }     // the quota, resets included, was read again after the provider answered
 ```
 
-Refusals: 400 for an invalid `id`, `idempotencyKey` or `resetId`, or a provider
-other than Claude and Codex; 403 `Enable Show limit resets in Settings first`
-and, for Claude, `Enable Claude limit-reset redemption in Settings first`;
-404 for an unknown account; 409 for a retired or disabled account, a use
-already running for the account, or a credential the provider refused; 502
-when the provider refused the request; 429 when Claude rate limited it.
-`unconfirmed` means the request may have reached the provider without an
-answer: check the quota, and retry with the same `idempotencyKey` if needed,
-which does not use a second reset. Messages are router text, never provider
-output. The provider is asked once; the router never retries. A use in
-progress blocks `restart --now`. The web dashboard and desktop reach both
-operations only as the owner; a view-only browser and integrations cannot.
-Provider details and what is inferred are in
+Refusals: 400 for an invalid `id`, `idempotencyKey` or `resetId` (including
+`null`; omit it instead), a Claude request without `resetId` (`Claude limit
+reset requires a grant id; refresh usage first`), or a provider other than
+Claude and Codex; 403 `Enable Show limit resets in Settings first` and, for
+Claude, `Enable Claude limit-reset redemption in Settings first`; 404 for an
+unknown account; 409 for a retired or disabled account, a use already
+running for the account, a router stopping or restarting, an account signing
+in, or a credential the provider refused; 502 when the provider refused or
+redirected the request; 429 when Claude rate limited it. The settings and
+the account are checked again just before the provider is asked, after any
+wait for the account's renewal, sign-in or token renewal, with the same
+refusals.
+
+`unconfirmed` means the request may have reached the provider and been used
+without an answer: check the quota before trying again. For Codex, a retry
+with the same `idempotencyKey` does not use a second reset (Codex's schema
+says so). For Claude that is unverified, so no such promise is made; keep
+the key and the `resetId` for a retry so it at least targets the same grant.
+Messages are router text, never provider output. The provider is asked once;
+the router never retries. A use in progress blocks `restart --now`, and none
+starts once a stop or restart is under way. The operation has a 120-second
+budget, which the control socket and `ownerRequest` allow. The web dashboard
+and desktop reach both operations only as the owner; a view-only browser and
+integrations cannot. Provider details and what is inferred are in
 [sources](sources.md#using-a-reset).
 
 ## Migration
