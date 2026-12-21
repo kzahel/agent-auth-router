@@ -62,7 +62,9 @@ with the installed CLI's User-Agent ([sources](docs/sources.md#limit-resets)).
 The owner can use a Codex reset once resets are shown; using a Claude reset
 also needs its own setting, since Claude's claim endpoint is undocumented too
 and its request was inferred from the CLI rather than documented
-([using a reset](docs/sources.md#using-a-reset)). See the
+([using a reset](docs/sources.md#using-a-reset)). On the router host,
+`aar account use-reset` does the same from the command line
+([owner management](docs/owner-management.md#limit-resets)). See the
 [desktop guide](desktop/README.md) for details.
 
 ## How it works
@@ -117,6 +119,7 @@ npm run aar -- client add ci --claude-pool Work # sessions spread across a pool
 npm run aar -- serve                            # prints a web dashboard sign-in link
 npm run aar -- dashboard url                    # a new single-use dashboard link
 npm run aar -- account quotas                   # quota percentages and resets (JSON)
+npm run aar -- account use-reset work           # use a granted limit reset (Claude: --reset-id)
 npm run aar -- doctor --json                    # passive local diagnostics
 npm run aar -- --help
 ```

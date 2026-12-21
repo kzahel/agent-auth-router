@@ -172,6 +172,17 @@ and desktop reach both operations only as the owner; a view-only browser and
 integrations cannot. Provider details and what is inferred are in
 [sources](sources.md#using-a-reset).
 
+On the router host, `aar account use-reset <id> [--reset-id ID]
+[--idempotency-key KEY] [--json]` calls this operation through the running
+router's control socket, or starts the core briefly when no router is running.
+It generates a UUID key unless `--idempotency-key` is given; a given key or
+`--reset-id`, even an empty one, is sent unchanged for the router to validate.
+It prints `outcome: message`, or with `--json` the answer plus the
+`idempotencyKey` it used. An `unconfirmed` answer, or a failure that is not a
+router refusal (such as a dropped connection), prints the key and the command
+that retries with it. The exit status is 0 for `reset`, 2 for any other
+outcome, and 1 for a refusal or error.
+
 ## Migration
 
 Control schema 3 removes integration ownership from pools and converts each

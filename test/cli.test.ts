@@ -5,10 +5,13 @@ import { join } from "node:path";
 import { test } from "node:test";
 import http from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
+import { execFile } from "node:child_process";
+import { createServer } from "node:net";
 import { generateGatewayToken, hashGatewayToken } from "../src/gateway-auth.ts";
-import { ownerRequest } from "../src/owner.ts";
+import { ownerRequest, ownerToken } from "../src/owner.ts";
+import { startRouter } from "../src/runtime.ts";
 import { StateStore } from "../src/state.ts";
-import { tempDir, waitFor, writeClaudeCredentials } from "./support.ts";
+import { fakeJwt, FIXTURES, mockUpstream, tempDir, waitFor, writeClaudeCredentials, writeCodexAuth } from "./support.ts";
 
 test("printed login commands preserve literal profile paths and Claude clears auth/storage overrides", { skip: process.platform === "win32" }, () => {
   const state = tempDir();
@@ -362,4 +365,165 @@ test("cli manages connections and ongoing grant-all access via pairing approve a
   assert.equal(revoked.status, 0, revoked.stderr);
   assert.equal((await runCli("connection", "list")).stdout, `${id}\tRemote YA\trevoked\tall\n`);
   assert.match((await runCli("connection", "grant", "Remote YA", "--all")).stderr, /no active connection/);
+});
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+type CliResult = { status: number; stdout: string; stderr: string };
+/** Runs the CLI without blocking this process, so an in-process router can answer it. */
+const cliAsync = (state: string, args: string[], env: NodeJS.ProcessEnv = process.env) => new Promise<CliResult>((resolve) => {
+  execFile(process.execPath, ["src/cli.ts", "--state", state, ...args], { encoding: "utf8", env }, (error, stdout, stderr) => {
+    resolve({ status: error ? (typeof error.code === "number" ? error.code : 1) : 0, stdout, stderr });
+  });
+});
+const codexConsumes = (home: string) => {
+  try {
+    return readFileSync(join(home, "requests.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line))
+      .filter(m => m.method === "account/rateLimitResetCredit/consume").map(m => m.params);
+  } catch { return []; }
+};
+
+test("account use-reset uses a synthetic Codex reset without a running router, exits by outcome and validates arguments", { skip: process.platform === "win32" }, () => {
+  const state = tempDir("aur-"), store = new StateStore(state);
+  store.init();
+  writeFileSync(join(state, "config.json"), JSON.stringify({ listen: { host: "127.0.0.1", port: 0 } }), { mode: 0o600 });
+  const home = join(state, "profiles", "cx"); mkdirSync(home, { recursive: true });
+  writeCodexAuth(home, fakeJwt(Math.floor(Date.now() / 1000) + 3600, "fresh"));
+  store.saveAccounts([{ id: "cx", provider: "codex", home }]);
+  // The offline core runs `codex app-server` from PATH: a shim for the synthetic app-server, its mode read per run.
+  const bin = join(state, "bin"); mkdirSync(bin);
+  writeFileSync(join(bin, "codex"), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(FIXTURES, "fake-codex-quotas.ts"))} "$(cat "$CODEX_HOME/mode")"\n`, { mode: 0o700 });
+  const mode = (value: string) => writeFileSync(join(home, "mode"), value);
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}` };
+  const run = (...args: string[]) => spawnSync(process.execPath, ["src/cli.ts", "--state", state, "account", "use-reset", ...args], { encoding: "utf8", env });
+  mode("resets");
+
+  // Arguments: checked by the CLI, or passed through unchanged for the owner API to refuse.
+  for (const [args, message] of [
+    [[], /account use-reset requires an account id/],
+    [["cx", "credit-1"], /takes one account id; name a reset with --reset-id/],
+    [["cx", "--idempotency-key", ""], /idempotencyKey must be 8 to 128 printable characters/],
+    [["cx", "--idempotency-key", "short"], /idempotencyKey must be 8 to 128 printable characters/],
+    [["cx", "--reset-id", ""], /resetId must be a reset id the overview reported/],
+    [["cx", "--reset-id", "../x"], /resetId must be a reset id the overview reported/],
+    [["nobody"], /account not found/],
+    [["cx"], /Enable Show limit resets in Settings first/],
+  ] as const) {
+    const refused = run(...args);
+    assert.equal(refused.status, 1, `${args.join(" ")}: ${refused.stderr}`);
+    assert.equal(refused.stdout, "");
+    assert.match(refused.stderr, message);
+    assert.doesNotMatch(refused.stderr, /Retry with/, "a refusal is definite");
+  }
+  assert.match(spawnSync(process.execPath, ["src/cli.ts", "--state", state, "account", "nope"], { encoding: "utf8" }).stderr, /quotas, login-command or use-reset/);
+  assert.deepEqual(codexConsumes(home), [], "nothing reaches the provider while refused");
+
+  store.saveSettings({ ...store.loadSettings(), limitResets: true });
+  const key = "synthetic-key-0001";
+  const used = run("cx", "--reset-id", "credit-1", "--idempotency-key", key);
+  assert.equal(used.status, 0, used.stderr);
+  assert.equal(used.stdout, "reset: Codex reset the account's usage limits\n");
+  assert.deepEqual(codexConsumes(home), [{ idempotencyKey: key, creditId: "credit-1" }]);
+
+  const json = run("cx", "--json");
+  assert.equal(json.status, 0, json.stderr);
+  const answer = JSON.parse(json.stdout);
+  assert.match(answer.idempotencyKey, UUID, "a key is generated when none is given");
+  assert.deepEqual(answer, { accountId: "cx", provider: "codex", outcome: "reset", message: "Codex reset the account's usage limits", quotaRefreshed: true, idempotencyKey: answer.idempotencyKey });
+  assert.deepEqual(codexConsumes(home).at(-1), { idempotencyKey: answer.idempotencyKey }, "without --reset-id Codex picks the credit");
+
+  mode("consume-nothingToReset");
+  const nothing = run("cx");
+  assert.equal(nothing.status, 2, nothing.stderr);
+  assert.match(nothing.stdout, /^nothing_to_reset: /);
+  assert.doesNotMatch(nothing.stdout, /idempotency key/);
+
+  // Codex's own upstream call failed: the credit may be spent, so the key to retry with is printed.
+  mode("consume-internal");
+  const unconfirmed = run("cx", "--reset-id", "credit-2");
+  assert.equal(unconfirmed.status, 2, unconfirmed.stderr);
+  const sent = codexConsumes(home).at(-1);
+  assert.equal(sent.creditId, "credit-2");
+  assert.match(sent.idempotencyKey, UUID);
+  assert.match(unconfirmed.stdout, /^unconfirmed: Codex did not confirm the reset/);
+  assert.ok(unconfirmed.stdout.includes(`idempotency key: ${sent.idempotencyKey}\n`), unconfirmed.stdout);
+  assert.ok(unconfirmed.stdout.includes(`retry with the same key: aar account use-reset cx --reset-id credit-2 --idempotency-key ${sent.idempotencyKey}\n`), unconfirmed.stdout);
+  const unconfirmedJson = run("cx", "--idempotency-key", sent.idempotencyKey, "--json");
+  assert.equal(unconfirmedJson.status, 2);
+  assert.equal(JSON.parse(unconfirmedJson.stdout).outcome, "unconfirmed");
+  assert.equal(JSON.parse(unconfirmedJson.stdout).idempotencyKey, sent.idempotencyKey, "a given key is reused, not replaced");
+});
+
+test("account use-reset goes through a running router: Claude needs --reset-id and its own opt-in", { skip: process.platform === "win32" }, async (t) => {
+  const state = tempDir("aurl-"), store = new StateStore(state);
+  store.init();
+  const claudeHome = join(state, "profiles", "work"); mkdirSync(claudeHome, { recursive: true });
+  writeClaudeCredentials(claudeHome, "synthetic-provider-secret", Date.now() + 3600_000);
+  const organization = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  writeFileSync(join(claudeHome, ".claude.json"), JSON.stringify({ oauthAccount: { organizationUuid: organization } }), { mode: 0o600 });
+  const codexHome = join(state, "profiles", "cx"); mkdirSync(codexHome);
+  writeCodexAuth(codexHome, fakeJwt(Math.floor(Date.now() / 1000) + 3600, "fresh"));
+  store.saveAccounts([{ id: "work", provider: "claude", home: claudeHome }, { id: "cx", provider: "codex", home: codexHome }]);
+  const upstream = await mockUpstream((_req, res, recorded) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify(recorded.url === "/v1/models" ? { data: [{ id: "claude-sonnet-fixture" }] } : { ok: true }));
+  });
+  // Claude's synthetic grant list and claim endpoint on loopback: a claim spends the grant.
+  let claimed = false;
+  const claims: { url: string | undefined; body: string }[] = [];
+  const claude = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", chunk => { body += chunk; });
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json");
+      if (req.method === "POST") { claims.push({ url: req.url, body }); claimed = true; res.end(JSON.stringify({ ok: true })); return; }
+      res.end(JSON.stringify({ cedar_ember: { eligible: true, grants: [{ id: "grant-1", label: "Full reset", resets_total: 1, resets_left: claimed ? 0 : 1, usable_now: true }] } }));
+    });
+  });
+  await new Promise<void>(resolve => claude.listen(0, "127.0.0.1", resolve));
+  t.after(() => { claude.closeAllConnections(); claude.close(); });
+  writeFileSync(join(state, "config.json"), JSON.stringify({ listen: { host: "127.0.0.1", port: 0 }, upstreams: { claude: upstream.origin } }), { mode: 0o600 });
+  const router = await startRouter(store, {
+    claudeCommand: process.execPath, claudeArgs: [join(FIXTURES, "fake-claude-cli.ts"), "ok"],
+    codexCommand: process.execPath, codexArgs: [join(FIXTURES, "fake-codex-quotas.ts"), "resets"],
+    claudeOrigin: `http://127.0.0.1:${(claude.address() as { port: number }).port}`,
+    claudeVersionCommand: process.execPath, claudeVersionArgs: [join(FIXTURES, "fake-version.ts"), "2.1.353 (Claude Code)"],
+  });
+  t.after(() => router.close());
+  const run = (...args: string[]) => cliAsync(state, ["account", "use-reset", ...args]);
+  await ownerRequest(store, "settings/limit-resets", { enabled: true });
+
+  const noGrant = await run("work");
+  assert.equal(noGrant.status, 1);
+  assert.match(noGrant.stderr, /Claude limit reset requires a grant id; refresh usage first/);
+  const notOptedIn = await run("work", "--reset-id", "grant-1");
+  assert.equal(notOptedIn.status, 1);
+  assert.match(notOptedIn.stderr, /Enable Claude limit-reset redemption in Settings first/);
+  assert.equal(claims.length, 0);
+
+  await ownerRequest(store, "settings/claude-limit-reset-redeem", { enabled: true });
+  const used = await run("work", "--reset-id", "grant-1", "--json");
+  assert.equal(used.status, 0, used.stderr);
+  const answer = JSON.parse(used.stdout);
+  assert.match(answer.idempotencyKey, UUID);
+  assert.deepEqual(answer, { accountId: "work", provider: "claude", outcome: "reset", message: "Claude reset the account's usage limits", quotaRefreshed: true, idempotencyKey: answer.idempotencyKey });
+  assert.deepEqual(claims, [{ url: `/api/organizations/${organization}/reset_rate_limits`, body: JSON.stringify({ grant_id: "grant-1", request_id: answer.idempotencyKey }) }]);
+
+  const codex = await run("cx", "--reset-id", "credit-1");
+  assert.equal(codex.status, 0, codex.stderr);
+  assert.equal(codex.stdout, "reset: Codex reset the account's usage limits\n");
+  assert.deepEqual(codexConsumes(codexHome).map(p => p.creditId), ["credit-1"]);
+});
+
+test("account use-reset prints the key to retry with when the router connection drops", { skip: process.platform === "win32" }, async (t) => {
+  const state = tempDir("aurd-"), store = new StateStore(state);
+  store.init();
+  ownerToken(store, true);
+  // Accepts the request, then drops the connection without an answer: the reset may have been used.
+  const dropping = createServer(socket => { socket.once("data", () => socket.destroy()); });
+  await new Promise<void>(resolve => dropping.listen(join(state, "control.sock"), resolve));
+  t.after(() => new Promise<void>(resolve => dropping.close(() => resolve())));
+  const result = await cliAsync(state, ["account", "use-reset", "cx", "--reset-id", "credit-1", "--idempotency-key", "synthetic-key-0002"]);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /the reset may have been used\. Retry with the same key: aar account use-reset cx --reset-id credit-1 --idempotency-key synthetic-key-0002\n$/);
 });

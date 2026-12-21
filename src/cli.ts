@@ -36,6 +36,10 @@ const USAGE = `usage: aar [--state DIR] <command>
   owner <operation>                      administer via the router; JSON on stdin
   account quotas [id]                    fetch quota percentages and reset times (JSON)
   account login-command <id>             print the official CLI login command
+  account use-reset <id> [--reset-id ID] [--idempotency-key KEY] [--json]
+                                         use one granted limit reset (Show limit resets must be
+                                         on; Claude also needs its own setting and --reset-id);
+                                         exits 2 unless the provider reset the limits
   renew <id>                             run the renewal helper once and verify
   doctor [--account ID] [--check-login] [--refresh-usage] [--json]
                                          diagnose without changing state; explicit checks
@@ -212,6 +216,8 @@ async function main(argv: string[]): Promise<void> {
       lines: { type: "string" },
       follow: { type: "boolean", short: "f" },
       crashes: { type: "boolean" },
+      "reset-id": { type: "string" },
+      "idempotency-key": { type: "string" },
     },
   });
   const [command, sub, arg] = positionals;
@@ -330,7 +336,32 @@ async function main(argv: string[]): Promise<void> {
         if (snapshots.some((snapshot) => snapshot.status !== "ok")) process.exitCode = 2;
         return;
       }
-      fail("account requires add, list, quotas or login-command");
+      if (sub === "use-reset") {
+        if (!arg) fail("account use-reset requires an account id");
+        if (positionals.length > 3) fail("account use-reset takes one account id; name a reset with --reset-id");
+        const resetId = values["reset-id"];
+        // An explicit key, even an empty one, goes to the owner API to be validated, never replaced.
+        const idempotencyKey = values["idempotency-key"] ?? randomUUID();
+        const retry = `aar account use-reset ${arg}${resetId !== undefined ? ` --reset-id ${resetId}` : ""} --idempotency-key ${idempotencyKey}`;
+        let result: { outcome: string; message: string; quotaRefreshed: boolean };
+        try {
+          result = await administer("accounts/use-limit-reset", { id: arg, ...(resetId !== undefined ? { resetId } : {}), idempotencyKey });
+        } catch (error) {
+          // A refusal is definite; anything else may have reached the provider.
+          if (error instanceof ControlError) throw error;
+          fail(`${error instanceof Error ? error.message : String(error)}; the reset may have been used. Retry with the same key: ${retry}`);
+        }
+        if (values.json) process.stdout.write(JSON.stringify({ ...result, idempotencyKey }, null, 2) + "\n");
+        else {
+          const lines = [`${result.outcome}: ${result.message}`];
+          if (!result.quotaRefreshed) lines.push("quota not reread yet; refresh usage to see the change");
+          if (result.outcome === "unconfirmed") lines.push(`idempotency key: ${idempotencyKey}`, `retry with the same key: ${retry}`);
+          process.stdout.write(lines.join("\n") + "\n");
+        }
+        if (result.outcome !== "reset") process.exitCode = 2;
+        return;
+      }
+      fail("account requires add, list, quotas, login-command or use-reset");
     }
     case "terminal-login":
       if (!sub) fail("terminal-login requires an account id");
