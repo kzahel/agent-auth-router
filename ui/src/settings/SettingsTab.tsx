@@ -214,7 +214,7 @@ function LimitResetSettings({ visible }: { visible: boolean }) {
           disabled={loading || pending || !enabled.show || enabled.claude === undefined}
           aria-describedby="claude-limit-reset-redeem-hint" onChange={(event) => void change("claude", event.target.checked)} />
       </label>
-      <p id="claude-limit-reset-redeem-hint" className={ui.hint}>Using Claude resets requires both settings. Claude redemption uses an undocumented endpoint that may change or stop working.</p>
+      <p id="claude-limit-reset-redeem-hint" className={ui.hint}>The Claude opt-in is inactive until Show limit resets is on. Claude redemption uses an undocumented endpoint that may change or stop working.</p>
       <p id="limit-resets-status" className={`${ui.hint} ${styles.note}`} role="status">{status}</p>
     </div>
   );

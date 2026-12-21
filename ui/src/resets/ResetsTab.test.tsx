@@ -25,7 +25,7 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 
 describe("ResetsTab", () => {
   it("groups resets by how soon they expire, colors them, and opens an account", async () => {
-    const app = await fakeApp({ overview: () => overview({ accounts: [
+    const app = await fakeApp({ overview: () => overview({ limitResetsEnabled: true, accounts: [
       account("work", { nickname: "Work", provider: "claude", quota: { observedAt: after(0), limitResets: resets([["Fable reset", after(10 * DAY)], ["Full reset", after(5.5 * HOUR)]]) } }),
       account("codex", { quota: { observedAt: after(0), limitResets: resets([["Full reset", after(3 * DAY + HOUR)], ["Spare", after(70 * DAY)]]) } }),
       account("broken", { provider: "claude", quota: { observedAt: after(0), limitResets: resets([], "limit-reset read denied") } }),
@@ -104,7 +104,9 @@ describe("ResetsTab", () => {
   });
 
   it("does not send a request when confirmation is cancelled", async () => {
-    const app = await fakeApp({ overview: () => overview({ accounts: [withResets([grant({ expiresAt: null })])] }) });
+    const app = await fakeApp({
+      overview: () => overview({ limitResetsEnabled: true, accounts: [withResets([grant({ expiresAt: null })])] }),
+    });
     await app.router.reload();
     renderResets(app);
     await userEvent.click(useReset());
@@ -119,7 +121,9 @@ describe("ResetsTab", () => {
   it("explains Claude opt-in on the row and allows confirmation once enabled", async () => {
     let optIn = false;
     const app = await fakeApp({
-      overview: () => overview({ claudeLimitResetRedeem: optIn, accounts: [withResets([grant()], { provider: "claude" })] }),
+      overview: () => overview({
+        limitResetsEnabled: true, claudeLimitResetRedeem: optIn, accounts: [withResets([grant()], { provider: "claude" })],
+      }),
     });
     await app.router.reload();
     const onOpenSettings = vi.fn();
@@ -138,16 +142,17 @@ describe("ResetsTab", () => {
     expect(screen.getByRole("dialog").textContent).toContain("Work (Claude)");
   });
 
-  it("disables unusable or expired grants, and omits controls for retired and unsupported accounts", async () => {
-    const app = await fakeApp({ overview: () => overview({ accounts: [
+  it("disables controls for disabled accounts and unusable or expired grants, and omits controls for retired and unsupported accounts", async () => {
+    const app = await fakeApp({ overview: () => overview({ limitResetsEnabled: true, accounts: [
       withResets([grant({ usableNow: false }), grant({ id: "expired", expiresAt: after(-DAY) })]),
+      withResets([grant()], { id: "disabled", enabled: false }),
       withResets([grant()], { id: "retired", retired: true }),
       withResets([grant()], { id: "other", provider: "antigravity" }),
     ] }) });
     await app.router.reload();
     renderResets(app);
     const buttons = screen.getAllByRole("button", { name: "Use reset" });
-    expect(buttons.map(button => button.title)).toEqual(["This reset has expired", "Not usable right now"]);
+    expect(buttons.map(button => button.title)).toEqual(["This reset has expired", "Not usable right now", "Enable this account first"]);
     for (const button of buttons) {
       expect(button).toHaveProperty("disabled", true);
       await userEvent.click(button);
@@ -165,7 +170,7 @@ describe("ResetsTab", () => {
     ["error", "Error", "The provider refused the request."],
   ] as const)("reports %s accessibly and reloads the overview", async (outcome, kind, message) => {
     const app = await fakeApp({
-      overview: () => overview({ accounts: [withResets([grant({ id: null })])] }),
+      overview: () => overview({ limitResetsEnabled: true, accounts: [withResets([grant({ id: null })])] }),
       "accounts/use-limit-reset": () => {
         if (outcome === "error") throw new Error(message);
         return { accountId: "work", provider: "codex", outcome, message, quotaRefreshed: false } satisfies UseLimitResetResult;
@@ -185,9 +190,41 @@ describe("ResetsTab", () => {
     expect(useReset()).toHaveProperty("disabled", false);
   });
 
+  it.each(["a rejected request", "an unconfirmed result"])("reuses the grant's UUID after %s and clears it after success", async (uncertainOutcome) => {
+    let submitted = 0;
+    const app = await fakeApp({
+      overview: () => overview({ limitResetsEnabled: true, accounts: [
+        withResets([grant(), grant({ id: "grant-2", label: "Spare" })]),
+      ] }),
+      "accounts/use-limit-reset": ({ resetId }) => {
+        if (resetId === "grant-1" && submitted++ === 0) {
+          if (uncertainOutcome === "a rejected request") throw new Error("Request failed after submission.");
+          return { accountId: "work", provider: "codex", outcome: "unconfirmed", message: "Reset unconfirmed.", quotaRefreshed: false } satisfies UseLimitResetResult;
+        }
+        return { accountId: "work", provider: "codex", outcome: "reset", message: "Reset used.", quotaRefreshed: false } satisfies UseLimitResetResult;
+      },
+    });
+    await app.router.reload();
+    renderResets(app);
+    const grantButton = (label: string) =>
+      within(screen.getByText(label).closest("li")!).getByRole("button", { name: "Use reset" });
+    for (const label of ["Full reset", "Spare", "Full reset", "Full reset"]) {
+      await userEvent.click(grantButton(label));
+      await userEvent.click(confirmReset());
+      await waitFor(() => expect(grantButton(label)).toHaveProperty("disabled", false));
+    }
+
+    const bodies = app.called("accounts/use-limit-reset").map(call => call.body);
+    expect(bodies.map(body => body.resetId)).toEqual(["grant-1", "grant-2", "grant-1", "grant-1"]);
+    const keys = bodies.map(body => body.idempotencyKey);
+    expect(keys).toEqual(Array.from({ length: 4 }, () => expect.stringMatching(uuid)));
+    expect(keys[2]).toBe(keys[0]);
+    expect(new Set(keys).size).toBe(3);
+  });
+
   it("uses fresh UUIDs on explicit repeat attempts where randomUUID is unavailable", async () => {
     const app = await fakeApp({
-      overview: () => overview({ accounts: [withResets([grant()])] }),
+      overview: () => overview({ limitResetsEnabled: true, accounts: [withResets([grant()])] }),
       "accounts/use-limit-reset": () => ({
         accountId: "work", provider: "codex", outcome: "nothing_to_reset", message: "No change.", quotaRefreshed: true,
       } satisfies UseLimitResetResult),
@@ -211,7 +248,10 @@ describe("ResetsTab", () => {
 
   it("shows no redemption or opt-in controls to a browser viewer even with grant data", async () => {
     const app = await fakeApp({
-      overview: () => overview({ accounts: [withResets([grant()]), withResets([grant()], { id: "claude", provider: "claude" })] }),
+      overview: () => overview({
+        limitResetsEnabled: true,
+        accounts: [withResets([grant()]), withResets([grant()], { id: "claude", provider: "claude" })],
+      }),
     }, { access: "viewer" });
     await app.router.reload();
     renderResets(app);
@@ -219,5 +259,15 @@ describe("ResetsTab", () => {
     expect(screen.queryByRole("button", { name: "Use reset" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Enable in Settings" })).toBeNull();
     expect(app.called("accounts/use-limit-reset")).toHaveLength(0);
+  });
+
+  it.each([false, undefined])("keeps grant details visible without offering redemption when the overview flag is %s", async (limitResetsEnabled) => {
+    const app = await fakeApp({
+      overview: () => overview({ limitResetsEnabled, accounts: [withResets([grant()])] }),
+    });
+    await app.router.reload();
+    renderResets(app);
+    expect(screen.getByText("Full reset")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Use reset" })).toBeNull();
   });
 });

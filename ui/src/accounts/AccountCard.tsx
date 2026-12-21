@@ -134,7 +134,7 @@ export function AccountCard({ account: a, login, presentation, showFableQuota, c
       })}
       {!windows.length && <p className={ui.hint}>Quota not checked</p>}
       {a.quota?.credits && <p className={ui.hint}>{creditsText(a.quota.credits, a.quota.ordinaryUsageAllowed, a.creditUse)}</p>}
-      {a.quota?.limitResets && <LimitResetList account={a} resets={a.quota.limitResets} canUseResets={!readOnly && overview?.limitResetsEnabled !== false}
+      {a.quota?.limitResets && <LimitResetList account={a} resets={a.quota.limitResets} canUseResets={!readOnly && overview?.limitResetsEnabled === true}
         claudeLimitResetRedeem={claudeLimitResetRedeem} onOpenSettings={onOpenSettings} />}
       {!readOnly && <LimitResetFeedback accountId={a.id} showEmpty={!!a.quota?.limitResets?.resets.length} />}
       {(a.error || a.blocked) && <p className={ui.unknown}>{a.blocked ?? a.error}</p>}

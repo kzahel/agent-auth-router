@@ -216,7 +216,7 @@ describe("limit resets", () => {
   it("badges resets expiring within a week, and opens an account from the Resets tab", async () => {
     const soon = new Date(Date.now() + 3 * 86_400_000).toISOString(), later = new Date(Date.now() + 40 * 86_400_000).toISOString();
     const resets = (expiresAt: string, available = 1) => ({ observedAt: soon, available, resets: [{ label: "Full reset", available, total: available, expiresAt, usableNow: true }] });
-    const app = await fakeApp({ overview: () => overview({ accounts: [
+    const app = await fakeApp({ overview: () => overview({ limitResetsEnabled: true, accounts: [
       account("work", { nickname: "Work", provider: "claude", quota: { observedAt: soon, limitResets: resets(soon, 2) } }),
       account("home", { quota: { observedAt: soon, limitResets: resets(later) } }),
     ] }) }, { snapshots });
@@ -234,11 +234,14 @@ describe("limit resets", () => {
     const result = new Promise<UseLimitResetResult>(resolve => { complete = resolve; });
     const app = await fakeApp({
       overview: () => overview({
-        limitResetsEnabled: true, claudeLimitResetRedeem: optIn,
+        limitResetsEnabled: true, claudeLimitResetRedeem: optIn, showFableQuota: false,
         accounts: [account("work", {
           provider: "claude",
-          windows: [{ bucket: "five_hour", windowMinutes: 300, usedPercent: redeemed ? 0 : 93,
-            remainingPercent: redeemed ? 100 : 7, resetsAt: null, scope: "all" }],
+          windows: [
+            { bucket: "five_hour", windowMinutes: 300, usedPercent: redeemed ? 0 : 93,
+              remainingPercent: redeemed ? 100 : 7, resetsAt: null, scope: "all" },
+            { bucket: "seven_day_fable", windowMinutes: 10080, usedPercent: 100, remainingPercent: 0, resetsAt: null, scope: "fable" },
+          ],
           quota: { observedAt, limitResets: { observedAt, available: redeemed ? 0 : 1, resets: redeemed ? [] : [resetGrant] } },
         })],
       }),
@@ -265,6 +268,7 @@ describe("limit resets", () => {
     await userEvent.click(panel().getByRole("button", { name: "Use reset" }));
     const dialog = within(screen.getByRole("dialog"));
     expect(dialog.getByText(/93% used/)).toBeTruthy();
+    expect(dialog.queryByText(/Fable/)).toBeNull();
     await userEvent.click(dialog.getByRole("button", { name: "Use reset" }));
     await navigate("Accounts");
     expect(panel().getByRole("button", { name: "Using reset…" })).toHaveProperty("disabled", true);

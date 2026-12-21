@@ -17,7 +17,7 @@ export function ResetsTab({ visible, onOpenAccount, onOpenSettings }: { visible:
   const { native } = useApp();
   const { overview, access } = useRouterView();
   const readOnly = !native && access === "viewer";
-  const canUseResets = !readOnly && overview?.limitResetsEnabled !== false;
+  const canUseResets = !readOnly && overview?.limitResetsEnabled === true;
   const now = useNow(visible);
   const accounts = overview?.accounts ?? [];
   const read = accounts.filter(a => a.quota?.limitResets);

@@ -2,13 +2,14 @@ import { createContext, useContext, useRef, useState, type ReactNode } from "rea
 import { useConfirm } from "../app/ConfirmDialog.tsx";
 import { useApp } from "../app/context.tsx";
 import { errorText } from "../lib/format.ts";
-import { quotaLabel, tenth } from "../lib/quota.ts";
+import { quotaLabel, quotaVisible, tenth } from "../lib/quota.ts";
 import { accountName, resetUrgency, type AccountReset } from "../lib/resets.ts";
-import type { Account, UseLimitResetResult } from "../protocol/types.ts";
+import type { Account, LimitResetOutcome, UseLimitResetResult } from "../protocol/types.ts";
 import styles from "./resets.module.css";
 
 type Feedback = { kind: "Success" | "Warning" | "Error"; account: string; message: string };
 type Attempt = { busy: boolean; feedback?: Feedback };
+const DEFINITE_OUTCOMES = new Set<LimitResetOutcome>(["reset", "already_redeemed", "no_credit", "nothing_to_reset", "not_usable"]);
 const ResetActions = createContext<{
   attempts: ReadonlyMap<string, Attempt>;
   redeem(reset: AccountReset): Promise<void>;
@@ -20,9 +21,10 @@ function useResetActions() {
   return actions;
 }
 
-function usageSummary(account: Account): string {
+function usageSummary(account: Account, showFableQuota: boolean | undefined): string {
   let peak: { percent: number; label: string } | undefined;
   for (const window of account.windows) {
+    if (!quotaVisible(window.bucket, showFableQuota)) continue;
     const used = window.usedPercent ?? (window.remainingPercent == null ? null : 100 - window.remainingPercent);
     if (used != null && Number.isFinite(used) && (!peak || used > peak.percent)) {
       peak = { percent: used, label: quotaLabel(window) };
@@ -50,6 +52,7 @@ export function LimitResetActionsProvider({ children }: { children: ReactNode })
   const { api, native, router } = useApp();
   const confirm = useConfirm();
   const active = useRef(new Set<string>());
+  const retryKeys = useRef(new Map<string, string>());
   const [attempts, setAttempts] = useState(new Map<string, Attempt>());
 
   const redeem = async (reset: AccountReset) => {
@@ -62,16 +65,22 @@ export function LimitResetActionsProvider({ children }: { children: ReactNode })
     const expiry = expiresAt ? `expires ${new Date(expiresAt).toLocaleString()}` : "no expiry reported";
     active.current.add(id);
     try {
-      const question = `Use “${label ?? "Reset"}” for ${name} (${expiry})? ${usageSummary(account)} Using a reset consumes one credit immediately and cannot be undone.`;
+      const usage = usageSummary(account, router.view.overview?.showFableQuota);
+      const question = `Use “${label ?? "Reset"}” for ${name} (${expiry})? ${usage} Using a reset consumes one credit immediately and cannot be undone.`;
       if (!await confirm(question, "Use reset") || !canManage()) return;
 
       const update = (attempt: Attempt) => setAttempts(previous => new Map(previous).set(id, attempt));
       update({ busy: true });
       let feedback: Feedback;
       try {
+        // Without a grant ID the router chooses the grant, so the retry is scoped to that account's default selection.
+        const target = JSON.stringify([id, resetId || null]);
+        const idempotencyKey = retryKeys.current.get(target) ?? attemptId();
+        retryKeys.current.set(target, idempotencyKey);
         const result = await api<UseLimitResetResult>("accounts/use-limit-reset", {
-          id, ...(resetId ? { resetId } : {}), idempotencyKey: attemptId(),
+          id, ...(resetId ? { resetId } : {}), idempotencyKey,
         });
+        if (DEFINITE_OUTCOMES.has(result.outcome)) retryKeys.current.delete(target);
         const kind = result.outcome === "reset" || result.outcome === "already_redeemed" ? "Success" : "Warning";
         feedback = { kind, account: name, message: result.message };
       } catch (failure) {
@@ -100,7 +109,8 @@ export function UseResetButton({ reset, now, claudeLimitResetRedeem, onOpenSetti
 
   const busy = attempts.get(account.id)?.busy ?? false;
   const claudeLocked = account.provider === "claude" && claudeLimitResetRedeem !== true;
-  const reason = reset.usableNow === false ? "Not usable right now"
+  const reason = !account.enabled ? "Enable this account first"
+    : reset.usableNow === false ? "Not usable right now"
     : resetUrgency(reset.expiresAt, now) === "expired" ? "This reset has expired"
     : claudeLocked ? "Enable Claude limit resets in Settings" : undefined;
   return (

@@ -92,7 +92,8 @@ describe("SettingsTab", () => {
     await waitFor(() => expect(optIn).toHaveProperty("checked", true));
     expect(optIn).toHaveProperty("disabled", true);
     expect(app.called(operation).map(call => call.body)).toEqual([{}]);
-    expect(screen.getByText(/requires both settings/)).toBeTruthy();
+    const hint = screen.getByText(/Claude opt-in is inactive until Show limit resets is on/);
+    expect(optIn.getAttribute("aria-describedby")).toBe(hint.id);
     expect(screen.getByText(/official Codex app-server/)).toBeTruthy();
 
     await userEvent.click(screen.getByRole("checkbox", { name: "Show limit resets" }));

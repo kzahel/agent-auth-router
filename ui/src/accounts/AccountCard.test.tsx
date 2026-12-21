@@ -2,7 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { UseLimitResetResult } from "../protocol/types.ts";
-import { account, fakeApp } from "../test/fake-app.tsx";
+import { account, fakeApp, overview } from "../test/fake-app.tsx";
 import { AccountCard } from "./AccountCard.tsx";
 
 const props = { login: undefined, presentation: "external" as const, onEditNickname: () => {}, onRemove: async () => {} };
@@ -37,7 +37,8 @@ describe("AccountCard", () => {
   });
 
   it("shows limit resets with their expiry, an unknown read's reason, and nothing when not read", async () => {
-    const app = await fakeApp();
+    const app = await fakeApp({ overview: () => overview({ limitResetsEnabled: true }) });
+    await app.router.reload();
     const expires = "2026-12-10T22:00:00.000Z";
     const { unmount } = app.render(<AccountCard {...props} account={account("work", { quota: { observedAt: expires, limitResets: { observedAt: expires, available: 3, resets: [
       { label: "Full reset", available: 1, total: 1, expiresAt: expires, usableNow: true },
@@ -56,6 +57,7 @@ describe("AccountCard", () => {
 
   it("uses a reset inline after confirmation and keeps the result if the grant list disappears", async () => {
     const app = await fakeApp({
+      overview: () => overview({ limitResetsEnabled: true }),
       "accounts/use-limit-reset": () => ({
         accountId: "work", provider: "codex", outcome: "reset", message: "Reset used.", quotaRefreshed: true,
       } satisfies UseLimitResetResult),
@@ -78,7 +80,7 @@ describe("AccountCard", () => {
   });
 
   it("gates Claude reset use on opt-in and offers a path to Settings", async () => {
-    const app = await fakeApp();
+    const app = await fakeApp({ overview: () => overview({ limitResetsEnabled: true }) });
     await app.router.reload();
     const work = account("work", { provider: "claude", quota: grantedQuota });
     const onOpenSettings = vi.fn();
@@ -95,7 +97,15 @@ describe("AccountCard", () => {
   });
 
   it("keeps grant details visible on a viewer's card without a redemption action", async () => {
-    const app = await fakeApp({}, { access: "viewer" });
+    const app = await fakeApp({ overview: () => overview({ limitResetsEnabled: true }) }, { access: "viewer" });
+    await app.router.reload();
+    app.render(<AccountCard {...props} account={account("work", { quota: grantedQuota })} />);
+    expect(screen.getByText("Usage credit · no expiry reported")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Use reset" })).toBeNull();
+  });
+
+  it.each([false, undefined])("shows no redemption action when the overview flag is %s", async (limitResetsEnabled) => {
+    const app = await fakeApp({ overview: () => overview({ limitResetsEnabled }) });
     await app.router.reload();
     app.render(<AccountCard {...props} account={account("work", { quota: grantedQuota })} />);
     expect(screen.getByText("Usage credit · no expiry reported")).toBeTruthy();
