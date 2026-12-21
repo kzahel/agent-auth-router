@@ -1,7 +1,7 @@
 import { act, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import type { CacheHealthProvider, CacheHealthWindow } from "../protocol/types.ts";
+import type { CacheHealthProvider, CacheHealthWindow, UseLimitResetResult } from "../protocol/types.ts";
 import { account, fakeApp, overview } from "../test/fake-app.tsx";
 import { App } from "./App.tsx";
 import styles from "./app.module.css";
@@ -11,6 +11,8 @@ const snapshots = {
   requests: () => ({ requests: [] }),
   activity: () => ({ accounts: {} }),
 };
+const resetGrant = { id: "credit", label: "Full reset", available: 1, total: 1, expiresAt: null, usableNow: true };
+const observedAt = "2026-12-10T22:00:00.000Z";
 
 describe("dashboard access", () => {
   it("shows the login command when the whole dashboard requires sign-in", async () => {
@@ -24,7 +26,12 @@ describe("dashboard access", () => {
   });
 
   it("lets viewers use the dashboard and gates every management tab without mounting its controls", async () => {
-    const app = await fakeApp({ overview: () => overview({ accounts: [account("work")] }) }, { access: "viewer", snapshots });
+    const work = account("work", { provider: "claude", quota: {
+      observedAt, limitResets: { observedAt, available: 1, resets: [resetGrant] },
+    } });
+    const app = await fakeApp({ overview: () => overview({
+      accounts: [work], limitResetsEnabled: true, claudeLimitResetRedeem: true,
+    }) }, { access: "viewer", snapshots });
     await app.router.reload();
     app.render(<App loginCommand="aar --state '/server/state' dashboard url" />);
     expect(screen.getByText(/View only/)).toBeTruthy();
@@ -36,6 +43,8 @@ describe("dashboard access", () => {
       expect(panel.getByText("aar --state '/server/state' dashboard url")).toBeTruthy();
       expect(panel.getAllByRole("button")).toEqual([panel.getByRole("button", { name: "Copy command" })]);
     }
+    expect(screen.queryByText("Use reset")).toBeNull();
+    expect(screen.queryByText("Allow using Claude limit resets")).toBeNull();
     expect(app.calls.every(c => ["overview", "sessions/recent", "history/cost"].includes(c.operation))).toBe(true);
     await userEvent.click(screen.getByRole("tab", { name: "Dashboard" }));
     expect(screen.getByRole("combobox")).toBeTruthy();
@@ -217,5 +226,59 @@ describe("limit resets", () => {
     await userEvent.click(within(screen.getByRole("tabpanel")).getByRole("button", { name: "Work · claude" }));
     expect(screen.getByRole("tab", { selected: true }).textContent).toBe("Accounts");
     expect(document.activeElement?.id).toBe("account-work");
+  });
+
+  it("wires Claude opt-in and shares pending redemption, feedback and refreshed usage across tabs", async () => {
+    let optIn = false, redeemed = false;
+    let complete!: (result: UseLimitResetResult) => void;
+    const result = new Promise<UseLimitResetResult>(resolve => { complete = resolve; });
+    const app = await fakeApp({
+      overview: () => overview({
+        limitResetsEnabled: true, claudeLimitResetRedeem: optIn,
+        accounts: [account("work", {
+          provider: "claude",
+          windows: [{ bucket: "five_hour", windowMinutes: 300, usedPercent: redeemed ? 0 : 93,
+            remainingPercent: redeemed ? 100 : 7, resetsAt: null, scope: "all" }],
+          quota: { observedAt, limitResets: { observedAt, available: redeemed ? 0 : 1, resets: redeemed ? [] : [resetGrant] } },
+        })],
+      }),
+      "settings/limit-resets": () => ({ enabled: true }),
+      "settings/claude-limit-reset-redeem": ({ enabled }) => {
+        if (typeof enabled === "boolean") optIn = enabled;
+        return { enabled: optIn };
+      },
+      "accounts/use-limit-reset": () => result,
+    }, { snapshots });
+    await app.router.reload();
+    app.render(<App />);
+    const navigate = (name: string) => userEvent.click(screen.getByRole("tab", { name }));
+    const panel = () => within(screen.getByRole("tabpanel"));
+
+    await navigate("Accounts");
+    expect(panel().getByRole("button", { name: "Use reset" })).toHaveProperty("disabled", true);
+    await userEvent.click(panel().getByRole("button", { name: "Enable in Settings" }));
+    expect(screen.getByRole("tab", { selected: true }).textContent).toBe("Settings");
+    await userEvent.click(panel().getByRole("checkbox", { name: "Allow using Claude limit resets" }));
+    expect(app.router.view.overview?.claudeLimitResetRedeem).toBe(true);
+
+    await navigate("Resets");
+    await userEvent.click(panel().getByRole("button", { name: "Use reset" }));
+    const dialog = within(screen.getByRole("dialog"));
+    expect(dialog.getByText(/93% used/)).toBeTruthy();
+    await userEvent.click(dialog.getByRole("button", { name: "Use reset" }));
+    await navigate("Accounts");
+    expect(panel().getByRole("button", { name: "Using reset…" })).toHaveProperty("disabled", true);
+    expect(app.called("accounts/use-limit-reset")).toHaveLength(1);
+
+    await act(async () => {
+      redeemed = true;
+      complete({ accountId: "work", provider: "claude", outcome: "reset", message: "Claude usage reset.", quotaRefreshed: true });
+    });
+    expect(panel().getByRole("progressbar", { name: "five_hour remaining" })).toHaveProperty("value", 100);
+    expect(panel().queryByRole("button", { name: "Use reset" })).toBeNull();
+    expect(panel().getByText(/Claude usage reset\./).closest('[role="status"]')).toBeTruthy();
+    await navigate("Resets");
+    expect(panel().getByText("No unused limit resets.")).toBeTruthy();
+    expect(panel().getByRole("status").textContent).toMatch(/Success.*Claude usage reset\./);
   });
 });

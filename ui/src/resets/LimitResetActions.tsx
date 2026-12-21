@@ -1,0 +1,127 @@
+import { createContext, useContext, useRef, useState, type ReactNode } from "react";
+import { useConfirm } from "../app/ConfirmDialog.tsx";
+import { useApp } from "../app/context.tsx";
+import { errorText } from "../lib/format.ts";
+import { quotaLabel, tenth } from "../lib/quota.ts";
+import { accountName, resetUrgency, type AccountReset } from "../lib/resets.ts";
+import type { Account, UseLimitResetResult } from "../protocol/types.ts";
+import styles from "./resets.module.css";
+
+type Feedback = { kind: "Success" | "Warning" | "Error"; account: string; message: string };
+type Attempt = { busy: boolean; feedback?: Feedback };
+const ResetActions = createContext<{
+  attempts: ReadonlyMap<string, Attempt>;
+  redeem(reset: AccountReset): Promise<void>;
+} | null>(null);
+
+function useResetActions() {
+  const actions = useContext(ResetActions);
+  if (!actions) throw new Error("Limit reset actions require LimitResetActionsProvider");
+  return actions;
+}
+
+function usageSummary(account: Account): string {
+  let peak: { percent: number; label: string } | undefined;
+  for (const window of account.windows) {
+    const used = window.usedPercent ?? (window.remainingPercent == null ? null : 100 - window.remainingPercent);
+    if (used != null && Number.isFinite(used) && (!peak || used > peak.percent)) {
+      peak = { percent: used, label: quotaLabel(window) };
+    }
+  }
+  if (!peak) return "Usage is unknown. Check usage before spending a credit.";
+  const reported = account.freshness === "fresh" ? "Highest reported usage" : "Highest last known usage";
+  const percent = tenth(peak.percent);
+  const summary = `${reported} is ${percent}% used (${peak.label}).`;
+  return percent < 80 ? `${summary} Usage is below 80%. Consider saving the credit until you are closer to a limit.` : summary;
+}
+
+function attemptId(): string {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  // randomUUID requires a secure context. getRandomValues also works on HTTP.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/** Both tabs share one pending attempt per account and retain its result across overview refreshes. */
+export function LimitResetActionsProvider({ children }: { children: ReactNode }) {
+  const { api, native, router } = useApp();
+  const confirm = useConfirm();
+  const active = useRef(new Set<string>());
+  const [attempts, setAttempts] = useState(new Map<string, Attempt>());
+
+  const redeem = async (reset: AccountReset) => {
+    const { account, id: resetId, label, expiresAt } = reset;
+    const { id, provider } = account;
+    const canManage = () => !!native || router.view.access === "owner";
+    if (!canManage() || active.current.has(id)) return;
+
+    const name = `${accountName(account)} (${provider === "claude" ? "Claude" : "Codex"})`;
+    const expiry = expiresAt ? `expires ${new Date(expiresAt).toLocaleString()}` : "no expiry reported";
+    active.current.add(id);
+    try {
+      const question = `Use “${label ?? "Reset"}” for ${name} (${expiry})? ${usageSummary(account)} Using a reset consumes one credit immediately and cannot be undone.`;
+      if (!await confirm(question, "Use reset") || !canManage()) return;
+
+      const update = (attempt: Attempt) => setAttempts(previous => new Map(previous).set(id, attempt));
+      update({ busy: true });
+      let feedback: Feedback;
+      try {
+        const result = await api<UseLimitResetResult>("accounts/use-limit-reset", {
+          id, ...(resetId ? { resetId } : {}), idempotencyKey: attemptId(),
+        });
+        const kind = result.outcome === "reset" || result.outcome === "already_redeemed" ? "Success" : "Warning";
+        feedback = { kind, account: name, message: result.message };
+      } catch (failure) {
+        feedback = { kind: "Error", account: name, message: errorText(failure) };
+      }
+      update({ busy: true, feedback });
+      try { await router.reload(); } catch { /* RouterState reports refresh failures in the shell. */ }
+      update({ busy: false, feedback });
+    } finally {
+      active.current.delete(id);
+    }
+  };
+
+  return <ResetActions value={{ attempts, redeem }}>{children}</ResetActions>;
+}
+
+export function UseResetButton({ reset, now, claudeLimitResetRedeem, onOpenSettings }: {
+  reset: AccountReset;
+  now: number;
+  claudeLimitResetRedeem?: boolean | undefined;
+  onOpenSettings?: (() => void) | undefined;
+}) {
+  const { attempts, redeem } = useResetActions();
+  const { account } = reset;
+  if (account.retired || reset.available <= 0 || (account.provider !== "codex" && account.provider !== "claude")) return null;
+
+  const busy = attempts.get(account.id)?.busy ?? false;
+  const claudeLocked = account.provider === "claude" && claudeLimitResetRedeem !== true;
+  const reason = reset.usableNow === false ? "Not usable right now"
+    : resetUrgency(reset.expiresAt, now) === "expired" ? "This reset has expired"
+    : claudeLocked ? "Enable Claude limit resets in Settings" : undefined;
+  return (
+    <span className={styles.controls}>
+      <button type="button" className={styles.useReset} disabled={busy || !!reason} aria-busy={busy} title={reason}
+        onClick={() => void redeem(reset)}>{busy ? "Using reset…" : "Use reset"}</button>
+      {claudeLocked && (onOpenSettings
+        ? <button type="button" className={styles.settingsLink} onClick={onOpenSettings}>Enable in Settings</button>
+        : <small>Enable Claude limit resets in Settings</small>)}
+    </span>
+  );
+}
+
+export function LimitResetFeedback({ accountId, showEmpty = true }: { accountId?: string; showEmpty?: boolean }) {
+  const { attempts } = useResetActions();
+  const entries = accountId === undefined ? [...attempts] : [[accountId, attempts.get(accountId)] as const];
+  const messages = entries.flatMap(([id, attempt]) => attempt?.feedback ? (
+    <p key={id} className={styles.feedback} data-kind={attempt.feedback.kind}>
+      <strong>{attempt.feedback.kind}</strong> · {attempt.feedback.account} · {attempt.feedback.message}
+    </p>
+  ) : []);
+  if (!showEmpty && !messages.length) return null;
+  return <div role="status" aria-atomic="false">{messages}</div>;
+}

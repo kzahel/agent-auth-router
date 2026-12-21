@@ -144,33 +144,77 @@ function CompressionSettings({ visible }: { visible: boolean }) {
   );
 }
 
-// Off by default: Claude's resets come from an undocumented endpoint that may go away.
+const RESET_SETTINGS = {
+  show: "settings/limit-resets",
+  claude: "settings/claude-limit-reset-redeem",
+} as const;
+
 function LimitResetSettings({ visible }: { visible: boolean }) {
   const { api, router } = useApp();
-  const [enabled, setEnabled] = useState(false);
+  const [enabled, setEnabled] = useState<Partial<Record<keyof typeof RESET_SETTINGS, boolean>>>({});
+  const [loading, setLoading] = useState(true);
+  const [pending, setPending] = useState(false);
+  const saving = useRef(false);
   const [status, setStatus] = useState("");
-  const load = useCallback(async (report = true) => {
+  useEffect(() => {
+    if (!visible || saving.current) return;
+    let active = true;
+    setLoading(true);
+    void Promise.allSettled([
+      api<{ enabled: boolean }>(RESET_SETTINGS.show, {}),
+      api<{ enabled: boolean }>(RESET_SETTINGS.claude, {}),
+    ]).then(([show, claude]) => {
+      if (!active) return;
+      setEnabled({
+        show: show.status === "fulfilled" ? show.value.enabled : undefined,
+        claude: claude.status === "fulfilled" ? claude.value.enabled : undefined,
+      });
+      const failure = [show, claude].find(result => result.status === "rejected");
+      setStatus(failure ? errorText(failure.reason) : "");
+      setLoading(false);
+    });
+    return () => { active = false; };
+  }, [visible, api]);
+
+  const change = async (setting: keyof typeof RESET_SETTINGS, desired: boolean) => {
+    if (saving.current) return;
+    const previous = enabled[setting];
+    const update = (value: boolean | undefined) => setEnabled(current => ({ ...current, [setting]: value }));
+    saving.current = true;
+    setPending(true);
+    update(desired);
     try {
-      setEnabled((await api<{ enabled: boolean }>("settings/limit-resets")).enabled);
-      if (report) setStatus("");
-    } catch (failure) { setStatus(errorText(failure)); }
-  }, [api]);
-  useEffect(() => { if (visible) void load(); }, [visible, load]);
+      try {
+        const saved = await api<{ enabled: boolean }>(RESET_SETTINGS[setting], { enabled: desired });
+        update(saved.enabled);
+        setStatus(setting === "show" && saved.enabled ? "Resets appear on each account after its next usage check." : "");
+      } catch (failure) {
+        update(previous);
+        throw failure;
+      }
+      await router.reload();
+    } catch (failure) {
+      setStatus(errorText(failure));
+    } finally {
+      saving.current = false;
+      setPending(false);
+    }
+  };
+
   return (
     <div className={styles.group}>
       <h3>Limit resets</h3>
       <label className={styles.row}>Show limit resets
-        <input id="limit-resets" type="checkbox" checked={enabled} onChange={async (event) => {
-          const desired = event.target.checked;
-          setEnabled(desired);
-          try {
-            setEnabled((await api<{ enabled: boolean }>("settings/limit-resets", { enabled: desired })).enabled);
-            setStatus(desired ? "Resets appear on each account after its next usage check." : "");
-            await router.reload();
-          } catch (failure) { setStatus(errorText(failure)); void load(false); }
-        }} />
+        <input id="limit-resets" type="checkbox" checked={enabled.show ?? false} disabled={loading || pending || enabled.show === undefined}
+          aria-describedby="limit-resets-hint" onChange={(event) => void change("show", event.target.checked)} />
       </label>
-      <p className={ui.hint}>Reads how many free usage-limit resets each account has and when they expire, with each usage check. Codex reports them in its usage read. Claude needs a separate read of an undocumented endpoint, which may stop working. The router never uses a reset.</p>
+      <p id="limit-resets-hint" className={ui.hint}>Usage checks show available resets and when they expire. With Show limit resets on, you can use Codex credits through the official Codex app-server.</p>
+      <label className={styles.row}>Allow using Claude limit resets
+        <input id="claude-limit-reset-redeem" type="checkbox" checked={enabled.claude ?? false}
+          disabled={loading || pending || !enabled.show || enabled.claude === undefined}
+          aria-describedby="claude-limit-reset-redeem-hint" onChange={(event) => void change("claude", event.target.checked)} />
+      </label>
+      <p id="claude-limit-reset-redeem-hint" className={ui.hint}>Using Claude resets requires both settings. Claude redemption uses an undocumented endpoint that may change or stop working.</p>
       <p id="limit-resets-status" className={`${ui.hint} ${styles.note}`} role="status">{status}</p>
     </div>
   );

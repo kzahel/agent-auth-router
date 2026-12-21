@@ -8,6 +8,7 @@ import { AppProvider } from "../app/context.tsx";
 import { RouterState } from "../app/router-state.ts";
 import { AppClient, type DesktopShell, type Inbound, type Port } from "../protocol/client.ts";
 import type { Account, Overview } from "../protocol/types.ts";
+import { LimitResetActionsProvider } from "../resets/LimitResetActions.tsx";
 
 type Handler = (body: Record<string, unknown>) => unknown;
 
@@ -68,7 +69,13 @@ export async function fakeApp(handlers: Record<string, Handler> = {}, options: {
     /** The calls made for one operation, in order. */
     called: (operation: string) => calls.filter(c => c.operation === operation),
     render: (ui: ReactNode) => {
-      const wrap = (node: ReactNode) => <AppProvider client={client} router={router}><ConfirmProvider>{node}</ConfirmProvider></AppProvider>;
+      const wrap = (node: ReactNode) => (
+        <AppProvider client={client} router={router}>
+          <ConfirmProvider>
+            <LimitResetActionsProvider>{node}</LimitResetActionsProvider>
+          </ConfirmProvider>
+        </AppProvider>
+      );
       const result = render(wrap(ui));
       return { ...result, rerender: (node: ReactNode) => result.rerender(wrap(node)) };
     },

@@ -10,7 +10,11 @@ import { AddAccountForm } from "./AddAccountForm.tsx";
 import { NicknameEditor } from "./NicknameEditor.tsx";
 import { RemoveAccountDialog } from "./RemoveAccountDialog.tsx";
 
-export function AccountsTab({ presentation, focus }: { presentation: TerminalPresentation; focus?: { id: string; request: number } | undefined }) {
+export function AccountsTab({ presentation, focus, onOpenSettings }: {
+  presentation: TerminalPresentation;
+  focus?: { id: string; request: number } | undefined;
+  onOpenSettings?: () => void;
+}) {
   const { api } = useApp();
   const { overview } = useRouterView();
   // Each Edit nickname opens a fresh editor, even for the same account.
@@ -40,6 +44,7 @@ export function AccountsTab({ presentation, focus }: { presentation: TerminalPre
       <div id="accounts" className={ui.cards}>
         {accounts.map(a => (
           <AccountCard key={a.id} account={a} login={overview?.logins.find(l => l.id === a.id)} presentation={presentation} showFableQuota={overview?.showFableQuota}
+            claudeLimitResetRedeem={overview?.claudeLimitResetRedeem} onOpenSettings={onOpenSettings}
             onEditNickname={() => setNickname(current => ({ account: a, opened: (current?.opened ?? 0) + 1 }))}
             onRemove={async () => {
               const preview = await api<RemovalPreview>("accounts/removal-preview", { id: a.id });

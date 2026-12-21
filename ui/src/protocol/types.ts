@@ -24,6 +24,7 @@ export interface QuotaWindow {
 
 /** Granted usage-limit resets, read only while the owner's setting is on (src/quotas.ts). */
 export interface LimitReset {
+  id?: string | null;
   label: string | null;
   available: number;
   total: number | null;
@@ -35,6 +36,16 @@ export interface LimitResets {
   available: number | null;
   resets: LimitReset[];
   error?: string;
+}
+
+export type LimitResetOutcome = "reset" | "nothing_to_reset" | "no_credit" | "already_redeemed" | "not_usable" | "unconfirmed";
+
+export interface UseLimitResetResult {
+  accountId: string;
+  provider: "claude" | "codex";
+  outcome: LimitResetOutcome;
+  message: string;
+  quotaRefreshed: boolean;
 }
 
 /** Paid Codex credits the provider spends after included usage runs out. */
@@ -132,6 +143,8 @@ export interface Overview {
   build?: { version?: string; source?: string };
   activeRequests: number;
   showFableQuota?: boolean;
+  limitResetsEnabled?: boolean;
+  claudeLimitResetRedeem?: boolean;
   accounts: Account[];
   pools: Pool[];
   integrations: Integration[];

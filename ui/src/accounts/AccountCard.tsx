@@ -1,10 +1,11 @@
 import { useRef, useState, type ReactNode } from "react";
 import { useConfirm } from "../app/ConfirmDialog.tsx";
-import { useApp } from "../app/context.tsx";
+import { useApp, useRouterView } from "../app/context.tsx";
 import { ActionButton } from "../components/ActionButton.tsx";
 import { FABLE_QUOTA_BUCKET, quotaLabel, quotaVisible, sortQuotaWindows } from "../lib/quota.ts";
 import type { Account, LimitResets, LoginStatus, ProviderCredits } from "../protocol/types.ts";
 import { ExpiryBadge } from "../resets/ExpiryBadge.tsx";
+import { LimitResetFeedback, UseResetButton } from "../resets/LimitResetActions.tsx";
 import { useNow } from "../resets/use-now.ts";
 import type { TerminalPresentation } from "../settings/SettingsTab.tsx";
 import ui from "../styles/ui.module.css";
@@ -34,22 +35,29 @@ function loginNotice(loginExpiresAt: string | null | undefined, now = Date.now()
   return { text: `Login expires ${when}`, urgent: false };
 }
 
-/** Granted limit resets: how many are left and when each kind expires. Read only. */
-function LimitResetList({ resets: r }: { resets: LimitResets }) {
+/** Granted limit resets: how many are left and when each kind expires. */
+function LimitResetList({ account, resets: r, canUseResets, claudeLimitResetRedeem, onOpenSettings }: {
+  account: Account;
+  resets: LimitResets;
+  canUseResets: boolean;
+  claudeLimitResetRedeem: boolean | undefined;
+  onOpenSettings: (() => void) | undefined;
+}) {
   const now = useNow();
   if (r.error) return <p className={ui.hint} data-testid="limit-resets">{`Limit resets unknown: ${r.error}`}</p>;
   return (
     <div className={styles.resets} data-testid="limit-resets">
       <span>{`Limit resets · ${r.available ?? "unknown"} available`}</span>
       {r.resets.map((reset, i) => (
-        <small key={i} className={styles.reset}>
+        <div key={reset.id ? `grant-${reset.id}` : i} className={styles.reset}>
           <ExpiryBadge expiresAt={reset.expiresAt} now={now} />
-          <span>{[
+          <small>{[
             `${reset.label ?? "Reset"}${reset.available > 1 || (reset.total ?? 0) > 1 ? ` · ${reset.available}${reset.total ? ` of ${reset.total}` : ""} left` : ""}`,
             reset.expiresAt ? `expires ${new Date(reset.expiresAt).toLocaleString()}` : "no expiry reported",
             ...(reset.usableNow === false ? ["not usable now"] : []),
-          ].join(" · ")}</span>
-        </small>
+          ].join(" · ")}</small>
+          {canUseResets && <UseResetButton reset={{ ...reset, account }} now={now} claudeLimitResetRedeem={claudeLimitResetRedeem} onOpenSettings={onOpenSettings} />}
+        </div>
       ))}
     </div>
   );
@@ -59,15 +67,19 @@ function LimitResetList({ resets: r }: { resets: LimitResets }) {
  * One enrolled account: its quota windows and actions. Sign in, Refresh
  * usage and Cancel sign-in stay in view; the rest sit under More.
  */
-export function AccountCard({ account: a, login, presentation, showFableQuota, onEditNickname, onRemove }: {
+export function AccountCard({ account: a, login, presentation, showFableQuota, claudeLimitResetRedeem, onOpenSettings, onEditNickname, onRemove }: {
   account: Account;
   login: { status: string } | undefined;
   presentation: TerminalPresentation;
   showFableQuota?: boolean | undefined;
+  claudeLimitResetRedeem?: boolean | undefined;
+  onOpenSettings?: (() => void) | undefined;
   onEditNickname(): void;
   onRemove(): Promise<void>;
 }) {
   const { api, native, router } = useApp();
+  const { access, overview } = useRouterView();
+  const readOnly = !native && access === "viewer";
   const confirm = useConfirm();
   const [command, setCommand] = useState<string>();
   const [notes, setNotes] = useState<ReactNode[]>([]);
@@ -122,7 +134,9 @@ export function AccountCard({ account: a, login, presentation, showFableQuota, o
       })}
       {!windows.length && <p className={ui.hint}>Quota not checked</p>}
       {a.quota?.credits && <p className={ui.hint}>{creditsText(a.quota.credits, a.quota.ordinaryUsageAllowed, a.creditUse)}</p>}
-      {a.quota?.limitResets && <LimitResetList resets={a.quota.limitResets} />}
+      {a.quota?.limitResets && <LimitResetList account={a} resets={a.quota.limitResets} canUseResets={!readOnly && overview?.limitResetsEnabled !== false}
+        claudeLimitResetRedeem={claudeLimitResetRedeem} onOpenSettings={onOpenSettings} />}
+      {!readOnly && <LimitResetFeedback accountId={a.id} showEmpty={!!a.quota?.limitResets?.resets.length} />}
       {(a.error || a.blocked) && <p className={ui.unknown}>{a.blocked ?? a.error}</p>}
       {warning && <p className={ui.unknown} role="status">
         {warning.state === "login_required"

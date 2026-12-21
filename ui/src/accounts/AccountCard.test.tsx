@@ -1,10 +1,17 @@
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
+import type { UseLimitResetResult } from "../protocol/types.ts";
 import { account, fakeApp } from "../test/fake-app.tsx";
 import { AccountCard } from "./AccountCard.tsx";
 
 const props = { login: undefined, presentation: "external" as const, onEditNickname: () => {}, onRemove: async () => {} };
+const observedAt = "2026-12-10T22:00:00.000Z";
+const grantedQuota = {
+  observedAt, limitResets: { observedAt, available: 1, resets: [
+    { id: "credit", label: "Usage credit", available: 1, total: 1, expiresAt: null, usableNow: true },
+  ] },
+};
 
 describe("AccountCard", () => {
   it("shows quota windows, with no bar value when the remaining share is unknown", async () => {
@@ -45,6 +52,54 @@ describe("AccountCard", () => {
     failed.unmount();
     app.render(<AccountCard {...props} account={account("work", { quota: { observedAt: expires } })} />);
     expect(screen.queryByTestId("limit-resets")).toBeNull();
+  });
+
+  it("uses a reset inline after confirmation and keeps the result if the grant list disappears", async () => {
+    const app = await fakeApp({
+      "accounts/use-limit-reset": () => ({
+        accountId: "work", provider: "codex", outcome: "reset", message: "Reset used.", quotaRefreshed: true,
+      } satisfies UseLimitResetResult),
+    });
+    await app.router.reload();
+    const work = account("work", { nickname: "Work profile", quota: grantedQuota });
+    const view = app.render(<AccountCard {...props} account={work} />);
+    await userEvent.click(within(screen.getByTestId("limit-resets")).getByRole("button", { name: "Use reset" }));
+    const dialog = screen.getByRole("dialog");
+    expect(dialog.textContent).toMatch(/Usage credit.*Work profile \(Codex\).*Usage is unknown/);
+    expect(app.called("accounts/use-limit-reset")).toHaveLength(0);
+    await userEvent.click(within(dialog).getByRole("button", { name: "Use reset" }));
+    expect(app.called("accounts/use-limit-reset").map(call => call.body)).toEqual([
+      { id: "work", resetId: "credit", idempotencyKey: expect.any(String) },
+    ]);
+    await waitFor(() => expect(screen.getByRole("status").textContent).toMatch(/Success.*Reset used\./));
+    view.rerender(<AccountCard {...props} account={{ ...work, quota: { observedAt } }} />);
+    expect(screen.queryByTestId("limit-resets")).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain("Reset used.");
+  });
+
+  it("gates Claude reset use on opt-in and offers a path to Settings", async () => {
+    const app = await fakeApp();
+    await app.router.reload();
+    const work = account("work", { provider: "claude", quota: grantedQuota });
+    const onOpenSettings = vi.fn();
+    const view = app.render(<AccountCard {...props} account={work} onOpenSettings={onOpenSettings} />);
+    const button = screen.getByRole("button", { name: "Use reset" });
+    expect(button).toHaveProperty("disabled", true);
+    await userEvent.click(button);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Enable in Settings" }));
+    expect(onOpenSettings).toHaveBeenCalledOnce();
+    view.rerender(<AccountCard {...props} account={work} claudeLimitResetRedeem onOpenSettings={onOpenSettings} />);
+    expect(button).toHaveProperty("disabled", false);
+    expect(screen.queryByRole("button", { name: "Enable in Settings" })).toBeNull();
+  });
+
+  it("keeps grant details visible on a viewer's card without a redemption action", async () => {
+    const app = await fakeApp({}, { access: "viewer" });
+    await app.router.reload();
+    app.render(<AccountCard {...props} account={account("work", { quota: grantedQuota })} />);
+    expect(screen.getByText("Usage credit · no expiry reported")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Use reset" })).toBeNull();
   });
 
   it("says whether a Codex account's credits would be spent, and lets the owner block them", async () => {

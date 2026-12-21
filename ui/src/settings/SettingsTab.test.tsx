@@ -67,6 +67,49 @@ describe("SettingsTab", () => {
     await waitFor(() => expect(box).toHaveProperty("checked", true));
   });
 
+  it("loads the Claude opt-in, requires Show limit resets, saves and reloads, and rolls back a refusal", async () => {
+    const operation = "settings/claude-limit-reset-redeem";
+    let show = false, claude = true, refuse = false;
+    const app = await fakeApp({
+      "settings/limit-resets": (body) => {
+        if (typeof body.enabled === "boolean") show = body.enabled;
+        return { enabled: show };
+      },
+      [operation]: (body) => {
+        if (typeof body.enabled === "boolean") {
+          if (refuse) throw new Error("Claude opt-in refused");
+          claude = body.enabled;
+        }
+        return { enabled: claude };
+      },
+      overview: () => overview({ limitResetsEnabled: show, claudeLimitResetRedeem: claude }),
+    });
+    const view = app.render(<SettingsTab visible={false} {...settings} />);
+    expect(app.called(operation)).toHaveLength(0);
+    view.rerender(<SettingsTab visible {...settings} />);
+
+    const optIn = screen.getByRole("checkbox", { name: "Allow using Claude limit resets" });
+    await waitFor(() => expect(optIn).toHaveProperty("checked", true));
+    expect(optIn).toHaveProperty("disabled", true);
+    expect(app.called(operation).map(call => call.body)).toEqual([{}]);
+    expect(screen.getByText(/requires both settings/)).toBeTruthy();
+    expect(screen.getByText(/official Codex app-server/)).toBeTruthy();
+
+    await userEvent.click(screen.getByRole("checkbox", { name: "Show limit resets" }));
+    await waitFor(() => expect(optIn).toHaveProperty("disabled", false));
+    const overviewCalls = app.called("overview").length;
+    await userEvent.click(optIn);
+    await waitFor(() => expect(app.router.view.overview?.claudeLimitResetRedeem).toBe(false));
+    expect(app.called("overview")).toHaveLength(overviewCalls + 1);
+    expect(optIn).toHaveProperty("checked", false);
+    refuse = true;
+    await userEvent.click(optIn);
+    expect(await screen.findByText("Claude opt-in refused")).toBeTruthy();
+    expect(optIn).toHaveProperty("checked", false);
+    expect(optIn).toHaveProperty("disabled", false);
+    expect(app.called(operation).map(call => call.body)).toEqual([{}, { enabled: false }, { enabled: true }]);
+  });
+
   it("shows the Antigravity description and terms link before the owner opts in, and puts a refused change back", async () => {
     let enabled = false, refuse = false;
     const operation = "settings/experimental-providers";
