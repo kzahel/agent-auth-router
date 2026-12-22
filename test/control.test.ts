@@ -8,7 +8,7 @@ import { ownerRequest } from "../src/owner.ts";
 import { ControlRegistry, startControl } from "../src/control.ts";
 import { PoolEvidence } from "../src/pools.ts";
 import { authorize, generateGatewayToken, hashGatewayToken } from "../src/gateway-auth.ts";
-import { startRouter } from "../src/runtime.ts";
+import { buildCoordinators, startRouter } from "../src/runtime.ts";
 import { StateStore, writePrivateJson } from "../src/state.ts";
 import { fakeJwt, FIXTURES, mockUpstream, tempDir, writeClaudeCredentials, writeClearedClaudeCredentials, writeCodexAuth } from "./support.ts";
 
@@ -743,4 +743,66 @@ test("persistent Codex quota 401 blocks cold Manual admission and disabled accou
   const cred = await router.coordinators.get("manual-codex")!.credential();
   assert.equal(await router.coordinators.get("manual-codex")!.recoverFromUnauthorized(cred), undefined);
   assert.equal(router.coordinators.get("manual-codex")!.status().helperRuns, 1);
+});
+
+test("a client catalog read renews pool evidence, so prepare, catalog and commit cross its 60 seconds", { skip: process.platform === "win32" }, async t => {
+  const store = storeFixture();
+  let models = [{ id: "synthetic-model" }];
+  const upstream = await mockUpstream((_req, res) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ data: models })); });
+  writePrivateJson(store.configPath, { listen: { host: "127.0.0.1", port: 0 }, upstreams: { claude: upstream.origin } });
+  // The quota reader stamps with `new Date()`, so the whole Date clock is moved.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const advance = (ms: number) => t.mock.timers.setTime(Date.now() + ms);
+  const control = await startControl(store, "http://127.0.0.1:1", buildCoordinators(store.loadAccounts(), store.workDir, undefined), fakeClaude); t.after(() => control.close());
+  const socket = control.socketPath, token = ctlToken(), id = randomUUID(), poolId = randomUUID();
+  await request(socket, "/v1/pair", undefined, { id, name: "Fixture", tokenHash: hashGatewayToken(token) });
+  await ownerRequest(store, "pools/save", { id: poolId, name: "Work", revision: 0, provider: "claude", policy: "most-remaining", accountIds: ["fixture"] });
+  await ownerRequest(store, "grants/save", { id, revision: 1, poolIds: [poolId], accountIds: ["fixture"] });
+  const catalogAt = () => Date.parse(control.evidence.get("fixture").catalogAt!);
+  const prepare = async () => {
+    const body = { id: randomUUID(), poolId, model: "synthetic-model", provider: "claude", tokenHash: hashGatewayToken(generateGatewayToken()) };
+    const reply = await request(socket, "/v1/pools/prepare", token, body);
+    assert.equal(reply.status, 200, JSON.stringify(reply.value));
+    return body.id;
+  };
+  const commit = (id: string) => request(socket, "/v1/bindings/commit", token, { id });
+  const catalog = async () => { const reply = await request(socket, "/v1/catalog", token, { accountId: "fixture" }); assert.equal(reply.status, 200); return reply.value.models.map((m: { id: string }) => m.id); };
+  const refused = async (id: string) => { const reply = await commit(id); assert.equal(reply.status, 409); assert.match(reply.value.error, /pool evidence changed/); };
+
+  await prepare();
+  assert.equal(upstream.requests.length, 1);
+  // The reported incident: prepare 300 ms before the old cutoff, overview and catalog, then commit 2 s later.
+  advance(59_700);
+  const incident = await prepare();
+  assert.equal(upstream.requests.length, 2, "an expiring catalog is read again before prepare admits on it");
+  advance(1_000); await request(socket, "/v1/overview", token, { poolId, model: "synthetic-model" }); await catalog(); advance(1_000);
+  assert.equal((await commit(incident)).status, 200);
+
+  // A cached catalog leaves the evidence time alone; one read from the provider moves it to that read.
+  const read = catalogAt();
+  advance(40_000);
+  const spanning = await prepare();
+  assert.deepEqual(await catalog(), ["synthetic-model"]);
+  assert.equal(upstream.requests.length, 2); assert.equal(catalogAt(), read, "a cached answer does not extend the evidence");
+  advance(21_000);
+  await catalog();
+  assert.equal(upstream.requests.length, 3); assert.equal(catalogAt(), Date.now());
+  advance(19_000);
+  assert.equal((await commit(spanning)).status, 200, "80 seconds after the read prepare used, on the client's newer one");
+
+  // Changes still refuse, including one that only the client's catalog read saw.
+  advance(60_000);
+  const cooled = await prepare();
+  control.evidence.reject("fixture", 429, "60");
+  await refused(cooled);
+  advance(61_000);
+  const exhausted = await prepare();
+  control.evidence.observe("fixture", "claude", { "anthropic-ratelimit-unified-5h-utilization": "1", "anthropic-ratelimit-unified-5h-reset": String(Math.floor(Date.now() / 1000) + 3600) });
+  await refused(exhausted);
+  control.evidence.invalidate("fixture");
+  const removed = await prepare();
+  models = [{ id: "another-model" }];
+  advance(61_000);
+  assert.deepEqual(await catalog(), ["another-model"]);
+  await refused(removed);
 });

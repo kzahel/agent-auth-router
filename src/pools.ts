@@ -99,6 +99,18 @@ const LOGIN_ENDED = "Login expired or was cleared; sign in again";
 /** A failed quota probe, which a later successful quota observation clears. */
 const quotaRefreshFailed = (error: string | null | undefined) => !!error?.startsWith(QUOTA_REFRESH_UNAVAILABLE);
 export const CATALOG_FRESH_MS = 60_000;
+/** Admission rereads evidence with less than this left, so what it reuses outlives its own
+ * refresh of the other members (12 s at most) and is still fresh when prepare ranks it. */
+export const ADMISSION_LEAD_MS = 15_000;
+/** Commit accepts evidence this far past its expiry, or past a window's reset: prepare admitted
+ * on it moments ago, and age alone is not a change. No lead time can replace this for a reset,
+ * which a reread before it does not move. Everything else is checked as strictly as at prepare. */
+export const COMMIT_GRACE_MS = 15_000;
+/** Missing, unreadable, future or too old. `slackMs` extends the lifetime; a negative one shortens it. */
+const expired = (at: string | null | undefined, freshMs: number, now: number, slackMs = 0): boolean => {
+  const observed = Date.parse(at ?? "");
+  return !Number.isFinite(observed) || now - observed >= freshMs + slackMs || now < observed;
+};
 /** CLI model rows change with CLI releases, not per request. */
 export const CLI_MODELS_FRESH_MS = 3_600_000;
 const CLI_MODELS_RETRY_MS = 300_000;
@@ -159,10 +171,9 @@ function antigravityModelScope(model: string, windows: readonly QuotaWindow[]): 
 }
 const isClaudeFamilyModel = (model: string) => /^claude-(opus|sonnet|haiku|fable)-/.test(model);
 
-function fableQuotaStale(observation: Observation, model: string, now: number): boolean {
+function fableQuotaStale(observation: Observation, model: string, now: number, slackMs: number): boolean {
   if (observation.quota?.provider !== "claude" || !model.startsWith("claude-fable-")) return false;
-  const at = Date.parse(observation.claudeUsageObservedAt ?? "");
-  return !Number.isFinite(at) || now - at >= QUOTA_FRESH_MS || now < at;
+  return expired(observation.claudeUsageObservedAt, QUOTA_FRESH_MS, now, slackMs);
 }
 
 function applies(provider: Provider, window: QuotaWindow, model: string, allWindows: readonly QuotaWindow[]): boolean {
@@ -260,12 +271,10 @@ export function selectionEvidence(provider: Provider, observation: Observation, 
  * headers do not move; a header that shows the general allowance used up after
  * a "permitted" read also calls for a new read before admission.
  */
-function codexPermissionNeedsRead(o: Observation, now: number): boolean {
+function codexPermissionNeedsRead(o: Observation, now: number, slackMs: number): boolean {
   const quota = o.quota;
   if (quota?.provider !== "codex" || quota.ordinaryUsageAllowed === undefined) return false;
-  const at = Date.parse(quota.ordinaryUsageObservedAt ?? "");
-  if (!Number.isFinite(at) || now - at >= QUOTA_FRESH_MS || now < at) return true;
-  return permissionContradicted(quota);
+  return expired(quota.ordinaryUsageObservedAt, QUOTA_FRESH_MS, now, slackMs) || permissionContradicted(quota);
 }
 /** A "permitted" read followed by a response header that shows the general allowance used up. */
 function permissionContradicted(quota: QuotaSnapshot): boolean {
@@ -387,12 +396,13 @@ function baseReason(policy: PoolPolicy, e: SelectionEvidence): string {
     : e.weeklyPacePercent >= 0 ? `${e.weeklyPacePercent} points behind weekly pace` : `${-e.weeklyPacePercent} points ahead of weekly pace`;
   return `${name}: ${paceText}; short-window headroom ${short}${among}`;
 }
-export function eligibility(provider: Provider, enabled: boolean, model: string | undefined, observation: Observation, automatic: boolean, now = Date.now(), credits: CreditPolicy = { allow: false }): EligibilityReason {
+/** `graceMs` (COMMIT_GRACE_MS at commit) forgives only age: expired evidence and a just-passed reset. */
+export function eligibility(provider: Provider, enabled: boolean, model: string | undefined, observation: Observation, automatic: boolean, now = Date.now(), credits: CreditPolicy = { allow: false }, graceMs = 0): EligibilityReason {
   if (!enabled) return "disabled";
   if (observation.blocked) return observation.blocked;
   if (!model) return "model-required";
   if (!observation.catalogAt) return "catalog-unknown";
-  if (now - Date.parse(observation.catalogAt) >= CATALOG_FRESH_MS || now < Date.parse(observation.catalogAt)) return "catalog-stale";
+  if (expired(observation.catalogAt, CATALOG_FRESH_MS, now, graceMs)) return "catalog-stale";
   if (!observation.models.some((m) => m.id === model)) return "model-unavailable";
   const quota = observation.quota;
   const windows = applicableWindows(provider, observation, model);
@@ -409,14 +419,12 @@ export function eligibility(provider: Provider, enabled: boolean, model: string 
     if (automatic && other.length) return "scope-unknown";
     if (!credits.allow) return "credits-required";
     // Spending money needs current evidence: the credit state is as old as the permission read with it.
-    const at = Date.parse(quota!.ordinaryUsageObservedAt ?? "");
-    if (!Number.isFinite(at) || now - at >= QUOTA_FRESH_MS || now < at) return "quota-stale";
+    if (expired(quota!.ordinaryUsageObservedAt, QUOTA_FRESH_MS, now, graceMs)) return "quota-stale";
     return "eligible";
   }
   if (permission === true) {
     if (observation.error) return "quota-unknown";
-    const at = Date.parse(quota!.ordinaryUsageObservedAt ?? quota!.observedAt);
-    if (!Number.isFinite(at) || now - at >= QUOTA_FRESH_MS || now < at) return "quota-stale";
+    if (expired(quota!.ordinaryUsageObservedAt ?? quota!.observedAt, QUOTA_FRESH_MS, now, graceMs)) return "quota-stale";
     // A later response showing the allowance used up outranks the permission until a new read.
     if (permissionContradicted(quota!)) return "quota-stale";
   }
@@ -425,11 +433,11 @@ export function eligibility(provider: Provider, enabled: boolean, model: string 
     !(permission === true && windowScope(provider, w.bucket) === "all"))) return "exhausted";
   if (!automatic) return "eligible";
   if (!quota || observation.error || !windows.length || windows.some((w) => w.remainingPercent === null)) return "quota-unknown";
-  if (now - Date.parse(quota.observedAt) >= QUOTA_FRESH_MS || now < Date.parse(quota.observedAt) || fableQuotaStale(observation, model, now)) return "quota-stale";
+  if (expired(quota.observedAt, QUOTA_FRESH_MS, now, graceMs) || fableQuotaStale(observation, model, now, graceMs)) return "quota-stale";
   if (windows.some((w) => windowScope(provider, w.bucket) === "unknown" || (provider === "claude" && ["opus", "sonnet"].includes(windowScope(provider, w.bucket)) && !isClaudeFamilyModel(model))) || (provider === "antigravity" && antigravityModelScope(model, quota.windows) === "unknown")) return "scope-unknown";
   // A window with no recorded use and no reset time has not started yet; its
   // full headroom is observed, not inferred from a passed reset.
-  if (permission !== true && windows.some((w) => w.resetsAt ? Date.parse(w.resetsAt) <= now : w.usedPercent !== 0)) return "reset-unverified";
+  if (permission !== true && windows.some((w) => w.resetsAt ? Date.parse(w.resetsAt) <= now - graceMs : w.usedPercent !== 0)) return "reset-unverified";
   return "eligible";
 }
 
@@ -445,6 +453,10 @@ export interface QuotaRefreshOptions {
 /** An ended login blocks for a minute, never shortening a longer cooldown already set (a 429's Retry-After). */
 const loginCooldown = (existing: string | undefined): string =>
   new Date(Math.max(Date.now() + 60_000, Date.parse(existing ?? "") || 0)).toISOString();
+/** A rejection recorded since `before`, which a read already under way then cannot clear. Compares the
+ * rejection itself: a catalog or quota update recorded meanwhile is not one. */
+const rejectedSince = (before: Observation, current: Pick<Observation, "blocked" | "cooldownUntil">): boolean =>
+  current.blocked !== before.blocked || current.cooldownUntil !== before.cooldownUntil;
 /** Bounded, demand-owned observations; no timers, persistence or background work. */
 export class PoolEvidence {
   /** Called when an account's quota observation changes. `observed` holds only
@@ -551,17 +563,21 @@ export class PoolEvidence {
     this.onQuota?.(id, this.get(id), { source: "inference", windows, requestId, ...(meta ? { meta } : {}) });
     return true;
   }
-  setCatalog(id: string, models: CatalogModel[]): void {
-    this.values.set(id, { ...this.get(id), models, catalogAt: new Date(Date.now()).toISOString() });
+  /** `at` is when the provider was read; a caller serving a cached catalog must not pass a later time. */
+  setCatalog(id: string, models: CatalogModel[], at = Date.now()): void {
+    this.values.set(id, { ...this.get(id), models, catalogAt: new Date(at).toISOString() });
   }
+  /** True for evidence that cannot admit now or has less than ADMISSION_LEAD_MS left. */
   needsRefresh(provider: Provider, model: string, id: string, now = Date.now(), credits?: CreditPolicy, sessionSize?: SessionSize): boolean {
     const o = this.get(id);
     if (o.blocked && Date.parse(o.cooldownUntil ?? "") > now) return false;
     const reason = eligibility(provider, true, model, o, true, now, credits);
-    return !!o.blocked || !!o.error || !o.catalogAt || now - Date.parse(o.catalogAt) >= CATALOG_FRESH_MS || now < Date.parse(o.catalogAt) ||
-      !o.quota || now - Date.parse(o.quota.observedAt) >= QUOTA_FRESH_MS || now < Date.parse(o.quota.observedAt) ||
-      fableQuotaStale(o, model, now) || codexPermissionNeedsRead(o, now) || (!!sessionSize && provider === "claude" && claudePlanNeedsProbe(o, now)) ||
-      applicableWindows(provider, o, model).some(w => !!w.resetsAt && Date.parse(w.resetsAt) <= now) ||
+    // A reread before a reset cannot move it, so quota read within the lead time is not read again for one still ahead.
+    const resetBy = expired(o.quota?.observedAt, ADMISSION_LEAD_MS, now) ? now + ADMISSION_LEAD_MS : now;
+    return !!o.blocked || !!o.error || expired(o.catalogAt, CATALOG_FRESH_MS, now, -ADMISSION_LEAD_MS) ||
+      expired(o.quota?.observedAt, QUOTA_FRESH_MS, now, -ADMISSION_LEAD_MS) ||
+      fableQuotaStale(o, model, now, -ADMISSION_LEAD_MS) || codexPermissionNeedsRead(o, now, -ADMISSION_LEAD_MS) || (!!sessionSize && provider === "claude" && claudePlanNeedsProbe(o, now)) ||
+      applicableWindows(provider, o, model).some(w => !!w.resetsAt && Date.parse(w.resetsAt) <= resetBy) ||
       ["quota-unknown", "quota-stale", "reset-unverified"].includes(reason);
   }
   /** Demand-owned queue: at most four account reads globally, no retry loop/polling.
@@ -616,7 +632,7 @@ export class PoolEvidence {
         const before = this.get(id), now = Date.now();
         if (before.blocked && Date.parse(before.cooldownUntil ?? "") > now) continue;
         const jobs: Promise<void>[] = [];
-        const catalogFresh = before.catalogAt && now - Date.parse(before.catalogAt) < CATALOG_FRESH_MS && now >= Date.parse(before.catalogAt);
+        const catalogFresh = !expired(before.catalogAt, CATALOG_FRESH_MS, now, -ADMISSION_LEAD_MS);
         if (!catalogFresh && (this.discoveryRetryAt.get(id) ?? 0) <= now) jobs.push(this.discoverCatalog(id));
         if (provider === "claude" && !cliModelsFresh(before, now) && (this.cliRetryAt.get(id) ?? 0) <= now) jobs.push(this.discoverCliModels(id));
         if (!jobs.length) continue;
@@ -721,7 +737,7 @@ export class PoolEvidence {
         attemptedAt, error,
         ...(cliModels ? { cliModels, cliModelsAt: at } : previous.cliModels ? { cliModels: previous.cliModels, cliModelsAt: previous.cliModelsAt! } : {}),
         ...(quotaLoginEnded ? { blocked: "auth-unavailable" as const, cooldownUntil: loginCooldown(previous.cooldownUntil) }
-          : previous.blocked && (previous !== before || error || Date.parse(previous.cooldownUntil!) > Date.now()) ? { blocked: previous.blocked, cooldownUntil: previous.cooldownUntil } : {}),
+          : previous.blocked && (rejectedSince(before, previous) || error || Date.parse(previous.cooldownUntil!) > Date.now()) ? { blocked: previous.blocked, cooldownUntil: previous.cooldownUntil } : {}),
       };
       this.values.set(id, result);
       const probeMeta = quota?.status === "fulfilled" ? quota.value.probeMeta : undefined;
@@ -792,7 +808,7 @@ export class PoolEvidence {
         attemptedAt, error,
         ...(value?.cliModels ? { cliModels: value.cliModels, cliModelsAt: attemptedAt } : {}),
         ...(loginEnded ? { blocked: "auth-unavailable" as const, cooldownUntil: loginCooldown(cooldownUntil) }
-          : blocked && (this.get(id) !== before || error || Date.parse(cooldownUntil!) > Date.now()) ? { blocked, cooldownUntil: cooldownUntil! } : {}),
+          : blocked && (rejectedSince(before, this.get(id)) || error || Date.parse(cooldownUntil!) > Date.now()) ? { blocked, cooldownUntil: cooldownUntil! } : {}),
       };
       this.values.set(id, result);
       if (snapshot) { this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, result, { source: "probe", windows: snapshot.windows, ...(value?.probeMeta ? { meta: value.probeMeta } : {}) }); }

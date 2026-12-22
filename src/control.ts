@@ -19,7 +19,7 @@ import { accountHelper } from "./helpers.ts";
 import { ADAPTERS, bindingTransport, parseUpstreamOrigin } from "./providers.ts";
 import { readAntigravityCatalog, type AntigravityProbeOptions } from "./antigravity-cli.ts";
 import { fetchAccountQuotas, readAccountQuotas, remainingCapacityUnits, useAccountLimitReset, type QuotaReadOptions, type QuotaSnapshot } from "./quotas.ts";
-import { PoolEvidence, burnWithCeiling, eligibility, withCeiling, windowScope, QUOTA_FRESH_MS, POOL_POLICIES, POLICY_LIST, isPoolPolicy, isSessionSize, policyVersion, rankCandidates, selectionEvidence, selectionReason, type CreditPolicy, type Observation, type SelectionEvidence, type SelectionOptions, type SessionSize, type Pool, type PoolPolicy } from "./pools.ts";
+import { CATALOG_FRESH_MS, COMMIT_GRACE_MS, PoolEvidence, burnWithCeiling, eligibility, withCeiling, windowScope, QUOTA_FRESH_MS, POOL_POLICIES, POLICY_LIST, isPoolPolicy, isSessionSize, policyVersion, rankCandidates, selectionEvidence, selectionReason, type CreditPolicy, type Observation, type SelectionEvidence, type SelectionOptions, type SessionSize, type Pool, type PoolPolicy } from "./pools.ts";
 import { CredentialUnavailable, LOGIN_IN_PROGRESS, ProviderTurnedOff, type CredentialCoordinator } from "./coordinator.ts";
 import type { StateStore } from "./state.ts";
 import { EXPERIMENTAL_PROVIDERS, isProvider, providerDisabledMessage, type AccountConfig, type GatewayClientRecord, type Provider, type UpstreamCredential, type UsageCeiling } from "./types.ts";
@@ -780,7 +780,7 @@ export class ControlRegistry {
     if (action !== "cancel") { if (!this.poolAllows(b)) reject(409, "pinned account or pool grant removed"); this.account(integration, b.accountId); }
     if (action === "inspect") return this.metadata(b);
     if (action === "commit" && (b.state === "cancelled" || (b.state === "prepared" && b.createdAt + PREPARE_MS <= Date.now()))) reject(409, "allocation cancelled or expired");
-    if (action === "commit" && b.state === "prepared" && b.poolId && (!evidence || eligibility(b.provider, true, b.model, this.capped(b.accountId, evidence).observation, b.policy !== "manual", Date.now(), this.creditPolicy(b.accountId, b.allowCredits === true)) !== "eligible" || !supportsThinking(evidence.get(b.accountId).models.find(m => m.id === b.model), b.thinking) || !supportsServiceTier(evidence.get(b.accountId).models.find(m => m.id === b.model), b.serviceTier))) reject(409, "pool evidence changed; refresh and start a new session");
+    if (action === "commit" && b.state === "prepared" && b.poolId && (!evidence || eligibility(b.provider, true, b.model, this.capped(b.accountId, evidence).observation, b.policy !== "manual", Date.now(), this.creditPolicy(b.accountId, b.allowCredits === true), COMMIT_GRACE_MS) !== "eligible" || !supportsThinking(evidence.get(b.accountId).models.find(m => m.id === b.model), b.thinking) || !supportsServiceTier(evidence.get(b.accountId).models.find(m => m.id === b.model), b.serviceTier))) reject(409, "pool evidence changed; refresh and start a new session");
     const state = action === "commit" ? "committed" : "cancelled";
     this.change((next) => {
       next.bindings.find((v) => v.id === id)!.state = state;
@@ -890,20 +890,20 @@ export async function startControl(store: StateStore, origin: string, coordinato
     else catalogActive++;
     return () => { const next = catalogWaiters.shift(); if (next) next(); else catalogActive--; };
   };
-  const catalogs = new Map<string, { models: CatalogModel[]; until: number }>();
+  const catalogs = new Map<string, { models: CatalogModel[]; at: number }>();
   const catalog = (id: string, fresh = false) => {
     // While its provider is off the router sends nothing upstream for an account, the owner's reads included.
     const provider = coordinators.get(id)?.account.provider;
     if (provider && !store.providerEnabled(provider)) return Promise.reject(providerDisabled(provider));
     const cached = catalogs.get(id);
-    if (!fresh && cached && cached.until > Date.now()) return Promise.resolve(cached.models);
+    if (!fresh && cached && Date.now() - cached.at < CATALOG_FRESH_MS) return Promise.resolve(cached.models);
     let job = catalogJobs.get(id);
     if (!job) {
       const generation = generations.get(id);
       const coordinator = coordinators.get(id) ?? reject(409, "account unavailable; enroll through owner administration");
       job = (async () => { const release = await catalogSlot(); try { return await readCatalog(coordinator, store.loadConfig().upstreams?.[coordinator.account.provider], quotaOptions); }
         catch (error) { throw error instanceof CredentialUnavailable ? credentialRefusal(coordinator, error) : error; }
-        finally { release(); } })().then((models) => { if (!store.providerEnabled(coordinator.account.provider)) throw providerDisabled(coordinator.account.provider); if (generation !== generations.get(id)) reject(409, "account changed during catalog read"); catalogs.set(id, { models, until: Date.now() + 60_000 }); return models; }).finally(() => catalogJobs.delete(id));
+        finally { release(); } })().then((models) => { if (!store.providerEnabled(coordinator.account.provider)) throw providerDisabled(coordinator.account.provider); if (generation !== generations.get(id)) reject(409, "account changed during catalog read"); catalogs.set(id, { models, at: Date.now() }); return models; }).finally(() => catalogJobs.delete(id));
       catalogJobs.set(id, job);
     }
     return job;
@@ -933,6 +933,13 @@ export async function startControl(store: StateStore, origin: string, coordinato
     id => readAccountQuotas(store.loadAccounts().find(a => a.id === id)!, store.workDir, readOptions(id)),
     id => coordinators.get(id)?.status().lastRenewedAt,
   );
+  /** A catalog for a client. One that reached the provider is also pool evidence, at the time it was
+   * read; a cached answer leaves the evidence and its time alone. */
+  const clientCatalog = async (id: string, fresh = false): Promise<CatalogModel[]> => {
+    const before = catalogs.get(id), models = await catalog(id, fresh), read = catalogs.get(id);
+    if (read && read !== before) evidence.setCatalog(id, read.models, read.at);
+    return models;
+  };
   evidence.onQuota = (id, observation, observed) => {
     metrics.quota(id, observation.quota?.windows ?? []);
     const q = observation.quota;
@@ -1031,7 +1038,7 @@ export async function startControl(store: StateStore, origin: string, coordinato
           const pool = registry.pool(integration, field(body, "poolId", UUID));
           if (!pool.accountIds.includes(field(body, "accountId"))) reject(403, "account not in pool");
           const account = registry.account(integration, field(body, "accountId"));
-          evidence.setCatalog(account.id, await catalog(account.id, true));
+          await clientCatalog(account.id, true);
         }
         const controller = new AbortController();
         const cancel = () => controller.abort();
@@ -1043,7 +1050,7 @@ export async function startControl(store: StateStore, origin: string, coordinato
       if (path === "/v1/catalog" || path === "/v1/quotas") {
         const account = registry.account(integration, field(body, "accountId"));
         if (path === "/v1/catalog") {
-          const models = await catalog(account.id); registry.account(registry.authenticate(req.headers.authorization), account.id);
+          const models = await clientCatalog(account.id); registry.account(registry.authenticate(req.headers.authorization), account.id);
           const { cliModels, cliModelsAt } = evidence.get(account.id);
           return reply(200, { models, ...(cliModels ? { cliModels, cliModelsAt } : {}) } satisfies AccountCatalog);
         }
@@ -1053,7 +1060,7 @@ export async function startControl(store: StateStore, origin: string, coordinato
         const account = registry.account(integration, field(body, "accountId"));
         const model = field(body, "model");
         if (body.thinking !== undefined && !validThinking(body.thinking)) reject(400, "invalid thinking");
-        const accountModel = (await catalog(account.id)).find(m => m.id === model);
+        const accountModel = (await clientCatalog(account.id)).find(m => m.id === model);
         if (!supportsThinking(accountModel, body.thinking as string | undefined)) reject(409, "model or thinking unavailable for account");
         if (!supportsServiceTier(accountModel, requestedServiceTier(body))) reject(409, "service tier unavailable for account");
         // Reauthenticate after asynchronous reads: revocation wins admission races.

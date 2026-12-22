@@ -2,10 +2,10 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { ControlRegistry } from "../src/control.ts";
 import { hashGatewayToken, generateGatewayToken } from "../src/gateway-auth.ts";
-import { PoolEvidence, burnWithCeiling, eligibility, policyVersion, rankCandidates, selectionEvidence, selectionReason, withCeiling, PACE_BAND_POINTS, QUOTA_FRESH_MS, SHORT_RESERVE_PERCENT, type Observation, type PoolPolicy, type SelectionEvidence, type SelectionOptions, type SessionSize } from "../src/pools.ts";
+import { ADMISSION_LEAD_MS, CATALOG_FRESH_MS, COMMIT_GRACE_MS, PoolEvidence, burnWithCeiling, eligibility, policyVersion, rankCandidates, selectionEvidence, selectionReason, withCeiling, PACE_BAND_POINTS, QUOTA_FRESH_MS, SHORT_RESERVE_PERCENT, type Observation, type PoolPolicy, type SelectionEvidence, type SelectionOptions, type SessionSize } from "../src/pools.ts";
 import type { EventLog } from "../src/events.ts";
 import type { GatewayClientRecord, UsageCeiling } from "../src/types.ts";
 import type { QuotaWindow } from "../src/quotas.ts";
@@ -1416,4 +1416,141 @@ test("an admission waiter reserves one slot: spare slots still serve quota-only 
   assert.equal(evidence.active(), 4);
   for (const key of ["a2", "u1", "v1", "w1"]) holds.get(key)!.open();
   await Promise.all([stale, admission, ...spare, yielding]);
+});
+
+/** Accounts a and b on a movable clock; each read is recorded, and `state` is what the next read reports. */
+function agingFixture(t: TestContext, provider: "claude" | "codex" = "claude") {
+  const f = fixture(provider), model = provider === "codex" ? "model" : "claude-fable-5-2", reads: string[] = [], start = Date.now();
+  const state = { now: start, models: [{ id: model, name: "Fixture" }], used: 20, resetsAt: start + 3600_000 };
+  t.mock.method(Date, "now", () => state.now);
+  const evidence = new PoolEvidence(async id => { reads.push(`catalog:${id}`); return state.models; }, async accountId => {
+    reads.push(`quota:${accountId}`);
+    const observedAt = iso(state.now), usage = { usedPercent: state.used, remainingPercent: 100 - state.used, resetsAt: iso(state.resetsAt) };
+    return { accountId, provider, status: "ok", observedAt, windows: provider === "codex"
+      ? [{ bucket: "codex:primary", windowMinutes: 300, ...usage }]
+      : [{ bucket: "five_hour", windowMinutes: 300, ...usage }, { bucket: "seven_day_fable", windowMinutes: 10080, usedPercent: 10, remainingPercent: 90, resetsAt: iso(start + 86_400_000) }],
+      ...(provider === "codex" ? { ordinaryUsageAllowed: state.used < 100, ordinaryUsageObservedAt: observedAt } : {}) };
+  });
+  const allocation = () => ({ ...f.allocation(), provider, model });
+  const prepare = (body: Record<string, unknown> = allocation()) => f.registry.preparePoolWithRefresh(f.integration, body, evidence, new AbortController().signal) as Promise<any>;
+  const commit = (id: string) => f.registry.transition(f.integration, id, "commit", evidence) as any;
+  const refresh = async () => { await Promise.all([evidence.refresh("a"), evidence.refresh("b")]); reads.length = 0; };
+  return { ...f, model, reads, state, evidence, allocation, prepare, commit, refresh };
+}
+const bothReads = ["catalog:a", "catalog:b", "quota:a", "quota:b"];
+
+test("admission rereads a catalog about to expire instead of preparing on it", async t => {
+  for (const age of [58_000, 59_700]) await t.test(`${age} ms old`, async t => {
+    const f = agingFixture(t); await f.refresh();
+    f.state.now += CATALOG_FRESH_MS - ADMISSION_LEAD_MS - 1;
+    await f.prepare();
+    assert.deepEqual(f.reads, [], "a catalog with the lead time left is reused");
+    f.state.now += age - (CATALOG_FRESH_MS - ADMISSION_LEAD_MS - 1);
+    assert.equal(eligibility("claude", true, f.model, f.evidence.get("a"), true), "eligible", "still within its 60 seconds");
+    const pin = await f.prepare();
+    assert.deepEqual(f.reads.toSorted(), bothReads);
+    assert.equal(pin.selectionEvidence.catalogAt, iso(f.state.now));
+    f.state.now += 2_000;
+    assert.equal(f.commit(pin.id).state, "committed");
+  });
+  await t.test("Manual reads only the picked account's catalog", async t => {
+    const f = agingFixture(t); await f.refresh();
+    f.state.now += 59_700;
+    const pin = await f.prepare({ ...f.allocation(), policy: "manual", accountId: "b" });
+    assert.deepEqual(f.reads, ["catalog:b"]);
+    f.state.now += 2_000;
+    assert.equal(f.commit(pin.id).state, "committed");
+  });
+});
+
+test("admission rereads quota, Fable usage and Codex permission about to expire", async t => {
+  for (const age of [118_000, 119_700]) for (const aged of ["quota", "fable", "permission"] as const) await t.test(`${aged} ${age} ms old`, async t => {
+    const provider = aged === "permission" ? "codex" : "claude", f = agingFixture(t, provider); await f.refresh();
+    f.state.now += age;
+    for (const id of ["a", "b"]) {
+      f.evidence.setCatalog(id, f.state.models);
+      // Traffic refreshes the shared windows only, leaving the read under test as the one that ages.
+      if (aged === "fable") f.evidence.observe(id, "claude", { "anthropic-ratelimit-unified-5h-utilization": "0.2", "anthropic-ratelimit-unified-5h-reset": String(Math.floor(f.state.resetsAt / 1000)) });
+      if (aged === "permission") f.evidence.observe(id, "codex", { "x-codex-primary-used-percent": "20", "x-codex-primary-reset-at": String(Math.floor(f.state.resetsAt / 1000)) });
+      assert.equal(f.evidence.get(id).quota!.source, aged === "quota" ? "probe" : "inference");
+      assert.equal(eligibility(provider, true, f.model, f.evidence.get(id), true), "eligible");
+    }
+    const pin = await f.prepare();
+    assert.deepEqual(f.reads.toSorted(), bothReads);
+    f.state.now += 2_000;
+    assert.equal(f.commit(pin.id).state, "committed");
+  });
+});
+
+test("a reset close ahead is reread at most once per lead time, and passing it does not undo the prepare", async t => {
+  const f = agingFixture(t); f.state.resetsAt = f.state.now + 60_000; await f.refresh();
+  f.state.now += 44_000;
+  await f.prepare();
+  assert.deepEqual(f.reads, [], "16 seconds ahead");
+  f.state.now += 6_000;
+  await f.prepare();
+  assert.deepEqual(f.reads.splice(0).toSorted(), bothReads, "10 seconds ahead");
+  f.state.now += 9_000;
+  const pin = await f.prepare(), late = await f.prepare();
+  assert.deepEqual(f.reads, [], "a reread cannot move the reset, so the last one stands");
+  f.state.now += 2_000;
+  assert.equal(eligibility("claude", true, f.model, f.evidence.get("a"), true), "reset-unverified");
+  assert.equal(f.commit(pin.id).state, "committed");
+  f.state.now += COMMIT_GRACE_MS;
+  assert.throws(() => f.commit(late.id), /evidence changed/, "the allowance is bounded");
+});
+
+test("commit forgives a few seconds of age but no change in the evidence", async t => {
+  const prepared = async (t: TestContext, provider: "claude" | "codex" = "claude") => {
+    const f = agingFixture(t, provider); await f.refresh();
+    // Prepared on evidence with just the lead time left, then committed a second past its lifetime.
+    f.state.now += CATALOG_FRESH_MS - ADMISSION_LEAD_MS - 1;
+    const pin = await f.prepare();
+    assert.deepEqual(f.reads, []);
+    f.state.now += ADMISSION_LEAD_MS + 1_000;
+    assert.equal(eligibility(provider, true, f.model, f.evidence.get(pin.accountId), true), "catalog-stale");
+    return { ...f, pin, id: pin.accountId as string };
+  };
+  await t.test("unchanged", async t => { const f = await prepared(t); assert.equal(f.commit(f.pin.id).state, "committed"); });
+  await t.test("unchanged quota past its two minutes", async t => {
+    const f = agingFixture(t); await f.refresh();
+    f.state.now += QUOTA_FRESH_MS - ADMISSION_LEAD_MS - 1;
+    for (const id of ["a", "b"]) f.evidence.setCatalog(id, f.state.models);
+    const pin = await f.prepare();
+    assert.deepEqual(f.reads, []);
+    f.state.now += ADMISSION_LEAD_MS + 1_000;
+    assert.equal(eligibility("claude", true, f.model, f.evidence.get(pin.accountId), true), "quota-stale");
+    assert.equal(f.commit(pin.id).state, "committed");
+  });
+  await t.test("too old", async t => { const f = await prepared(t); f.state.now += COMMIT_GRACE_MS; assert.throws(() => f.commit(f.pin.id), /evidence changed/); });
+  await t.test("cooldown", async t => { const f = await prepared(t); f.evidence.reject(f.id, 429, "60"); assert.throws(() => f.commit(f.pin.id), /evidence changed/); });
+  await t.test("authentication", async t => { const f = await prepared(t); f.evidence.reject(f.id, 401); assert.throws(() => f.commit(f.pin.id), /evidence changed/); });
+  await t.test("model removed", async t => { const f = await prepared(t); f.evidence.setCatalog(f.id, [{ id: "other", name: "Other" }]); assert.throws(() => f.commit(f.pin.id), /evidence changed/); });
+  await t.test("exhausted", async t => { const f = await prepared(t); f.state.used = 100; await f.evidence.refreshQuota(f.id); assert.throws(() => f.commit(f.pin.id), /evidence changed/); });
+  await t.test("disabled", async t => { const f = await prepared(t); f.store.saveAccounts(f.store.loadAccounts().map(a => a.id === f.id ? { ...a, enabled: false } : a)); assert.throws(() => f.commit(f.pin.id), /account unavailable/); });
+  // Reported as quota-stale at any age, so forgiving the reason rather than the age would let it through.
+  await t.test("Codex permission contradicted", async t => {
+    const f = await prepared(t, "codex");
+    f.evidence.observe(f.id, "codex", { "x-codex-primary-used-percent": "100", "x-codex-primary-reset-at": String(Math.floor(f.state.resetsAt / 1000)) });
+    assert.throws(() => f.commit(f.pin.id), /evidence changed/);
+  });
+});
+
+test("a catalog recorded during a refresh does not keep an elapsed rejection, but a new rejection stays", async t => {
+  for (const rejected of [false, true]) await t.test(rejected ? "new rejection" : "catalog only", async t => {
+    let now = Date.now(), release!: () => void;
+    t.mock.method(Date, "now", () => now);
+    const gate = new Promise<void>(resolve => { release = resolve; }), models = [{ id: "model", name: "Model" }];
+    const evidence = new PoolEvidence(async () => models, async accountId => {
+      await gate;
+      return { accountId, provider: "claude", status: "ok", observedAt: iso(now), windows: [{ bucket: "five_hour", windowMinutes: 300, usedPercent: 20, remainingPercent: 80, resetsAt: iso(now + HOUR) }] };
+    });
+    evidence.reject("a", 429, "1");
+    now += 2_000;
+    const refresh = evidence.refresh("a");
+    evidence.setCatalog("a", models);
+    if (rejected) evidence.reject("a", 429, "60");
+    release(); await refresh;
+    assert.equal(eligibility("claude", true, "model", evidence.get("a"), true), rejected ? "cooldown" : "eligible");
+  });
 });

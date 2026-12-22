@@ -45,7 +45,9 @@ durable cursor. Commit advances the cursor once. These are relative percentages,
 not estimates of remaining tokens or promises a session will fit.
 
 New automatic admission refreshes missing/stale/failed evidence and windows whose
-reset has passed. Fresh evidence is reused. Up to four account metadata reads run
+reset has passed. Fresh evidence is reused, except that
+[evidence about to expire](#evidence-age-between-prepare-and-commit-2026-12-22) is
+read again. Up to four account metadata reads run
 at once across admission/overview refresh callers, coalesced per account. A pool
 has at most 16 members, and admission has a 12-second deadline. Failed account
 reads exclude that account while successful candidates remain usable. Existing
@@ -73,6 +75,30 @@ cached headroom preview. Unknown/missing observations remain explicit. Model
 catalog discovery can still require an initial explicit refresh. Whole-pool
 refresh controls, weekly reset and task-aware Auto remain follow-ups in
 [routing policies](routing-policies.md).
+
+### Evidence age between prepare and commit (2026-12-22)
+
+Until this date prepare and commit applied the same 60-second catalog and
+120-second quota cutoffs. A prepare on evidence 59.7 seconds old succeeded, and
+its commit two seconds later answered 409 `pool evidence changed` although
+nothing had. Three rules now separate age from change:
+
+- **Lead time.** Admission and catalog discovery reread evidence with less than
+  15 seconds left (`ADMISSION_LEAD_MS`): the catalog, quota, Claude's Fable
+  usage and Codex's permission/credit read. That exceeds the 12-second admission
+  deadline, so a member whose evidence was reused is still fresh when the
+  others' reads end. A window reset less than 15 seconds ahead also calls for a
+  reread, unless the quota was read within the last 15 seconds.
+- **Client catalog reads.** `/v1/catalog` and `/v1/bindings/prepare` reads that
+  reach the provider update the pool's catalog evidence, stamped when they were
+  read. A cached answer changes neither the evidence nor its time.
+- **Commit grace.** Commit accepts evidence up to 15 seconds past its expiry,
+  and a window whose reset passed within the last 15 seconds
+  (`COMMIT_GRACE_MS`). Lead time alone cannot cover a reset, which a reread
+  before it does not move. The grace covers age only. Commit still refuses
+  exhaustion, cooldown, a rejected login, a removed model, unsupported
+  thinking or speed, credits no longer usable or blocked by the owner, a
+  contradicted Codex permission and older evidence. Prepare allows no grace.
 
 ## Codex permission and comparable allowance (2026-11-05)
 
@@ -498,7 +524,9 @@ and exposes the failure and observation time. A failed quota read's `error` is
 and last stderr line with secrets and paths replaced, so an integration can
 show the cause; the router log keeps the stderr tail. A complete Codex read
 survives the app-server being slow to exit. Evidence expires after 60 seconds
-(catalog) / 120 seconds (quota). Restart starts with unknown evidence.
+(catalog) / 120 seconds (quota); see
+[evidence age between prepare and commit](#evidence-age-between-prepare-and-commit-2026-12-22)
+for the margins around those limits. Restart starts with unknown evidence.
 
 Since 2026-10-05 every successful proxied inference response is also quota
 evidence (`quota-inference-headers-v1`). The listener hands the upstream

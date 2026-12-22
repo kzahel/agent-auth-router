@@ -38,15 +38,18 @@ while running. Neither uses background polling.
   With `catalog-cli-models-v1`, a Claude catalog also carries `cliModels` and
   `cliModelsAt` once a discovery or refresh has read them (see
   [pools](pools.md#claude-cli-model-rows-2026-10-06)); the catalog request
-  itself does not start the CLI. Types are in `src/contract.ts`; the selection
-  shape is pinned by `test/fixtures/contract/selection-claude.json`.
+  itself does not start the CLI. A request that reads the provider also renews
+  the account's pool catalog evidence; a cached answer does not. Types are in
+  `src/contract.ts`; the selection shape is pinned by `test/fixtures/contract/selection-claude.json`.
 - `POST /v1/bindings/prepare`: `{id, accountId, provider, model, tokenHash}`.
   YA persists the allocation UUID and random `aar_` inference token before this
   request. The selected model must be in the account catalog. Identical repeats
   retain the same pin; conflicts are refused. Prepared tokens cannot infer and
   admission expires after five minutes.
 - `POST /v1/bindings/commit`, `/cancel`, `/inspect`: `{id}` scoped to the
-  integration. Commit durably activates the inference hash. Cancel permanently
+  integration. Commit durably activates the inference hash. For a pool binding
+  it first rechecks the evidence and refuses a change, but not a few seconds of
+  [age](pools.md#evidence-age-between-prepare-and-commit-2026-12-22). Cancel permanently
   revokes this binding. Committed pins survive restart and idle periods; failed
   native startup may retry the committed pin. This is not a cross-process atomic
   native-launch transaction.
