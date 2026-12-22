@@ -817,6 +817,17 @@ test("a client catalog read renews pool evidence, so prepare, catalog and commit
   await refused(removed);
 });
 
+test("a catalog over 1 MiB is read, and one past the limit is refused by name", { skip: process.platform === "win32" }, async t => {
+  const f = await catalogEvidenceFixture(t);
+  const padded = (bytes: number) => [{ id: "synthetic-model", base_instructions: "x".repeat(bytes) }];
+  f.reply.models = padded(2 * 1024 * 1024);
+  assert.equal((await f.commit(await f.prepare())).status, 200);
+  f.reply.models = padded(8 * 1024 * 1024);
+  f.advance(61_000);
+  const refused = await f.readCatalog();
+  assert.equal(refused.status, 502); assert.match(refused.value.error, /catalog too large/);
+});
+
 test("a client catalog read that finds the login ended refuses commit within the grace", { skip: process.platform === "win32" }, async t => {
   const f = await catalogEvidenceFixture(t), evidence = () => f.control.evidence.get("fixture");
   const id = await f.prepare();

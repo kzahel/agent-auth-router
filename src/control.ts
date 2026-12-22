@@ -7,6 +7,7 @@ import { LIMIT_RESET_OPERATION_MS, OwnerService, type OwnerLifecycle } from "./o
 import { AppHub, startAppSocket } from "./app.ts";
 import { DashboardTelemetryHub } from "./control-dashboard.ts";
 import type { EventLog } from "./events.ts";
+import { errorText, log } from "./log.ts";
 import { Metrics } from "./metrics.ts";
 import { randomInt, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
@@ -803,13 +804,20 @@ export class ControlRegistry {
 
 type CatalogFetchResult = { kind: "ok"; value: unknown } | { kind: "unauthorized" };
 
+/** Codex rows carry full model instructions; its catalog passed 1 MiB on 2026-12-22. */
+const MAX_CATALOG_BYTES = 8 * 1024 * 1024;
+
 function fetchCatalogJson(url: URL, adapter: (typeof ADAPTERS)[Provider], credential: UpstreamCredential): Promise<CatalogFetchResult> {
   return new Promise<CatalogFetchResult>((resolve, rejectPromise) => {
     const request = (url.protocol === "https:" ? https : http).get(url, { headers: { ...adapter.upstreamHeaders(credential, {}), accept: "application/json" } }, (response) => {
       if (response.statusCode === 401) { response.destroy(); resolve({ kind: "unauthorized" }); return; }
       if (response.statusCode !== 200) { response.destroy(); rejectPromise(new ControlError(502, "account catalog unavailable")); return; }
       let size = 0; const chunks: Buffer[] = [];
-      response.on("data", (chunk: Buffer) => { size += chunk.length; if (size > 1024 * 1024) response.destroy(new Error("catalog too large")); else chunks.push(chunk); });
+      response.on("data", (chunk: Buffer) => { 
+        size += chunk.length;
+        if (size > MAX_CATALOG_BYTES) { rejectPromise(new ControlError(502, "account catalog too large")); response.destroy(); }
+        else chunks.push(chunk);
+      });
       response.on("error", () => rejectPromise(new ControlError(502, "catalog read failed")));
       response.on("end", () => { try { resolve({ kind: "ok", value: JSON.parse(Buffer.concat(chunks).toString()) }); } catch { rejectPromise(new ControlError(502, "invalid catalog")); } });
     });
@@ -908,7 +916,10 @@ export async function startControl(store: StateStore, origin: string, coordinato
         if (generation !== generations.get(id)) reject(409, "account changed during catalog read");
       };
       job = (async () => { const release = await catalogSlot(); try { return await readCatalog(coordinator, store.loadConfig().upstreams?.[coordinator.account.provider], quotaOptions); }
-        catch (error) { throw error instanceof CredentialUnavailable ? credentialRefusal(coordinator, error) : error; }
+        catch (error) {
+          log("catalog.read_failed", { account: id, provider: coordinator.account.provider, error: errorText(error) });
+          throw error instanceof CredentialUnavailable ? credentialRefusal(coordinator, error) : error;
+        }
         finally { release(); } })().then(
         (models) => { assertCurrent(); catalogs.set(id, { models, at: Date.now() }); return models; },
         (error: unknown) => { assertCurrent(); throw error; }).finally(() => catalogJobs.delete(id));
