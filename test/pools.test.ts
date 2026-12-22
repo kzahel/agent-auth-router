@@ -1517,14 +1517,15 @@ test("response headers that carry a resetting window forward unread do not stand
 
 test("a slow refresh neither overwrites a newer catalog nor restamps its own", async t => {
   const f = agingFixture(t), other = [{ id: "other", name: "Other" }], loginRequired = Object.assign(new Error("signed out"), { details: { code: "login_required" } });
-  let hold: Promise<void> | undefined, release!: () => void, catalogError: Error | undefined;
+  let hold: Promise<void> | undefined, release = () => {}, catalogError: Error | undefined, used = 20;
   const evidence = new PoolEvidence(async () => { if (catalogError) throw catalogError; return f.state.models; }, async accountId => {
     await hold;
-    return { accountId, provider: "claude", status: "ok", observedAt: iso(f.state.now), windows: [{ bucket: "five_hour", windowMinutes: 300, usedPercent: 20, remainingPercent: 80, resetsAt: iso(f.state.resetsAt) }] };
+    return { accountId, provider: "claude", status: "ok", observedAt: iso(f.state.now), windows: [{ bucket: "five_hour", windowMinutes: 300, usedPercent: used, remainingPercent: 100 - used, resetsAt: iso(f.state.resetsAt) }] };
   });
   // A binding prepared on the model, then a refresh whose catalog is read at once and whose quota is held open.
   const refreshing = async () => {
-    hold = undefined; catalogError = undefined; evidence.invalidate("a"); evidence.invalidate("b");
+    release(); // A case that failed midway must not leave the next one waiting for its read.
+    hold = undefined; catalogError = undefined; used = 20; evidence.invalidate("a"); evidence.invalidate("b");
     await Promise.all([evidence.refresh("a"), evidence.refresh("b")]);
     const pin = f.registry.preparePool(f.integration, { ...f.allocation(), model: "claude-fable-5-2", policy: "manual", accountId: "a" }, evidence) as any;
     f.state.now += 2_000; hold = new Promise(resolve => { release = resolve; });
@@ -1539,9 +1540,22 @@ test("a slow refresh neither overwrites a newer catalog nor restamps its own", a
     assert.equal((await settle(refresh)).catalogAt, readAt);
     assert.equal(commit(id).state, "committed");
   });
+  for (const after of ["exhausted", "available"] as const) await t.test(`its catalog admits nothing until quota finishes, then ${after}`, async () => {
+    const id = await refreshing(), old = evidence.get("a").catalogAt;
+    f.state.now += CATALOG_FRESH_MS + COMMIT_GRACE_MS;
+    assert.throws(() => commit(id), /evidence changed/, "too old before the refresh");
+    const refresh = evidence.refresh("a"); await new Promise(r => setImmediate(r));
+    assert.equal(evidence.get("a").catalogAt, old, "read, but not published");
+    assert.throws(() => commit(id), /evidence changed/, "a new catalog beside the old quota");
+    if (after === "exhausted") used = 100;
+    await settle(refresh);
+    if (after === "exhausted") assert.throws(() => commit(id), /evidence changed/);
+    else assert.equal(commit(id).state, "committed");
+  });
   await t.test("a newer read removed the model", async () => {
     const { id, refresh } = await begin(), at = iso(f.state.now);
     evidence.setCatalog("a", other);
+    assert.throws(() => commit(id), /evidence changed/, "a client's read counts before quota finishes");
     const result = await settle(refresh);
     assert.deepEqual([result.models, result.catalogAt, result.error], [other, at, null]);
     assert.throws(() => commit(id), /evidence changed/);
@@ -1621,5 +1635,49 @@ test("a read clears an elapsed rejection unless another arrived while it ran, ev
     assert.equal(evidence.get("a").cooldownUntil, deadline);
     now += 1_500; release(); await pending;
     assert.equal(eligibility("claude", true, "model", evidence.get("a"), true), meanwhile === "rejection" ? "cooldown" : "eligible");
+  });
+});
+
+test("a refresh that joins a quota read cannot clear a rejection the read began before", async t => {
+  // Counted from none and from one: an account's first rejection must not read as "no count".
+  for (const earlier of [0, 1]) await t.test(`${earlier} earlier rejections`, async t => {
+    let now = Date.now(), hold: Promise<void> | undefined, release!: () => void, quotaReads = 0;
+    t.mock.method(Date, "now", () => now);
+    const evidence = new PoolEvidence(async () => [{ id: "model", name: "Model" }], async accountId => {
+      quotaReads++; await hold;
+      return { accountId, provider: "claude", status: "ok", observedAt: iso(now), windows: [{ bucket: "five_hour", windowMinutes: 300, usedPercent: 20, remainingPercent: 80, resetsAt: iso(now + HOUR) }] };
+    });
+    const reason = () => eligibility("claude", true, "model", evidence.get("a"), true);
+    for (let i = 0; i < earlier; i++) evidence.reject("a", 429, "1");
+    now += 2_000;
+    hold = new Promise(resolve => { release = resolve; });
+    const quota = evidence.refreshQuota("a");
+    evidence.reject("a", 429, "1");
+    const refresh = evidence.refresh("a");
+    now += 2_000; release();
+    assert.equal((await quota).blocked, "cooldown");
+    assert.equal((await refresh).blocked, "cooldown");
+    assert.equal(quotaReads, 1, "one read answers both");
+    assert.equal(reason(), "cooldown");
+    now += 2_000;
+    await evidence.refresh("a");
+    assert.deepEqual([quotaReads, reason()], [2, "eligible"], "a read begun after the rejection clears it");
+  });
+  await t.test("a reread on a renewed credential is the refresh's own", async t => {
+    let now = Date.now(), version = "old", releaseQuota!: () => void, releaseCatalog!: () => void, quotaReads = 0;
+    t.mock.method(Date, "now", () => now);
+    const quotaGate = new Promise<void>(resolve => { releaseQuota = resolve; }), catalogGate = new Promise<void>(resolve => { releaseCatalog = resolve; });
+    const evidence = new PoolEvidence(async () => { await catalogGate; return [{ id: "model", name: "Model" }]; }, async accountId => {
+      quotaReads++; await quotaGate;
+      return { accountId, provider: "claude", status: "ok", observedAt: iso(now), windows: [{ bucket: "five_hour", windowMinutes: 300, usedPercent: 20, remainingPercent: 80, resetsAt: iso(now + HOUR) }] };
+    }, () => version);
+    const quota = evidence.refreshQuota("a");
+    evidence.reject("a", 429, "1");
+    const refresh = evidence.refresh("a");
+    now += 2_000; releaseQuota(); await quota;
+    assert.equal(evidence.get("a").blocked, "cooldown");
+    version = "new"; releaseCatalog();
+    assert.equal((await refresh).blocked, undefined);
+    assert.equal(quotaReads, 2);
   });
 });

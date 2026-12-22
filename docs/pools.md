@@ -97,9 +97,12 @@ nothing had. Three rules now separate age from change:
   account then holds no catalog, so nothing prepared on it commits until a later
   read works. A read overtaken by an account change or provider opt-out answers
   409 and records nothing.
-- **Read order.** A full refresh records its catalog when that read ends, not
-  when its quota read does. A newer catalog result recorded in between, whether
-  models or an ended login, replaces the refresh's own.
+- **Read order.** A full refresh publishes its catalog together with its quota,
+  stamped when the catalog was read. Published earlier, it could make an expired
+  binding eligible on quota about to be replaced. A failed catalog read counts at
+  once. A newer catalog result recorded before quota finishes, whether models or
+  an ended login, replaces the refresh's own. A quota read never clears a
+  rejection recorded after it began, even through a refresh that joined it later.
 - **Commit grace.** Commit accepts evidence up to 15 seconds past its expiry,
   and a window whose reset passed within the last 15 seconds
   (`COMMIT_GRACE_MS`). Lead time alone cannot cover a reset, which a reread
