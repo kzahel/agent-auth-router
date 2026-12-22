@@ -469,7 +469,7 @@ async function claudeUserAgent(options: QuotaReadOptions): Promise<string | null
 }
 
 /** Headers Claude Code sends on its OAuth API calls, with the interactive CLI's User-Agent. */
-const claudeHeaders = (accessToken: string, userAgent: string): http.OutgoingHttpHeaders => ({
+const claudeHeaders = (accessToken: string, userAgent: string) => ({
   authorization: `Bearer ${accessToken}`, accept: "application/json", "user-agent": userAgent,
   "anthropic-beta": "oauth-2025-04-20", "anthropic-version": "2023-06-01" });
 
@@ -511,10 +511,31 @@ async function getJson(origin: string, path: string, headers: http.OutgoingHttpH
   return result.json === undefined ? { error: "limit-reset response is not valid JSON" } : { value: result.json };
 }
 
+interface BoundedResponseMeta {
+  status: number;
+  providerRequestId: string | undefined;
+  responseBytes: number;
+  contentType: "json" | "html" | "other" | "missing";
+}
+
 type BoundedResponse =
-  | { status: number; json: unknown }
+  | (BoundedResponseMeta & { json: unknown })
   /** `connected` means the request may have reached the provider. */
-  | { failure: "endpoint" | "network" | "timeout" | "interrupted" | "oversized"; connected: boolean };
+  | { failure: "endpoint" | "network" | "timeout" | "interrupted" | "oversized"; connected: boolean; partial?: BoundedResponseMeta };
+
+function boundedResponseMeta(response: http.IncomingMessage): BoundedResponseMeta {
+  const headers = response.headers;
+  const providerRequestId = [headers["request-id"], headers["x-request-id"]].find(id =>
+    typeof id === "string" && (/^req_[A-Za-z0-9_-]{8,96}$/.test(id) || UUID.test(id)));
+  const mediaType = headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase();
+  return {
+    status: response.statusCode ?? 0,
+    providerRequestId: typeof providerRequestId === "string" ? providerRequestId : undefined,
+    responseBytes: 0,
+    contentType: mediaType === "application/json" || mediaType?.endsWith("+json") ? "json"
+      : mediaType === "text/html" ? "html" : mediaType ? "other" : "missing",
+  };
+}
 
 /**
  * One bounded HTTP exchange with a provider origin: https, or plain http only
@@ -535,28 +556,29 @@ function boundedRequest(origin: string, path: string, method: "GET" | "POST", he
   } catch { return Promise.resolve({ failure: "endpoint", connected: false }); }
   return new Promise((resolve) => {
     let settled = false, connected = false;
+    let partial: BoundedResponseMeta | undefined;
     const finish = (result: BoundedResponse) => {
       if (settled) return;
       settled = true;
       clearTimeout(deadline);
       request.destroy();
-      resolve(result);
+      resolve("failure" in result && partial ? { ...result, partial } : result);
     };
     const request = (url.protocol === "https:" ? https : http).request(url, { method, agent: false,
       headers: body === undefined ? headers : { ...headers, "content-length": Buffer.byteLength(body) } }, (response) => {
-      const status = response.statusCode ?? 0;
+      const meta = boundedResponseMeta(response);
+      partial = meta;
       const chunks: Buffer[] = [];
-      let bytes = 0;
       response.on("data", (chunk: Buffer) => {
-        bytes += chunk.length;
-        if (bytes > MAX_BYTES) finish({ failure: "oversized", connected: true });
+        meta.responseBytes += chunk.length;
+        if (meta.responseBytes > MAX_BYTES) finish({ failure: "oversized", connected: true });
         else chunks.push(chunk);
       });
       response.on("error", () => finish({ failure: "interrupted", connected: true }));
       response.on("end", () => {
         let json: unknown;
         try { json = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { json = undefined; }
-        finish({ status, json });
+        finish({ ...meta, json });
       });
     });
     request.on("socket", socket => socket.once("connect", () => { connected = true; }));
@@ -986,6 +1008,23 @@ function claudeCode(value: unknown): string | undefined {
 }
 
 const CLAUDE_SUCCESS_WORDS = new Set(["reset", "ok", "succeeded", "success", "applied", "claimed", "completed"]);
+const CLAUDE_CLAIM_FIELDS = ["type", "code", "reason", "status", "outcome", "result", "error",
+  "ok", "reset", "success", "claimed", "grant_id", "request_id", "resets_left", "usage", "rate_limits", "cedar_ember"];
+const CLAUDE_ERROR_TYPES = new Set(["invalid_request_error", "authentication_error", "permission_error",
+  "not_found_error", "request_too_large", "rate_limit_error", "api_error", "overloaded_error"]);
+
+/** Report protocol fields by name without copying unknown keys or provider text into logs. */
+function claudeClaimShape(value: unknown) {
+  const body = object(value);
+  const errorType = object(body?.error)?.type;
+  return {
+    bodyKind: body ? "object" : value === undefined ? "unreadable" : value === null ? "null"
+      : Array.isArray(value) ? "array" : typeof value,
+    fields: body ? CLAUDE_CLAIM_FIELDS.filter(key => Object.hasOwn(body, key)).join(",") : undefined,
+    fieldCount: body ? Object.keys(body).length : undefined,
+    errorType: typeof errorType === "string" && CLAUDE_ERROR_TYPES.has(errorType) ? errorType : undefined,
+  };
+}
 /**
  * A 2xx body the router accepts as a completed reset: a plain object with
  * `ok`, `reset`, `success` or `claimed` true, or `status`, `outcome` or
@@ -1039,24 +1078,34 @@ export async function consumeClaudeLimitReset(account: AccountConfig, workDir: s
     if (!userAgent) throw new LimitResetUseError(409, "Could not read the installed Claude CLI version, which Claude requires");
     context?.beforeSpawn?.();
     request.beforeSend?.();
-    const response = await boundedRequest(options.claudeOrigin ?? "https://api.anthropic.com", `/api/organizations/${organization}/reset_rate_limits`, "POST",
-      { ...claudeHeaders(credential.credential.accessToken, userAgent), "content-type": "application/json" },
-      JSON.stringify({ grant_id: grant, request_id: request.idempotencyKey }), Math.min(options.timeoutMs ?? 10_000, 10_000));
-    const result = claudeClaimResult(response);
-    log("limit_reset.claude", { account: account.id, ...("status" in response ? { status: response.status } : { failure: response.failure }),
+    const body = JSON.stringify({ grant_id: grant, request_id: request.idempotencyKey });
+    const timeoutMs = Math.min(options.timeoutMs ?? 10_000, 10_000);
+    const headers = { ...claudeHeaders(credential.credential.accessToken, userAgent), "content-type": "application/json" };
+    const attempt = { account: account.id, requestId: request.idempotencyKey };
+    log("limit_reset.claude_request", { ...attempt, method: "POST", path: "/api/organizations/{organizationUuid}/reset_rate_limits",
+      userAgent, anthropicBeta: headers["anthropic-beta"], anthropicVersion: headers["anthropic-version"],
+      bodyFields: "grant_id,request_id", requestBytes: Buffer.byteLength(body), timeoutMs });
+    const started = performance.now();
+    const response = await boundedRequest(options.claudeOrigin ?? "https://api.anthropic.com",
+      `/api/organizations/${organization}/reset_rate_limits`, "POST", headers, body, timeoutMs);
+    const meta = "failure" in response ? response.partial : response;
+    const code = "json" in response ? claudeCode(response.json) : undefined;
+    const result = claudeClaimResult(response, code);
+    log("limit_reset.claude", { ...attempt, durationMs: Math.round(performance.now() - started), code,
+      status: meta?.status, providerRequestId: meta?.providerRequestId, responseBytes: meta?.responseBytes, contentType: meta?.contentType,
+      ...("failure" in response ? { failure: response.failure, connected: response.connected } : claudeClaimShape(response.json)),
       outcome: result instanceof LimitResetUseError ? `refused ${result.status}` : result.outcome });
     if (result instanceof LimitResetUseError) throw result;
     return result;
   });
 }
 
-function claudeClaimResult(response: BoundedResponse): LimitResetUse | LimitResetUseError {
+function claudeClaimResult(response: BoundedResponse, code: string | undefined): LimitResetUse | LimitResetUseError {
   if ("failure" in response) {
     if (response.failure === "endpoint") return new LimitResetUseError(500, "invalid Claude endpoint");
     if (!response.connected) return new LimitResetUseError(502, "Could not reach Claude; no reset was used");
     return { outcome: "unconfirmed", message: `Claude's answer did not arrive (${response.failure}); ${CLAUDE_UNCONFIRMED}` };
   }
-  const code = claudeCode(response.json);
   const known = code && Object.hasOwn(CLAUDE_CODES, code) ? CLAUDE_CODES[code] : undefined;
   if (known) return known;
   if (code && Object.hasOwn(CLAUDE_REFUSALS, code)) return new LimitResetUseError(502, CLAUDE_REFUSALS[code]!);

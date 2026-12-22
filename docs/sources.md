@@ -179,8 +179,12 @@ time per account; retired and disabled accounts are refused. Each provider
 call runs under the account's credential lock, so it never overlaps a
 router-run renewal or sign-in, and the account and both settings are checked
 again immediately before the provider is asked (403 or 409 if they changed
-while it waited). No step is retried. Router logs record only the account,
-provider, outcome, HTTP status or exit code: never provider text or stderr.
+while it waited). No step is retried. Router logs record metadata such as the
+account, provider, outcome, HTTP status or exit code. Claude also logs the
+caller UUID, request shape and CLI version, elapsed time, and the reply's
+byte count, content type, recognized fields and codes, and provider request
+ID when available. Logs omit credentials, bodies, organization and grant IDs,
+provider text, and stderr.
 See [owner management](owner-management.md#limit-resets) for the request and
 answer.
 

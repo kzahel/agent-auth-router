@@ -600,7 +600,12 @@ const json = (status: number, value: unknown) => (_req: http.IncomingMessage, re
 };
 
 test("Claude claim: one POST to the organization's reset_rate_limits with the CLI's headers, the grant and the request id", async t => {
-  const { origin, seen } = await claimServer(t, json(200, { status: "ok" }));
+  const logs = captureLogs();
+  const responseBody = JSON.stringify({ status: "ok", "SECRET-key": "SECRET-body" });
+  const { origin, seen } = await claimServer(t, (_req, res) => {
+    res.writeHead(200, { "content-type": "application/json; charset=utf-8", "request-id": "req_fixture1234", "set-cookie": "SECRET-cookie" });
+    res.end(responseBody);
+  });
   const account = claudeProfile(ORG.toUpperCase());
   const result = await consumeClaudeLimitReset(account, tempDir(), { ...fakeClaude(), ...fakeVersion(), claudeOrigin: origin }, { idempotencyKey: KEY, resetId: "grant-1" });
   assert.deepEqual(result, { outcome: "reset", message: "Claude reset the account's usage limits" });
@@ -615,15 +620,33 @@ test("Claude claim: one POST to the organization's reset_rate_limits with the CL
   assert.equal(claim?.headers.accept, "application/json");
   assert.equal(claim?.headers["anthropic-beta"], "oauth-2025-04-20");
   assert.equal(claim?.headers["anthropic-version"], "2023-06-01");
+  assert.doesNotMatch(logs.join("\n"), /SECRET|grant-1|0f8fad5b/, "logs keep only approved metadata");
+  const events = logs.map(line => JSON.parse(line)).filter(event => event.event.startsWith("limit_reset.claude"));
+  assert.deepEqual(events.map(event => event.event), ["limit_reset.claude_request", "limit_reset.claude"]);
+  assert.ok(events.every(event => event.requestId === KEY));
+  const [requestLog, responseLog] = events;
+  assert.equal(requestLog.requestBytes, Buffer.byteLength(claim!.body));
+  assert.equal(requestLog.bodyFields, "grant_id,request_id");
+  assert.equal(responseLog.status, 200);
+  assert.equal(responseLog.providerRequestId, "req_fixture1234");
+  assert.equal(responseLog.responseBytes, Buffer.byteLength(responseBody));
+  assert.equal(responseLog.contentType, "json");
+  assert.equal(responseLog.bodyKind, "object");
+  assert.equal(responseLog.fields, "status");
+  assert.equal(responseLog.fieldCount, 2);
+  assert.equal(responseLog.outcome, "reset");
   assert.throws(() => readFileSync(join(account.home, "cli-log.jsonl")), "a current token needs no CLI run");
 });
 
 test("Claude claim maps Claude's refusal codes, and failures after sending are unconfirmed rather than errors", async t => {
-  captureLogs();
+  const logs = captureLogs();
   const outcomes: [string, (req: http.IncomingMessage, res: http.ServerResponse) => void, string][] = [
     ["in-band unconfirmed", json(200, { status: "reset_unconfirmed" }), "unconfirmed"],
     ["stamp", json(409, { error: { type: "conflict", code: "stamp_indeterminate" } }), "unconfirmed"],
-    ["not next", json(409, { error: { type: "invalid_request_error", code: "not_next_grant", message: "SECRET-body" } }), "not_usable"],
+    ["not next", (_q, res) => {
+      res.writeHead(409, { "request-id": "SECRET-header" });
+      res.end(JSON.stringify({ error: { type: "invalid_request_error", code: "not_next_grant", message: "SECRET-body" } }));
+    }, "not_usable"],
     ["unknown", json(404, { error: { code: "unknown_grant" } }), "no_credit"],
     ["no grant", json(400, { code: "no_grant" }), "no_credit"],
     ["needs limit", json(409, { reason: "needs_limit" }), "nothing_to_reset"],
@@ -679,6 +702,11 @@ test("Claude claim maps Claude's refusal codes, and failures after sending are u
     (error: unknown) => error instanceof LimitResetUseError && error.status === 502 && /no reset was used/.test(error.message), "never connected: certainly not used");
   await assert.rejects(consumeClaudeLimitReset(claudeProfile(), tempDir(), { ...fakeClaude(), ...fakeVersion(), claudeOrigin: "http://example.com" }, { idempotencyKey: KEY, resetId: "grant-1" }),
     (error: unknown) => error instanceof LimitResetUseError && /invalid Claude endpoint/.test(error.message), "plain http only to loopback");
+  assert.doesNotMatch(logs.join("\n"), /SECRET/);
+  const replies = logs.map(line => JSON.parse(line)).filter(event => event.event === "limit_reset.claude");
+  assert.ok(replies.some(event => event.code === "not_next_grant" && event.errorType === "invalid_request_error"
+    && event.outcome === "not_usable" && event.status === 409));
+  assert.ok(replies.some(event => event.failure === "oversized" && event.connected && event.status === 200 && event.responseBytes > 256 * 1024));
 });
 
 test("Claude claim prerequisites: UUID key, organization, CLI version, and a current token renewed only by the official CLI", async t => {
