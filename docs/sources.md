@@ -269,9 +269,21 @@ answer.
   A live claim on 2026-12-22 with Claude Code 2.1.353 received HTTP 403
   (`error.type: "permission_error"`). Quota reads immediately before and
   after the POST showed 100% weekly usage and one remaining, usable full
-  reset. The reply establishes a permission refusal for this request.
-  Acceptance of the payload and the conditions required for a successful
-  claim remain unverified.
+  reset. A read-only follow-up with the same OAuth profile received
+  `405 Allow: POST` at the claim path, and the OAuth profile endpoint reported
+  the same organization UUID as the CLI configuration. The account was a
+  Team member. These checks establish that the route exists and the login
+  can read its profile and grant. The cause of the permission refusal and
+  the accepted POST payload remain unverified.
+
+  The 0.3.353 SDK exposes `get_usage` and has no reset-redemption control
+  message. A loopback fixture with synthetic credentials captured the
+  official CLI's usage read and exercised `/rate-limit-options` after a
+  synthetic weekly limit. The CLI did not offer a reset in that fixture.
+  A repeat with the enrolled OAuth profile, a read-only credential mount,
+  and inference pointed at a local weekly-limit fixture also showed no
+  reset option. The official claim POST and the menu after a real
+  first-party inference refusal remain unobserved.
 
 ## Existing desktop and agent projects
 
