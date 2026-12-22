@@ -238,7 +238,7 @@ answer.
   User-Agent as the grant read plus `content-type: application/json`. The
   key names `grant_id` and `request_id` are inferred from
   `grant_id_required`, `next_grant_id` and the CLI's "grant or request id"
-  check; they were not seen in code and no real claim has been sent.
+  check; they have yet to be confirmed by a successful claim.
   `grant_id` must be the reset row's `id` (`resetId`): the router does not
   look up `next_grant_id` itself, because the next grant can change between
   an attempt and its retry, and a retry must not switch grants.
@@ -265,6 +265,13 @@ answer.
   read from `error.code`, `error.reason`, `error.type`, `code`, `reason`,
   `error`, `status` or `outcome`; only these listed names are recognized,
   and an unrecognized one is never shown to the owner.
+
+  A live claim on 2026-12-22 with Claude Code 2.1.353 received HTTP 403
+  (`error.type: "permission_error"`). Quota reads immediately before and
+  after the POST showed 100% weekly usage and one remaining, usable full
+  reset. The reply establishes a permission refusal for this request.
+  Acceptance of the payload and the conditions required for a successful
+  claim remain unverified.
 
 ## Existing desktop and agent projects
 
