@@ -3,13 +3,14 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import http from "node:http";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { after, test, type TestContext } from "node:test";
 import { ownerRequest } from "../src/owner.ts";
 import { ControlRegistry, startControl } from "../src/control.ts";
 import { PoolEvidence } from "../src/pools.ts";
 import { authorize, generateGatewayToken, hashGatewayToken } from "../src/gateway-auth.ts";
 import { buildCoordinators, startRouter } from "../src/runtime.ts";
 import { StateStore, writePrivateJson } from "../src/state.ts";
+import type { AccountConfig } from "../src/types.ts";
 import { fakeJwt, FIXTURES, mockUpstream, tempDir, writeClaudeCredentials, writeClearedClaudeCredentials, writeCodexAuth } from "./support.ts";
 
 const fakeClaude = { claudeCommand: process.execPath, claudeArgs: [join(FIXTURES, "fake-claude-cli.ts"), "ok"] };
@@ -745,10 +746,13 @@ test("persistent Codex quota 401 blocks cold Manual admission and disabled accou
   assert.equal(router.coordinators.get("manual-codex")!.status().helperRuns, 1);
 });
 
-test("a client catalog read renews pool evidence, so prepare, catalog and commit cross its 60 seconds", { skip: process.platform === "win32" }, async t => {
+/** A paired client with a one-account pool, a movable clock and direct access to the pool evidence. */
+async function catalogEvidenceFixture(t: TestContext, helper?: AccountConfig["helper"]) {
   const store = storeFixture();
-  let models = [{ id: "synthetic-model" }];
-  const upstream = await mockUpstream((_req, res) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ data: models })); });
+  if (helper) store.saveAccounts(store.loadAccounts().map(a => ({ ...a, helper })));
+  // What the provider answers next, and the gate each answer waits for.
+  const reply = { models: [{ id: "synthetic-model" }], status: 200, gate: undefined as Promise<void> | undefined };
+  const upstream = await mockUpstream(async (_req, res) => { const { models, status } = reply; await reply.gate; res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify({ data: models })); });
   writePrivateJson(store.configPath, { listen: { host: "127.0.0.1", port: 0 }, upstreams: { claude: upstream.origin } });
   // The quota reader stamps with `new Date()`, so the whole Date clock is moved.
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
@@ -758,7 +762,6 @@ test("a client catalog read renews pool evidence, so prepare, catalog and commit
   await request(socket, "/v1/pair", undefined, { id, name: "Fixture", tokenHash: hashGatewayToken(token) });
   await ownerRequest(store, "pools/save", { id: poolId, name: "Work", revision: 0, provider: "claude", policy: "most-remaining", accountIds: ["fixture"] });
   await ownerRequest(store, "grants/save", { id, revision: 1, poolIds: [poolId], accountIds: ["fixture"] });
-  const catalogAt = () => Date.parse(control.evidence.get("fixture").catalogAt!);
   const prepare = async () => {
     const body = { id: randomUUID(), poolId, model: "synthetic-model", provider: "claude", tokenHash: hashGatewayToken(generateGatewayToken()) };
     const reply = await request(socket, "/v1/pools/prepare", token, body);
@@ -766,8 +769,15 @@ test("a client catalog read renews pool evidence, so prepare, catalog and commit
     return body.id;
   };
   const commit = (id: string) => request(socket, "/v1/bindings/commit", token, { id });
-  const catalog = async () => { const reply = await request(socket, "/v1/catalog", token, { accountId: "fixture" }); assert.equal(reply.status, 200); return reply.value.models.map((m: { id: string }) => m.id); };
+  const readCatalog = () => request(socket, "/v1/catalog", token, { accountId: "fixture" });
   const refused = async (id: string) => { const reply = await commit(id); assert.equal(reply.status, 409); assert.match(reply.value.error, /pool evidence changed/); };
+  return { store, reply, upstream, advance, control, socket, token, poolId, prepare, commit, readCatalog, refused, home: store.loadAccounts()[0]!.home };
+}
+
+test("a client catalog read renews pool evidence, so prepare, catalog and commit cross its 60 seconds", { skip: process.platform === "win32" }, async t => {
+  const { reply, upstream, advance, control, socket, token, poolId, prepare, commit, readCatalog, refused } = await catalogEvidenceFixture(t);
+  const catalogAt = () => Date.parse(control.evidence.get("fixture").catalogAt!);
+  const catalog = async () => { const reply = await readCatalog(); assert.equal(reply.status, 200); return reply.value.models.map((m: { id: string }) => m.id); };
 
   await prepare();
   assert.equal(upstream.requests.length, 1);
@@ -801,8 +811,47 @@ test("a client catalog read renews pool evidence, so prepare, catalog and commit
   await refused(exhausted);
   control.evidence.invalidate("fixture");
   const removed = await prepare();
-  models = [{ id: "another-model" }];
+  reply.models = [{ id: "another-model" }];
   advance(61_000);
   assert.deepEqual(await catalog(), ["another-model"]);
   await refused(removed);
+});
+
+test("a client catalog read that finds the login ended refuses commit within the grace", { skip: process.platform === "win32" }, async t => {
+  const f = await catalogEvidenceFixture(t), evidence = () => f.control.evidence.get("fixture");
+  const id = await f.prepare();
+  f.advance(61_000);
+  writeClearedClaudeCredentials(f.home, Date.now() - 1000);
+  const catalog = await f.readCatalog();
+  assert.deepEqual([catalog.status, catalog.value.code], [409, "login_required"]);
+  assert.equal(evidence().catalogAt, null); assert.match(evidence().error!, /Login expired/);
+  await f.refused(id);
+  writeClaudeCredentials(f.home, "synthetic-provider-secret", Date.now() + 3600_000);
+  assert.equal((await f.readCatalog()).status, 200);
+  assert.deepEqual([evidence().catalogAt, evidence().error], [new Date(Date.now()).toISOString(), null], "a working login clears it");
+  assert.equal((await f.commit(id)).status, 200);
+});
+
+test("a client catalog read overtaken by an account change records nothing, whatever it finds", { skip: process.platform === "win32" }, async t => {
+  for (const status of [200, 401]) await t.test(status === 200 ? "models" : "login refusal", async t => {
+    const f = await catalogEvidenceFixture(t, { kind: "none" });
+    let release!: () => void;
+    f.reply.status = status;
+    if (status === 401) {
+      // Unhindered, this answer is a login refusal, so only the account change can keep it out.
+      assert.equal((await f.readCatalog()).value.code, "login_required");
+      writeClaudeCredentials(f.home, "synthetic-second-secret", Date.now() + 3600_000);
+    }
+    const before = f.upstream.requests.length;
+    f.reply.gate = new Promise(resolve => { release = resolve; });
+    const pending = f.readCatalog();
+    for (let i = 0; f.upstream.requests.length === before; i++) { assert.ok(i < 200, "waiting for the held read"); await new Promise(r => setTimeout(r, 10)); }
+    // Disabled and enabled again: the account is usable, but the read belongs to its earlier state.
+    for (const enabled of [false, true]) await ownerRequest(f.store, "accounts/set-enabled", { id: "fixture", revision: enabled ? 1 : 0, enabled });
+    release();
+    const reply = await pending;
+    assert.equal(reply.status, 409); assert.match(reply.value.error, /account changed during catalog read/);
+    const { catalogAt, models, error } = f.control.evidence.get("fixture");
+    assert.deepEqual([catalogAt, models, error], [null, [], null]);
+  });
 });

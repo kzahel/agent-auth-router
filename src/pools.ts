@@ -450,20 +450,29 @@ export interface QuotaRefreshOptions {
   allowed?: () => boolean;
   onRead?: () => void;
 }
+/** The control layer's definitive refusal; a transient credential or upstream failure has another code. */
+export const isLoginRequired = (error: unknown): boolean =>
+  (error as { details?: { code?: unknown } } | undefined)?.details?.code === "login_required";
 /** An ended login blocks for a minute, never shortening a longer cooldown already set (a 429's Retry-After). */
 const loginCooldown = (existing: string | undefined): string =>
   new Date(Math.max(Date.now() + 60_000, Date.parse(existing ?? "") || 0)).toISOString();
-/** A rejection recorded since `before`, which a read already under way then cannot clear. Compares the
- * rejection itself: a catalog or quota update recorded meanwhile is not one. */
-const rejectedSince = (before: Observation, current: Pick<Observation, "blocked" | "cooldownUntil">): boolean =>
-  current.blocked !== before.blocked || current.cooldownUntil !== before.cooldownUntil;
 /** Bounded, demand-owned observations; no timers, persistence or background work. */
 export class PoolEvidence {
   /** Called when an account's quota observation changes. `observed` holds only
    * the windows this read reported; the observation carries merged state. */
   onQuota?: (id: string, observation: Observation, observed: QuotaObserved) => void;
   private readonly generations = new Map<string, number>();
-  invalidate(id: string): void { this.generations.set(id, (this.generations.get(id) ?? 0) + 1); this.values.delete(id); this.retryAt.delete(id); this.quotaFreshUntil.delete(id); this.quotaRetryAt.delete(id); this.cliRetryAt.delete(id); this.discoveryRetryAt.delete(id); this.samples.delete(id); }
+  invalidate(id: string): void { this.generations.set(id, (this.generations.get(id) ?? 0) + 1); this.values.delete(id); this.retryAt.delete(id); this.quotaFreshUntil.delete(id); this.quotaRetryAt.delete(id); this.cliRetryAt.delete(id); this.discoveryRetryAt.delete(id); this.samples.delete(id); this.probedAt.delete(id); }
+  /** Rejections recorded per account. A read already under way when one arrives cannot clear it, and
+   * two rejections can share a deadline, so they are counted rather than compared. */
+  private readonly rejections = new Map<string, number>();
+  private noteRejection(id: string): void { this.rejections.set(id, (this.rejections.get(id) ?? 0) + 1); }
+  /** Catalog reads recorded per account, successful or not, in the order they finished. */
+  private readonly catalogReads = new Map<string, number>();
+  private noteCatalogRead(id: string): number { const read = (this.catalogReads.get(id) ?? 0) + 1; this.catalogReads.set(id, read); return read; }
+  /** When each account's last successful quota probe was observed. Response headers move
+   * `quota.observedAt` but may carry other windows forward unread, so they do not count here. */
+  private readonly probedAt = new Map<string, string>();
   /** Recent short-window use per account and bucket, memory-only and bounded by BURN_LOOKBACK_MS. */
   private readonly samples = new Map<string, Map<string, BurnSample[]>>();
   private sample(id: string, windows: QuotaWindow[], at: number): void {
@@ -537,6 +546,7 @@ export class PoolEvidence {
   reject(id: string, status: number, retryAfter?: string): void {
     if (![401, 403, 429].includes(status)) return;
     const seconds = retryAfter && /^\d{1,6}$/.test(retryAfter) ? Math.min(Number(retryAfter), 3600) : 60;
+    this.noteRejection(id);
     this.values.set(id, { ...this.get(id), blocked: status === 429 ? "cooldown" : "auth-unavailable", cooldownUntil: new Date(Date.now() + seconds * 1000).toISOString() });
   }
   get(id: string): Observation { return this.values.get(id) ?? emptyObservation(); }
@@ -563,17 +573,27 @@ export class PoolEvidence {
     this.onQuota?.(id, this.get(id), { source: "inference", windows, requestId, ...(meta ? { meta } : {}) });
     return true;
   }
-  /** `at` is when the provider was read; a caller serving a cached catalog must not pass a later time. */
+  /** `at` is when the provider was read; a caller serving a cached catalog must not pass a later time.
+   * A read that worked clears a login error, except one from quota, which also blocks the account. */
   setCatalog(id: string, models: CatalogModel[], at = Date.now()): void {
-    this.values.set(id, { ...this.get(id), models, catalogAt: new Date(at).toISOString() });
+    this.noteCatalogRead(id);
+    const previous = this.get(id);
+    this.values.set(id, { ...previous, models, catalogAt: new Date(at).toISOString(),
+      error: previous.error === LOGIN_ENDED && !previous.blocked ? null : previous.error });
+  }
+  /** A catalog read found the login ended. As after a full refresh that did, no catalog is held, so
+   * nothing prepared on it commits, and the error stays until a later read proves the login. */
+  catalogLoginEnded(id: string): void {
+    this.noteCatalogRead(id);
+    this.values.set(id, { ...this.get(id), catalogAt: null, error: LOGIN_ENDED });
   }
   /** True for evidence that cannot admit now or has less than ADMISSION_LEAD_MS left. */
   needsRefresh(provider: Provider, model: string, id: string, now = Date.now(), credits?: CreditPolicy, sessionSize?: SessionSize): boolean {
     const o = this.get(id);
     if (o.blocked && Date.parse(o.cooldownUntil ?? "") > now) return false;
     const reason = eligibility(provider, true, model, o, true, now, credits);
-    // A reread before a reset cannot move it, so quota read within the lead time is not read again for one still ahead.
-    const resetBy = expired(o.quota?.observedAt, ADMISSION_LEAD_MS, now) ? now + ADMISSION_LEAD_MS : now;
+    // A reread before a reset cannot move it, so quota probed within the lead time is not probed again for one still ahead.
+    const resetBy = expired(this.probedAt.get(id), ADMISSION_LEAD_MS, now) ? now + ADMISSION_LEAD_MS : now;
     return !!o.blocked || !!o.error || expired(o.catalogAt, CATALOG_FRESH_MS, now, -ADMISSION_LEAD_MS) ||
       expired(o.quota?.observedAt, QUOTA_FRESH_MS, now, -ADMISSION_LEAD_MS) ||
       fableQuotaStale(o, model, now, -ADMISSION_LEAD_MS) || codexPermissionNeedsRead(o, now, -ADMISSION_LEAD_MS) || (!!sessionSize && provider === "claude" && claudePlanNeedsProbe(o, now)) ||
@@ -650,7 +670,12 @@ export class PoolEvidence {
       const generation = this.generations.get(id);
       job = this.catalog(id).then(models => {
         if (generation === this.generations.get(id)) this.setCatalog(id, models);
-      }).catch(() => { /* A read begun before an invalidation says nothing about the next one. */ if (generation === this.generations.get(id)) this.discoveryRetryAt.set(id, Date.now() + 5_000); })
+      }).catch((error: unknown) => {
+        // A read begun before an invalidation says nothing about the next one.
+        if (generation !== this.generations.get(id)) return;
+        if (isLoginRequired(error)) this.catalogLoginEnded(id);
+        this.discoveryRetryAt.set(id, Date.now() + 5_000);
+      })
         .finally(() => this.discoveries.delete(id));
       this.discoveries.set(id, job);
     }
@@ -667,7 +692,7 @@ export class PoolEvidence {
           ...(ok ? { quota: { ...snapshot, source: "probe" }, error: quotaRefreshFailed(previous.error) ? null : previous.error } : {}),
           ...(ok && snapshot.provider === "claude" ? { claudeUsageObservedAt: snapshot.observedAt } : {}),
           ...(read.cliModels ? { cliModels: read.cliModels, cliModelsAt: new Date(Date.now()).toISOString() } : {}) });
-        if (ok) { this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, this.get(id), { source: "probe", windows: snapshot.windows, ...(read.probeMeta ? { meta: read.probeMeta } : {}) }); }
+        if (ok) { this.probedAt.set(id, snapshot.observedAt); this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, this.get(id), { source: "probe", windows: snapshot.windows, ...(read.probeMeta ? { meta: read.probeMeta } : {}) }); }
         if (!read.cliModels) this.cliRetryAt.set(id, Date.now() + CLI_MODELS_RETRY_MS);
       }).catch(() => { this.cliRetryAt.set(id, Date.now() + CLI_MODELS_RETRY_MS); })
         .finally(() => this.cliReads.delete(id));
@@ -687,7 +712,7 @@ export class PoolEvidence {
     if (pending) return pending.observation;
     if (!this.holds(id) && this.active() >= 4) return Promise.reject(new Error("quota refresh busy"));
     if ((this.retryAt.get(id) ?? 0) > Date.now()) return Promise.resolve(this.get(id));
-    const before = this.get(id), generation = this.generations.get(id);
+    const generation = this.generations.get(id), rejections = this.rejections.get(id);
     // A quota-only read under way, begun since the last invalidation, answers for
     // the quota half and records its own result. A failed quota read's Retry-After
     // holds here too: the catalog is still read, and the last quota kept.
@@ -700,7 +725,18 @@ export class PoolEvidence {
         value => { quotaVersion = this.credentialVersion?.(id); return value; },
         error => { quotaVersion = this.credentialVersion?.(id); throw error; },
       );
-      const [catalog, first] = await Promise.allSettled([this.catalog(id), quotaRead]);
+      // The catalog is recorded as soon as it is read, not when quota finishes, so it keeps its own
+      // time and cannot overwrite one a client read meanwhile.
+      let catalogRead: number | undefined, own: Pick<Observation, "models" | "catalogAt"> | undefined;
+      const [catalog, first] = await Promise.allSettled([this.catalog(id).then(
+        models => { if (generation === this.generations.get(id)) { this.setCatalog(id, models); own = { models, catalogAt: this.get(id).catalogAt }; catalogRead = this.catalogReads.get(id); } },
+        (error: unknown) => {
+          if (generation === this.generations.get(id)) {
+            catalogRead = this.noteCatalogRead(id);
+            this.values.set(id, { ...this.get(id), catalogAt: null });
+          }
+          throw error;
+        }), quotaRead]);
       let quota = quotaRead ? first as PromiseSettledResult<QuotaRead> : undefined;
       // If catalog recovery renewed the credential after quota finished on the
       // prior token (e.g. after a plan upgrade), re-read quota once on the new token.
@@ -718,13 +754,18 @@ export class PoolEvidence {
       const cliModels = quota?.status === "fulfilled" ? quota.value.cliModels : undefined;
       // The reader's error is fixed text plus an already-scrubbed excerpt.
       const reason = quota?.status === "fulfilled" ? quota.value.error : undefined;
-      const refusal = catalog.status === "rejected" ? catalog.reason as { message?: unknown; details?: { code?: unknown } } | undefined : undefined;
+      // A catalog outcome recorded since this refresh's own replaces it: a later success drops this
+      // failure, and a later login refusal stands even if quota was read.
+      const superseded = catalogRead !== this.catalogReads.get(id);
+      const recorded = superseded ? previous : own ?? { models: previous.models, catalogAt: null };
+      const failed = catalog.status === "rejected" && !(superseded && previous.catalogAt);
+      const refusal = failed ? catalog.reason as { message?: unknown; details?: { code?: unknown } } | undefined : undefined;
       const quotaLoginEnded = quota?.status === "fulfilled" && quota.value.loginRequired === true;
-      const loginEnded = refusal?.details?.code === "login_required" || quotaLoginEnded;
+      const loginEnded = isLoginRequired(refusal) || quotaLoginEnded || (superseded && !previous.catalogAt && previous.error === LOGIN_ENDED);
       const error = loginEnded ? LOGIN_ENDED
         // The owner left this provider off, so neither read was sent; say so, not that the account failed.
         : refusal?.details?.code === "provider_disabled" && typeof refusal.message === "string" ? refusal.message
-        : catalog.status === "rejected" ? "Account catalog unavailable"
+        : failed ? "Account catalog unavailable"
         // Not read during its backoff: the failed read's own error stands.
         : !quota ? (quotaRefreshFailed(previous.error) || previous.error === LOGIN_ENDED ? previous.error : QUOTA_REFRESH_UNAVAILABLE)
         : !snapshot ? (reason ? `${QUOTA_REFRESH_UNAVAILABLE}: ${reason}` : QUOTA_REFRESH_UNAVAILABLE) : null;
@@ -732,14 +773,16 @@ export class PoolEvidence {
       const result: Observation = {
         quota: snapshot ? { ...snapshot, source: "probe" } : previous.quota,
         ...(claudeUsageObservedAt ? { claudeUsageObservedAt } : {}),
-        models: catalog.status === "fulfilled" ? catalog.value : previous.models,
-        catalogAt: catalog.status === "fulfilled" && !quotaLoginEnded ? at : null,
+        models: recorded.models,
+        catalogAt: quotaLoginEnded ? null : recorded.catalogAt,
         attemptedAt, error,
         ...(cliModels ? { cliModels, cliModelsAt: at } : previous.cliModels ? { cliModels: previous.cliModels, cliModelsAt: previous.cliModelsAt! } : {}),
         ...(quotaLoginEnded ? { blocked: "auth-unavailable" as const, cooldownUntil: loginCooldown(previous.cooldownUntil) }
-          : previous.blocked && (rejectedSince(before, previous) || error || Date.parse(previous.cooldownUntil!) > Date.now()) ? { blocked: previous.blocked, cooldownUntil: previous.cooldownUntil } : {}),
+          : previous.blocked && (rejections !== this.rejections.get(id) || error || Date.parse(previous.cooldownUntil!) > Date.now()) ? { blocked: previous.blocked, cooldownUntil: previous.cooldownUntil } : {}),
       };
       this.values.set(id, result);
+      if (quotaLoginEnded) this.noteRejection(id);
+      if (snapshot) this.probedAt.set(id, snapshot.observedAt);
       const probeMeta = quota?.status === "fulfilled" ? quota.value.probeMeta : undefined;
       // A shared read was sampled and reported by the quota-only read that made it.
       if (snapshot && !reused) { this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, result, { source: "probe", windows: snapshot.windows, ...(probeMeta ? { meta: probeMeta } : {}) }); }
@@ -785,7 +828,7 @@ export class PoolEvidence {
     }
   }
   private startQuota(id: string): Promise<Observation> {
-    const before = this.get(id), generation = this.generations.get(id);
+    const generation = this.generations.get(id), rejections = this.rejections.get(id);
     const read = this.quota(id);
     const job = (async () => {
       const [quota] = await Promise.allSettled([read]);
@@ -808,10 +851,11 @@ export class PoolEvidence {
         attemptedAt, error,
         ...(value?.cliModels ? { cliModels: value.cliModels, cliModelsAt: attemptedAt } : {}),
         ...(loginEnded ? { blocked: "auth-unavailable" as const, cooldownUntil: loginCooldown(cooldownUntil) }
-          : blocked && (rejectedSince(before, this.get(id)) || error || Date.parse(cooldownUntil!) > Date.now()) ? { blocked, cooldownUntil: cooldownUntil! } : {}),
+          : blocked && (rejections !== this.rejections.get(id) || error || Date.parse(cooldownUntil!) > Date.now()) ? { blocked, cooldownUntil: cooldownUntil! } : {}),
       };
       this.values.set(id, result);
-      if (snapshot) { this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, result, { source: "probe", windows: snapshot.windows, ...(value?.probeMeta ? { meta: value.probeMeta } : {}) }); }
+      if (loginEnded) this.noteRejection(id);
+      if (snapshot) { this.probedAt.set(id, snapshot.observedAt); this.sample(id, snapshot.windows, Date.now()); this.onQuota?.(id, result, { source: "probe", windows: snapshot.windows, ...(value?.probeMeta ? { meta: value.probeMeta } : {}) }); }
       this.noteQuotaRead(id, !!snapshot, value?.retryAfterSeconds);
       return result;
     })().finally(() => { this.quotaJobs.delete(id); this.wake(); });

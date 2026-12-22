@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { join } from "node:path";
@@ -492,6 +492,19 @@ test("turning Antigravity off stops work already under way before it reaches Goo
   assert.equal(upstream.requests.length, 1);
   await unmarked();
   await assert.rejects(ownerRequest(store, "accounts/renew", { id: "agy" }), /Antigravity routing is turned off/);
+
+  // A client's catalog read under way at the opt-out leaves nothing in the pool evidence.
+  await toggle(true);
+  const control = "aar_ctl_" + randomBytes(32).toString("base64url"), integration = randomUUID();
+  await controlRequest(router.controlSocket!, "/v1/pair", "POST", undefined, { id: integration, name: "Fixture", tokenHash: hashGatewayToken(control) });
+  await ownerRequest(store, "grants/save", { id: integration, revision: 1, poolIds: [], accountIds: ["agy"] });
+  const catalog = controlRequest(router.controlSocket!, "/v1/catalog", "POST", control, { accountId: "agy" });
+  for (let i = 0; (await runs()).trim().split("\n").length < 2; i++) { assert.ok(i < 200, "waiting for the catalog read"); await new Promise(resolve => setTimeout(resolve, 10)); }
+  await toggle(false);
+  const refused = await catalog;
+  assert.deepEqual([refused.status, refused.body.code], [409, "provider_disabled"]);
+  const { catalogAt, models, error } = await account();
+  assert.deepEqual([catalogAt, models, error], [null, [], null]);
 
   // A request authenticated while it was on, whose body arrives after the opt-out, is refused before any send.
   await toggle(true);

@@ -19,7 +19,7 @@ import { accountHelper } from "./helpers.ts";
 import { ADAPTERS, bindingTransport, parseUpstreamOrigin } from "./providers.ts";
 import { readAntigravityCatalog, type AntigravityProbeOptions } from "./antigravity-cli.ts";
 import { fetchAccountQuotas, readAccountQuotas, remainingCapacityUnits, useAccountLimitReset, type QuotaReadOptions, type QuotaSnapshot } from "./quotas.ts";
-import { CATALOG_FRESH_MS, COMMIT_GRACE_MS, PoolEvidence, burnWithCeiling, eligibility, withCeiling, windowScope, QUOTA_FRESH_MS, POOL_POLICIES, POLICY_LIST, isPoolPolicy, isSessionSize, policyVersion, rankCandidates, selectionEvidence, selectionReason, type CreditPolicy, type Observation, type SelectionEvidence, type SelectionOptions, type SessionSize, type Pool, type PoolPolicy } from "./pools.ts";
+import { CATALOG_FRESH_MS, COMMIT_GRACE_MS, PoolEvidence, burnWithCeiling, eligibility, isLoginRequired, withCeiling, windowScope, QUOTA_FRESH_MS, POOL_POLICIES, POLICY_LIST, isPoolPolicy, isSessionSize, policyVersion, rankCandidates, selectionEvidence, selectionReason, type CreditPolicy, type Observation, type SelectionEvidence, type SelectionOptions, type SessionSize, type Pool, type PoolPolicy } from "./pools.ts";
 import { CredentialUnavailable, LOGIN_IN_PROGRESS, ProviderTurnedOff, type CredentialCoordinator } from "./coordinator.ts";
 import type { StateStore } from "./state.ts";
 import { EXPERIMENTAL_PROVIDERS, isProvider, providerDisabledMessage, type AccountConfig, type GatewayClientRecord, type Provider, type UpstreamCredential, type UsageCeiling } from "./types.ts";
@@ -901,9 +901,17 @@ export async function startControl(store: StateStore, origin: string, coordinato
     if (!job) {
       const generation = generations.get(id);
       const coordinator = coordinators.get(id) ?? reject(409, "account unavailable; enroll through owner administration");
+      // A read begun before an invalidation or opt-out answers for neither: its models are not the
+      // account's now, and its login refusal is about a login since replaced.
+      const assertCurrent = () => {
+        if (!store.providerEnabled(coordinator.account.provider)) throw providerDisabled(coordinator.account.provider);
+        if (generation !== generations.get(id)) reject(409, "account changed during catalog read");
+      };
       job = (async () => { const release = await catalogSlot(); try { return await readCatalog(coordinator, store.loadConfig().upstreams?.[coordinator.account.provider], quotaOptions); }
         catch (error) { throw error instanceof CredentialUnavailable ? credentialRefusal(coordinator, error) : error; }
-        finally { release(); } })().then((models) => { if (!store.providerEnabled(coordinator.account.provider)) throw providerDisabled(coordinator.account.provider); if (generation !== generations.get(id)) reject(409, "account changed during catalog read"); catalogs.set(id, { models, at: Date.now() }); return models; }).finally(() => catalogJobs.delete(id));
+        finally { release(); } })().then(
+        (models) => { assertCurrent(); catalogs.set(id, { models, at: Date.now() }); return models; },
+        (error: unknown) => { assertCurrent(); throw error; }).finally(() => catalogJobs.delete(id));
       catalogJobs.set(id, job);
     }
     return job;
@@ -934,9 +942,12 @@ export async function startControl(store: StateStore, origin: string, coordinato
     id => coordinators.get(id)?.status().lastRenewedAt,
   );
   /** A catalog for a client. One that reached the provider is also pool evidence, at the time it was
-   * read; a cached answer leaves the evidence and its time alone. */
+   * read, and so is a definitive login refusal. A cached answer leaves the evidence and its time alone.
+   * `catalog` answers a read overtaken by an invalidation with neither, so nothing stale is recorded. */
   const clientCatalog = async (id: string, fresh = false): Promise<CatalogModel[]> => {
-    const before = catalogs.get(id), models = await catalog(id, fresh), read = catalogs.get(id);
+    const before = catalogs.get(id);
+    const models = await catalog(id, fresh).catch((error: unknown) => { if (isLoginRequired(error)) evidence.catalogLoginEnded(id); throw error; });
+    const read = catalogs.get(id);
     if (read && read !== before) evidence.setCatalog(id, read.models, read.at);
     return models;
   };

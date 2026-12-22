@@ -88,10 +88,18 @@ nothing had. Three rules now separate age from change:
   usage and Codex's permission/credit read. That exceeds the 12-second admission
   deadline, so a member whose evidence was reused is still fresh when the
   others' reads end. A window reset less than 15 seconds ahead also calls for a
-  reread, unless the quota was read within the last 15 seconds.
+  reread, unless a quota probe succeeded within the last 15 seconds. Inference
+  headers do not count, since they carry windows they do not report forward.
 - **Client catalog reads.** `/v1/catalog` and `/v1/bindings/prepare` reads that
   reach the provider update the pool's catalog evidence, stamped when they were
-  read. A cached answer changes neither the evidence nor its time.
+  read. A cached answer changes neither the evidence nor its time. A read that
+  finds the login ended (`login_required`) also counts, in discovery too: the
+  account then holds no catalog, so nothing prepared on it commits until a later
+  read works. A read overtaken by an account change or provider opt-out answers
+  409 and records nothing.
+- **Read order.** A full refresh records its catalog when that read ends, not
+  when its quota read does. A newer catalog result recorded in between, whether
+  models or an ended login, replaces the refresh's own.
 - **Commit grace.** Commit accepts evidence up to 15 seconds past its expiry,
   and a window whose reset passed within the last 15 seconds
   (`COMMIT_GRACE_MS`). Lead time alone cannot cover a reset, which a reread
