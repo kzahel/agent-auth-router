@@ -33,6 +33,6 @@ required = true
 name = "genai-prices"
 path = "reference/genai-prices"
 repository = "https://github.com/pydantic/genai-prices.git"
-revision = "48ed6b96944d57d6138651913890eac51762d44c"
+revision = "19f8440d4a0dec2bc491e441007e3bdc8b60721d"
 purpose = "Source of the vendored API price table (src/prices-data.ts) and its calculation rules"
 required = true
